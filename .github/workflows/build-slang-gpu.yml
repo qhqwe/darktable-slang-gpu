@@ -47,11 +47,24 @@ jobs:
             exiv2 lensfun librsvg pugixml json-glib little-cms2 libraw libomp openexr potrace \
             jpeg-turbo libpng libtiff webp libavif libheif jpeg-xl openjpeg libarchive \
             sqlite curl intltool iso-codes adwaita-icon-theme shared-mime-info icu4c
+          brew link --force libomp || true
       - name: Configure, Build & Install darktable (Metal + Slang)
         run: |
+          HB_PREFIX="$(brew --prefix)"
+          OMP_PREFIX="$(brew --prefix libomp)"
+          ICU_PREFIX="$(brew --prefix icu4c)"
+          GETTEXT_PREFIX="$(brew --prefix gettext)"
+          SQLITE_PREFIX="$(brew --prefix sqlite)"
+          export PKG_CONFIG_PATH="${ICU_PREFIX}/lib/pkgconfig:${SQLITE_PREFIX}/lib/pkgconfig:${HB_PREFIX}/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
           cmake -S "${SRC_DIR}" -B "${BUILD_DIR}" -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX="${INSTALL_PREFIX}" \
+            -DCMAKE_PREFIX_PATH="${HB_PREFIX};${OMP_PREFIX};${ICU_PREFIX};${GETTEXT_PREFIX};${SQLITE_PREFIX}" \
+            -DOpenMP_C_FLAGS="-Xpreprocessor -fopenmp -I${OMP_PREFIX}/include" \
+            -DOpenMP_CXX_FLAGS="-Xpreprocessor -fopenmp -I${OMP_PREFIX}/include" \
+            -DOpenMP_C_LIB_NAMES="omp" \
+            -DOpenMP_CXX_LIB_NAMES="omp" \
+            -DOpenMP_omp_LIBRARY="${OMP_PREFIX}/lib/libomp.dylib" \
             -DBINARY_PACKAGE_BUILD=ON \
             -DUSE_SLANG_GPU=ON \
             -DUSE_OPENCL=OFF \
@@ -118,11 +131,24 @@ jobs:
             exiv2 lensfun librsvg pugixml json-glib little-cms2 libraw libomp openexr potrace \
             jpeg-turbo libpng libtiff webp libarchive \
             sqlite curl intltool iso-codes adwaita-icon-theme shared-mime-info icu4c
+          brew link --force libomp || true
       - name: Configure, Build & Install darktable (Metal + Slang)
         run: |
+          HB_PREFIX="$(brew --prefix)"
+          OMP_PREFIX="$(brew --prefix libomp)"
+          ICU_PREFIX="$(brew --prefix icu4c)"
+          GETTEXT_PREFIX="$(brew --prefix gettext)"
+          SQLITE_PREFIX="$(brew --prefix sqlite)"
+          export PKG_CONFIG_PATH="${ICU_PREFIX}/lib/pkgconfig:${SQLITE_PREFIX}/lib/pkgconfig:${HB_PREFIX}/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
           cmake -S "${SRC_DIR}" -B "${BUILD_DIR}" -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX="${INSTALL_PREFIX}" \
+            -DCMAKE_PREFIX_PATH="${HB_PREFIX};${OMP_PREFIX};${ICU_PREFIX};${GETTEXT_PREFIX};${SQLITE_PREFIX}" \
+            -DOpenMP_C_FLAGS="-Xpreprocessor -fopenmp -I${OMP_PREFIX}/include" \
+            -DOpenMP_CXX_FLAGS="-Xpreprocessor -fopenmp -I${OMP_PREFIX}/include" \
+            -DOpenMP_C_LIB_NAMES="omp" \
+            -DOpenMP_CXX_LIB_NAMES="omp" \
+            -DOpenMP_omp_LIBRARY="${OMP_PREFIX}/lib/libomp.dylib" \
             -DBINARY_PACKAGE_BUILD=ON \
             -DUSE_SLANG_GPU=ON \
             -DUSE_OPENCL=OFF \

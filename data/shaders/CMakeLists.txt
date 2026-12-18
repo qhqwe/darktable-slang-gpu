@@ -48,6 +48,24 @@ if(SLANGC_EXECUTABLE)
   set(DT_SHADER_OUT_DIR "${CMAKE_CURRENT_BINARY_DIR}")
   set(DT_COMPILED_SHADERS)
 
+  set(DT_HAS_OFFLINE_METAL FALSE)
+  if(APPLE)
+    find_program(XCRUN_EXECUTABLE xcrun)
+    if(XCRUN_EXECUTABLE)
+      execute_process(
+        COMMAND "${XCRUN_EXECUTABLE}" -sdk macosx metal --version
+        RESULT_VARIABLE _metal_res
+        OUTPUT_QUIET ERROR_QUIET
+      )
+      if(_metal_res EQUAL 0)
+        set(DT_HAS_OFFLINE_METAL TRUE)
+        message(STATUS "Found offline Apple Metal compiler via xcrun; will precompile .metallib")
+      else()
+        message(STATUS "Offline xcrun metal toolchain not installed; shipping Slang-generated .metal for runtime Metal compilation")
+      endif()
+    endif()
+  endif()
+
   foreach(entry_pair ${DT_SLANG_ENTRY_POINTS})
     string(REPLACE ":" ";" pair_list "${entry_pair}")
     list(GET pair_list 0 shader_name)
@@ -67,9 +85,7 @@ if(SLANGC_EXECUTABLE)
       )
       list(APPEND DT_COMPILED_SHADERS "${out_base}.metal")
 
-      # Also precompile .metallib when Xcode metal toolchain is present for instant startup
-      find_program(XCRUN_EXECUTABLE xcrun)
-      if(XCRUN_EXECUTABLE)
+      if(DT_HAS_OFFLINE_METAL)
         add_custom_command(
           OUTPUT "${out_base}.metallib"
           COMMAND sh -c "xcrun -sdk macosx metal -fno-fast-math -c '${out_base}.metal' -o '${out_base}.air' && xcrun -sdk macosx metallib '${out_base}.air' -o '${out_base}.metallib' && rm -f '${out_base}.air'"
