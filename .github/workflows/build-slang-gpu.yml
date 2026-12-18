@@ -24,6 +24,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: src
+          fetch-depth: 0
           submodules: false
       - name: Initialize required submodules
         run: |
@@ -37,13 +38,15 @@ jobs:
           curl -fSL "https://github.com/shader-slang/slang/releases/download/v${SLANG_VERSION}/slang-${SLANG_VERSION}-macos-aarch64.tar.gz" \
             | tar -xz -C "${SRC_DIR}/third_party/slang"
           "${SRC_DIR}/third_party/slang/bin/slangc" -v
-      - name: Install darktable macOS dependencies (Homebrew arm64 bottles)
+      - name: Install core darktable macOS dependencies (arm64 bottles)
         run: |
           brew untap --force aws/tap || true
-          brew update >/dev/null || true
-          cd "${SRC_DIR}/.ci"
+          export HOMEBREW_NO_AUTO_UPDATE=1
           export HOMEBREW_NO_INSTALL_UPGRADE=1
-          brew bundle --verbose || true
+          brew install coreutils cmake ninja pkg-config gettext glib gtk+3 gtk-mac-integration \
+            exiv2 lensfun librsvg pugixml json-glib little-cms2 libraw libomp openexr potrace \
+            jpeg-turbo libpng libtiff webp libavif libheif jpeg-xl openjpeg libarchive \
+            sqlite curl intltool iso-codes adwaita-icon-theme shared-mime-info icu4c
       - name: Configure, Build & Install darktable (Metal + Slang)
         run: |
           cmake -S "${SRC_DIR}" -B "${BUILD_DIR}" -G Ninja \
@@ -56,6 +59,7 @@ jobs:
             -DUSE_OPENCV=OFF \
             -DUSE_CAMERA_SUPPORT=OFF \
             -DUSE_MAP=OFF \
+            -DUSE_LUA=OFF \
             -DUSE_PORTMIDI=OFF \
             -DUSE_SDL2=OFF \
             -DUSE_GRAPHICSMAGICK=OFF \
@@ -91,6 +95,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: src
+          fetch-depth: 0
           submodules: false
       - name: Initialize required submodules
         run: |
@@ -110,9 +115,9 @@ jobs:
           export HOMEBREW_NO_AUTO_UPDATE=1
           export HOMEBREW_NO_INSTALL_UPGRADE=1
           brew install coreutils cmake ninja pkg-config gettext glib gtk+3 gtk-mac-integration \
-            exiv2 lensfun librsvg pugixml json-glib little-cms2 libraw libomp openexr \
-            jpeg-turbo libpng libtiff webp libavif libheif jpeg-xl openjpeg libarchive \
-            sqlite curl intltool iso-codes adwaita-icon-theme shared-mime-info icu4c || true
+            exiv2 lensfun librsvg pugixml json-glib little-cms2 libraw libomp openexr potrace \
+            jpeg-turbo libpng libtiff webp libarchive \
+            sqlite curl intltool iso-codes adwaita-icon-theme shared-mime-info icu4c
       - name: Configure, Build & Install darktable (Metal + Slang)
         run: |
           cmake -S "${SRC_DIR}" -B "${BUILD_DIR}" -G Ninja \
@@ -128,6 +133,10 @@ jobs:
             -DUSE_LUA=OFF \
             -DUSE_PORTMIDI=OFF \
             -DUSE_SDL2=OFF \
+            -DUSE_JXL=OFF \
+            -DUSE_HEIF=OFF \
+            -DUSE_AVIF=OFF \
+            -DUSE_OPENJPEG=OFF \
             -DUSE_GRAPHICSMAGICK=OFF \
             -DUSE_IMAGEMAGICK=OFF \
             -DDONT_USE_INTERNAL_LIBRAW=ON
@@ -180,8 +189,10 @@ jobs:
             gettext:p
             gtk3:p
             icu:p
+            imagemagick:p
             imath:p
             iso-codes:p
+            json-glib:p
             lcms2:p
             lensfun:p
             libarchive:p
@@ -200,6 +211,7 @@ jobs:
             omp:p
             openexr:p
             openjpeg2:p
+            potrace:p
             pugixml:p
             sqlite3:p
             vulkan-headers:p
@@ -211,6 +223,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: src
+          fetch-depth: 0
           submodules: false
       - name: Initialize required submodules
         run: |
@@ -249,6 +262,7 @@ jobs:
           cmake --build "${BLD_U}" -j
           cmake --install "${BLD_U}"
           ls -la "${INS_U}/share/darktable/shaders/"
+          magick "${SRC_U}/data/pixmaps/256x256/darktable.png" -define icon:auto-resize="256,128,64,48,32,16" "${INS_U}/dt_logo_multiresolution.ico" || true
       - name: Create Inno Setup Installer (.exe) & Portable ZIP
         shell: pwsh
         run: |
