@@ -872,6 +872,7 @@ if(USE_SLANG_GPU)
     "common/gpu/gpu_ops.c"
   )
   if(APPLE)
+    add_definitions("-DDT_GPU_ENABLE_METAL")
     list(APPEND SOURCES "common/gpu/gpu_metal.mm")
     if(NOT CMAKE_OBJCXX_COMPILER)
       set_source_files_properties("common/gpu/gpu_metal.mm" PROPERTIES LANGUAGE CXX)
@@ -1060,7 +1061,8 @@ find_package(Pugixml 1.5 REQUIRED)
 include_directories(SYSTEM ${Pugixml_INCLUDE_DIRS})
 list(APPEND LIBS ${Pugixml_LIBRARIES})
 
-if(NOT SOURCE_PACKAGE)
+option(DT_NO_WERROR "Do not treat compiler warnings as fatal errors" OFF)
+if(NOT SOURCE_PACKAGE AND NOT DT_NO_WERROR)
   add_definitions(-Werror -Wfatal-errors )
 endif()
 

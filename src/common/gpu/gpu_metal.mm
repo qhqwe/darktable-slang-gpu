@@ -388,9 +388,22 @@ static id<MTLLibrary> _try_load_metallib(id<MTLDevice> dev, const char *path)
 {
   NSString *nsPath = [NSString stringWithUTF8String:path];
   if(![[NSFileManager defaultManager] fileExistsAtPath:nsPath]) return nil;
-  NSURL *url = [NSURL fileURLWithPath:nsPath];
   NSError *err = nil;
-  id<MTLLibrary> lib = [dev newLibraryWithURL:url error:&err];
+  id<MTLLibrary> lib = nil;
+#if defined(__MAC_11_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_11_0
+  if(@available(macOS 11.0, *))
+  {
+    NSURL *url = [NSURL fileURLWithPath:nsPath];
+    lib = [dev newLibraryWithURL:url error:&err];
+  }
+  else
+#endif
+  {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    lib = [dev newLibraryWithFile:nsPath error:&err];
+#pragma clang diagnostic pop
+  }
   if(!lib && err)
   {
     fprintf(stderr, "[dt_gpu/metal] failed to load metallib %s: %s\n",
