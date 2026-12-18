@@ -1915,8 +1915,9 @@ int process_gpu(dt_iop_module_t *self,
     case DT_RGB_NORM_MAX:       cctx.params.preserve_colors = 1; break;
     case DT_RGB_NORM_LUMINANCE: cctx.params.preserve_colors = 2; break;
     case DT_RGB_NORM_POWER:     cctx.params.preserve_colors = 3; break;
-    case DT_RGB_NORM_EUCLIDEAN: cctx.params.preserve_colors = 4; break;
+    case DT_RGB_NORM_NORM:      cctx.params.preserve_colors = 4; break;
     case DT_RGB_NORM_AVERAGE:   cctx.params.preserve_colors = 5; break;
+    case DT_RGB_NORM_SUM:       cctx.params.preserve_colors = 6; break;
     default: return DT_GPU_ERR_UNAVAILABLE;
   }
 

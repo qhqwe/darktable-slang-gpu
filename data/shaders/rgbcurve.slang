@@ -32,16 +32,17 @@ struct RgbCurveParams
 inline float compute_rgb_norm(float3 rgb, int mode, float3 lum_w)
 {
   float3 c = max(rgb, float3(0.0f));
-  if(mode == 1) return max(c.x, max(c.y, c.z));
-  if(mode == 2) return max(0.0f, dot(c, lum_w));
-  if(mode == 3)
+  if(mode == 1) return max(c.x, max(c.y, c.z)); /* DT_RGB_NORM_MAX */
+  if(mode == 2) return max(0.0f, dot(c, lum_w)); /* DT_RGB_NORM_LUMINANCE */
+  if(mode == 3) /* DT_RGB_NORM_POWER */
   {
     const float num = c.x * c.x * c.x + c.y * c.y * c.y + c.z * c.z * c.z;
     const float den = c.x * c.x + c.y * c.y + c.z * c.z;
     return (den > 1e-12f) ? (num / den) : 0.0f;
   }
-  if(mode == 4) return sqrt((c.x * c.x + c.y * c.y + c.z * c.z) / 3.0f);
-  return (c.x + c.y + c.z) / 3.0f;
+  if(mode == 4) return sqrt(c.x * c.x + c.y * c.y + c.z * c.z); /* DT_RGB_NORM_NORM */
+  if(mode == 6) return c.x + c.y + c.z; /* DT_RGB_NORM_SUM */
+  return (c.x + c.y + c.z) / 3.0f; /* DT_RGB_NORM_AVERAGE */
 }
 
 [shader("compute")]

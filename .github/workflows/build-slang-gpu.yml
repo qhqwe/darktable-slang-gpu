@@ -5,6 +5,10 @@ on:
   push:
     branches: [ main, master, slang-gpu ]
 
+concurrency:
+  group: build-slang-gpu-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   SLANG_VERSION: "2026.24.1"
 
