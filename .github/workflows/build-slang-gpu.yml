@@ -5,10 +5,6 @@ on:
   push:
     branches: [ main, master, slang-gpu ]
 
-concurrency:
-  group: build-slang-gpu-${{ github.ref }}
-  cancel-in-progress: true
-
 env:
   SLANG_VERSION: "2026.24.1"
 
@@ -52,6 +48,11 @@ jobs:
             jpeg-turbo libpng libtiff webp libavif libheif jpeg-xl openjpeg libarchive \
             sqlite curl intltool iso-codes adwaita-icon-theme shared-mime-info icu4c
           brew link --force libomp || true
+      - name: Select Xcode 26.3+
+        run: |
+          LATEST_XCODE="$(ls -d /Applications/Xcode_26*.app /Applications/Xcode_*.app /Applications/Xcode.app 2>/dev/null | sort -V | tail -n 1)"
+          echo "Selected Xcode: ${LATEST_XCODE}"
+          echo "DEVELOPER_DIR=${LATEST_XCODE}/Contents/Developer" >> "$GITHUB_ENV"
       - name: Configure, Build & Install darktable (Metal + Slang)
         run: |
           HB_PREFIX="$(brew --prefix)"
@@ -104,7 +105,7 @@ jobs:
     name: macOS Intel (Metal) DMG
     runs-on: macos-15-intel
     env:
-      MACOSX_DEPLOYMENT_TARGET: "14.0"
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
       SRC_DIR: ${{ github.workspace }}/src
       BUILD_DIR: ${{ github.workspace }}/src/build
       INSTALL_PREFIX: ${{ github.workspace }}/src/build/macosx
@@ -136,6 +137,11 @@ jobs:
             jpeg-turbo libpng libtiff webp libarchive \
             sqlite curl intltool iso-codes adwaita-icon-theme shared-mime-info icu4c
           brew link --force libomp || true
+      - name: Select Xcode 26.3+
+        run: |
+          LATEST_XCODE="$(ls -d /Applications/Xcode_26*.app /Applications/Xcode_*.app /Applications/Xcode.app 2>/dev/null | sort -V | tail -n 1)"
+          echo "Selected Xcode: ${LATEST_XCODE}"
+          echo "DEVELOPER_DIR=${LATEST_XCODE}/Contents/Developer" >> "$GITHUB_ENV"
       - name: Configure, Build & Install darktable (Metal + Slang)
         run: |
           HB_PREFIX="$(brew --prefix)"
