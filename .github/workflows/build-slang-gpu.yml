@@ -70,7 +70,7 @@ jobs:
           "${SRC_DIR}/packaging/macosx/4_make_hb_darktable_dmg.sh"
           ls -lh "${INSTALL_PREFIX}"/*.dmg
       - name: Upload Apple Silicon DMG
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: darktable-slang-metal-macos-arm64
           path: ${{ env.INSTALL_PREFIX }}/*.dmg
@@ -140,7 +140,7 @@ jobs:
           "${SRC_DIR}/packaging/macosx/4_make_hb_darktable_dmg.sh"
           ls -lh "${INSTALL_PREFIX}"/*.dmg
       - name: Upload Intel Mac DMG
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: darktable-slang-metal-macos-x86_64
           path: ${{ env.INSTALL_PREFIX }}/*.dmg
@@ -266,7 +266,7 @@ jobs:
             Pop-Location
           }
       - name: Upload Windows Installer & Portable ZIP
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: darktable-slang-vulkan-windows-x64
           path: |
