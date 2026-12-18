@@ -2410,7 +2410,7 @@ int dt_init(int argc,
   dt_splash_screen_set_progress(_("starting OpenCL"));
   darktable.opencl = (dt_opencl_t *)calloc(1, sizeof(dt_opencl_t));
 #ifdef HAVE_DT_GPU
-  dt_pthread_mutex_init(&darktable.gpu_threadsafe, NULL);
+  dt_pthread_mutex_init(&darktable.gpu_threadsafe);
   {
     char shaderdir[PATH_MAX] = { 0 };
     dt_loc_get_datadir(shaderdir, sizeof(shaderdir));

@@ -3745,7 +3745,7 @@ int process_gpu(dt_iop_module_t *self,
 
   if(_isneutral(d))
   {
-    dt_iop_copy_image_roi(ovoid, ivoid, 4, roi_in, roi_out);
+    dt_iop_image_copy_by_size(ovoid, ivoid, roi_out->width, roi_out->height, 4);
     return DT_GPU_OK;
   }
 
