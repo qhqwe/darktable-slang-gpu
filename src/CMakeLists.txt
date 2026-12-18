@@ -865,6 +865,32 @@ if(USE_OPENCL)
   add_definitions("-DHAVE_OPENCL")
 endif(USE_OPENCL)
 
+if(USE_SLANG_GPU)
+  add_definitions("-DHAVE_DT_GPU")
+  list(APPEND SOURCES
+    "common/gpu/gpu.c"
+    "common/gpu/gpu_ops.c"
+  )
+  if(APPLE)
+    list(APPEND SOURCES "common/gpu/gpu_metal.mm")
+    set_source_files_properties("common/gpu/gpu_metal.mm" PROPERTIES COMPILE_FLAGS "-fobjc-arc -std=c++17")
+    find_library(METAL_FRAMEWORK Metal REQUIRED)
+    find_library(FOUNDATION_FRAMEWORK Foundation REQUIRED)
+    list(APPEND LIBS ${METAL_FRAMEWORK} ${FOUNDATION_FRAMEWORK})
+  else()
+    add_definitions("-DDT_GPU_ENABLE_VULKAN")
+    list(APPEND SOURCES "common/gpu/gpu_vulkan.c")
+    if(EXISTS "${CMAKE_SOURCE_DIR}/third_party/Vulkan-Headers/include")
+      include_directories(SYSTEM "${CMAKE_SOURCE_DIR}/third_party/Vulkan-Headers/include")
+    else()
+      find_package(Vulkan QUIET)
+      if(Vulkan_INCLUDE_DIRS)
+        include_directories(SYSTEM ${Vulkan_INCLUDE_DIRS})
+      endif()
+    endif()
+  endif()
+endif(USE_SLANG_GPU)
+
 
 # Check for __builtin_cpu_supports here due to a bug in clang/llvm. LLVM uses
 # libgcc to provide the symbols, so if clang wasn't compiled with libgcc, the

@@ -28,6 +28,9 @@
 #include "common/gaussian.h"
 #include "common/fast_guided_filter.h"
 #include "common/opencl.h"
+#ifdef HAVE_DT_GPU
+#include "common/gpu/gpu_ops.h"
+#endif
 #include "develop/tiling.h"
 
 #include <gtk/gtk.h>
@@ -849,6 +852,59 @@ error:
   dt_opencl_release_mem_object(high);
   dt_opencl_release_mem_object(low);
   return err;
+}
+#endif
+
+#ifdef HAVE_DT_GPU
+static dt_gpu_status_t _cacorrectrgb_gpu_tile(dt_gpu_ctx_t *ctx,
+                                              dt_gpu_image_t *tile_in,
+                                              dt_gpu_image_t *tile_out,
+                                              const dt_gpu_tile_rect_t *rect,
+                                              void *user_data)
+{
+  (void)rect;
+  const dt_gpu_cacorrectrgb_params_t *p = (const dt_gpu_cacorrectrgb_params_t *)user_data;
+  return dt_gpu_op_cacorrectrgb(ctx, tile_in, tile_out, p);
+}
+
+int process_gpu(dt_iop_module_t *self,
+                dt_dev_pixelpipe_iop_t *piece,
+                const void *const ivoid,
+                void *const ovoid,
+                const dt_iop_roi_t *const roi_in,
+                const dt_iop_roi_t *const roi_out)
+{
+  (void)self;
+  if(piece->colors != 4) return DT_GPU_ERR_UNAVAILABLE;
+
+  const dt_iop_cacorrectrgb_params_t *const d = piece->data;
+  const float scale = fmaxf(piece->iscale / roi_in->scale, 1.f);
+  const float sigma = fmaxf(d->radius / scale, 1.0f);
+  const float sigma2 = fmaxf(d->radius * d->radius / scale, 1.0f);
+  const float downsize = fminf(3.0f, sigma);
+  const float ds = 1.0f / (downsize * downsize);
+
+  dt_gpu_cacorrectrgb_params_t gp = { 0 };
+  gp.sigma = sigma;
+  gp.sigma2 = sigma2;
+  gp.guide_channel = (int32_t)d->guide_channel;
+  gp.mode = (int32_t)d->mode;
+  gp.refine_manifolds = d->refine_manifolds ? true : false;
+  gp.safety = powf(20.0f, 1.0f - d->strength);
+
+  const uint32_t overlap = (uint32_t)MIN(256, (int)ceilf(sigma * 3.0f));
+  dt_gpu_tile_config_t cfg = { 0 };
+  cfg.img_width = (uint32_t)roi_out->width;
+  cfg.img_height = (uint32_t)roi_out->height;
+  cfg.in_bpp = 16;
+  cfg.out_bpp = 16;
+  cfg.buffer_factor = 7.5f + 8.5f * ds; /* in + out + corrected + hi + lo + 2 gauss scratch + downscaled buffers */
+  cfg.overlap = overlap;
+  cfg.align = 16;
+
+  const size_t row_bytes = (size_t)roi_in->width * 16;
+  return (int)dt_gpu_run_tiled_2d(darktable.gpu, &cfg, ivoid, row_bytes, ovoid, row_bytes,
+                                  _cacorrectrgb_gpu_tile, &gp, NULL);
 }
 #endif
 

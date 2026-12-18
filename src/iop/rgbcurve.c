@@ -21,6 +21,9 @@
 #include "common/iop_profile.h"
 #include "common/colorspaces_inline_conversions.h"
 #include "common/rgb_norms.h"
+#ifdef HAVE_DT_GPU
+#include "common/gpu/gpu_ops.h"
+#endif
 #include "develop/imageop.h"
 #include "develop/imageop_math.h"
 #include "develop/imageop_gui.h"
@@ -1866,6 +1869,97 @@ cleanup:
   dt_ioppr_free_iccprofile_params_cl(&profile_info_cl, &profile_lut_cl,
                                      &dev_profile_info, &dev_profile_lut);
   return err;
+}
+#endif
+
+#ifdef HAVE_DT_GPU
+typedef struct _rgbcurve_gpu_ctx_t
+{
+  dt_gpu_rgbcurve_params_t params;
+  dt_gpu_buffer_t *tables_buf;
+} _rgbcurve_gpu_ctx_t;
+
+static dt_gpu_status_t _rgbcurve_gpu_tile(dt_gpu_ctx_t *ctx,
+                                          dt_gpu_image_t *tile_in,
+                                          dt_gpu_image_t *tile_out,
+                                          const dt_gpu_tile_rect_t *rect,
+                                          void *user_data)
+{
+  (void)rect;
+  const _rgbcurve_gpu_ctx_t *c = (const _rgbcurve_gpu_ctx_t *)user_data;
+  return dt_gpu_op_rgbcurve(ctx, tile_in, tile_out, c->tables_buf, &c->params);
+}
+
+int process_gpu(dt_iop_module_t *self,
+                dt_dev_pixelpipe_iop_t *piece,
+                const void *const ivoid,
+                void *const ovoid,
+                const dt_iop_roi_t *const roi_in,
+                const dt_iop_roi_t *const roi_out)
+{
+  (void)self;
+  if(piece->colors != 4) return DT_GPU_ERR_UNAVAILABLE;
+
+  dt_iop_rgbcurve_data_t *const d = piece->data;
+  _generate_curve_lut(piece->pipe, d);
+
+  const dt_iop_order_iccprofile_info_t *const work_profile
+      = dt_ioppr_get_pipe_work_profile_info(piece->pipe);
+
+  _rgbcurve_gpu_ctx_t cctx = { 0 };
+  cctx.params.table_size = 0x10000;
+  cctx.params.autoscale = (d->params.curve_autoscale == DT_S_SCALE_MANUAL_RGB) ? 1 : 0;
+  switch(d->params.preserve_colors)
+  {
+    case DT_RGB_NORM_NONE:      cctx.params.preserve_colors = 0; break;
+    case DT_RGB_NORM_MAX:       cctx.params.preserve_colors = 1; break;
+    case DT_RGB_NORM_LUMINANCE: cctx.params.preserve_colors = 2; break;
+    case DT_RGB_NORM_POWER:     cctx.params.preserve_colors = 3; break;
+    case DT_RGB_NORM_EUCLIDEAN: cctx.params.preserve_colors = 4; break;
+    case DT_RGB_NORM_AVERAGE:   cctx.params.preserve_colors = 5; break;
+    default: return DT_GPU_ERR_UNAVAILABLE;
+  }
+
+  for(int k = 0; k < 3; k++)
+  {
+    cctx.params.coeffs_r[k] = d->unbounded_coeffs[DT_IOP_RGBCURVE_R][k];
+    cctx.params.coeffs_g[k] = d->unbounded_coeffs[DT_IOP_RGBCURVE_G][k];
+    cctx.params.coeffs_b[k] = d->unbounded_coeffs[DT_IOP_RGBCURVE_B][k];
+  }
+  if(work_profile)
+  {
+    cctx.params.lum_weights[0] = work_profile->matrix_in[1][0];
+    cctx.params.lum_weights[1] = work_profile->matrix_in[1][1];
+    cctx.params.lum_weights[2] = work_profile->matrix_in[1][2];
+  }
+  else
+  {
+    cctx.params.lum_weights[0] = 0.2225045f;
+    cctx.params.lum_weights[1] = 0.7168786f;
+    cctx.params.lum_weights[2] = 0.0606169f;
+  }
+
+  const size_t tbl_bytes = 3ULL * 0x10000ULL * sizeof(float);
+  cctx.tables_buf = dt_gpu_buffer_alloc(darktable.gpu, tbl_bytes, DT_GPU_MEM_HOST_SHARED);
+  if(!cctx.tables_buf) return DT_GPU_ERR_OOM;
+
+  dt_gpu_status_t st = dt_gpu_buffer_upload(darktable.gpu, cctx.tables_buf, d->table[0], tbl_bytes, 0);
+  if(st == DT_GPU_OK)
+  {
+    const size_t row_bytes = (size_t)roi_in->width * 16;
+    dt_gpu_tile_config_t cfg = { 0 };
+    cfg.img_width = (uint32_t)roi_out->width;
+    cfg.img_height = (uint32_t)roi_out->height;
+    cfg.in_bpp = 16;
+    cfg.out_bpp = 16;
+    cfg.buffer_factor = 2.5f;
+    cfg.fixed_overhead = tbl_bytes;
+    cfg.align = 16;
+    st = dt_gpu_run_tiled_2d(darktable.gpu, &cfg, ivoid, row_bytes, ovoid, row_bytes,
+                             _rgbcurve_gpu_tile, &cctx, NULL);
+  }
+  dt_gpu_buffer_free(darktable.gpu, cctx.tables_buf);
+  return (int)st;
 }
 #endif
 

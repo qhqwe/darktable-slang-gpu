@@ -20,6 +20,9 @@
 #include "common/colorspaces.h"
 #include "common/histogram.h"
 #include "common/opencl.h"
+#ifdef HAVE_DT_GPU
+#include "common/gpu/gpu.h"
+#endif
 #include "common/iop_order.h"
 #include "common/imagebuf.h"
 #include "control/control.h"
@@ -1873,7 +1876,37 @@ static gboolean _pixelpipe_process_on_CPU(dt_dev_pixelpipe_t *pipe,
     ? pipe->bcache_data && phash == pipe->bcache_hash && phash != DT_INVALID_HASH
     : FALSE;
 
-  if(!fitting && _piece_may_tile(piece))
+  gboolean handled_by_dt_gpu = FALSE;
+#ifdef HAVE_DT_GPU
+  if(!bcaching && darktable.gpu && dt_gpu_is_ready(darktable.gpu) && module->process_gpu)
+  {
+    dt_pthread_mutex_lock(&darktable.gpu_threadsafe);
+    const int gpu_err = module->process_gpu(module, piece, tmp, *output, roi_in, roi_out);
+    dt_pthread_mutex_unlock(&darktable.gpu_threadsafe);
+    if(gpu_err == DT_GPU_OK)
+    {
+      handled_by_dt_gpu = TRUE;
+      if(want_bcache)
+      {
+        if(dt_pipe_no_mask_display(pipe))
+        {
+          float *cache = _get_fast_blendcache(nfloats, phash, pipe);
+          if(cache) dt_iop_image_copy(cache, *output, nfloats);
+        }
+        else
+          pipe->bcache_hash = DT_INVALID_HASH;
+      }
+      *pixelpipe_flow |= PIXELPIPE_FLOW_PROCESSED_ON_GPU;
+      *pixelpipe_flow &= ~(PIXELPIPE_FLOW_PROCESSED_ON_CPU);
+    }
+  }
+#endif
+
+  if(handled_by_dt_gpu)
+  {
+    /* Processed on Slang Metal/Vulkan backend */
+  }
+  else if(!fitting && _piece_may_tile(piece))
   {
     dt_print_pipe(DT_DEBUG_PIPE,
                   bcaching ? "from blend cache tile" : "process tiles",

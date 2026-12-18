@@ -26,6 +26,9 @@
 #include "common/colorspaces_inline_conversions.h"
 #include "common/image_cache.h"
 #include "common/opencl.h"
+#ifdef HAVE_DT_GPU
+#include "common/gpu/gpu_ops.h"
+#endif
 #include "common/utility.h"
 #include "control/control.h"
 #include "develop/develop.h"
@@ -67,6 +70,9 @@
 #define LUT_SAMPLES 0x10000
 // grid of the LittleCMS transform baked for the GPU, see _bake_clut()
 #define CLUT_LEVEL 65
+#if defined(HAVE_OPENCL) || defined(HAVE_DT_GPU)
+#define HAVE_COLORIN_GPU_CLUT 1
+#endif
 
 DT_MODULE_INTROSPECTION(8, dt_iop_colorin_params_t)
 
@@ -842,7 +848,7 @@ static inline void _apply_tone_curves(dt_aligned_pixel_t pixel,
   }
 }
 
-#ifdef HAVE_OPENCL
+#if defined(HAVE_OPENCL) || defined(HAVE_DT_GPU)
 // sample xform on a CLUT_LEVEL^3 grid over RGB input values 0..1, the first
 // channel varying fastest as in the lut3d module. The grid is linear: the
 // LittleCMS transforms that get here (LUT input profiles) take scene-linear
@@ -885,7 +891,83 @@ static float *_bake_clut(cmsHTRANSFORM xform)
   dt_free_align(out);
   return clut;
 }
+#endif
 
+#ifdef HAVE_DT_GPU
+typedef struct _colorin_gpu_clut_ctx_t
+{
+  dt_gpu_buffer_t *clut_buf;
+  int32_t level;
+  float corr[4];
+} _colorin_gpu_clut_ctx_t;
+
+static dt_gpu_status_t _colorin_gpu_clut_tile(dt_gpu_ctx_t *ctx,
+                                              dt_gpu_image_t *tile_in,
+                                              dt_gpu_image_t *tile_out,
+                                              const dt_gpu_tile_rect_t *rect,
+                                              void *user_data)
+{
+  (void)rect;
+  const _colorin_gpu_clut_ctx_t *c = (const _colorin_gpu_clut_ctx_t *)user_data;
+  return dt_gpu_op_colorin_clut(ctx, tile_in, tile_out, c->clut_buf, c->level, c->corr);
+}
+
+int process_gpu(dt_iop_module_t *self,
+                dt_dev_pixelpipe_iop_t *piece,
+                const void *const i,
+                void *const o,
+                const dt_iop_roi_t *const roi_in,
+                const dt_iop_roi_t *const roi_out)
+{
+  (void)self;
+  dt_iop_colorin_data_t *d = piece->data;
+  /* Accelerate custom 3D LUT ICC profiles (e.g., reversal film scanner ICCs) via 65^3 GPU tetrahedral LUT */
+  if(dt_is_valid_colormatrix(d->cmatrix[0][0]) || d->type == DT_COLORSPACE_LAB || !d->xform_cam_out)
+    return DT_GPU_ERR_UNAVAILABLE; /* matrix profiles fall through or use matrix kernel */
+
+  if(!d->clut) d->clut = _bake_clut(d->xform_cam_out);
+  if(!d->clut) return DT_GPU_ERR_OOM;
+
+  const size_t clut_bytes = sizeof(float) * 3 * CLUT_LEVEL * CLUT_LEVEL * CLUT_LEVEL;
+  dt_gpu_buffer_t *clut_buf = dt_gpu_buffer_alloc(darktable.gpu, clut_bytes, DT_GPU_MEM_DEVICE_PRIVATE);
+  if(!clut_buf) return DT_GPU_ERR_OOM;
+
+  dt_gpu_status_t st = dt_gpu_buffer_upload(darktable.gpu, clut_buf, d->clut, clut_bytes, 0);
+  if(st == DT_GPU_OK)
+  {
+    dt_dev_pixelpipe_t *pipe = piece->pipe;
+    const dt_dev_wb_t *wb = &pipe->wb;
+    const gboolean corrected = dt_dev_wb_late_correction(wb, &pipe->dsc);
+    dt_aligned_pixel_t coeffs;
+    dt_dev_wb_get_rgb_correction(wb, corrected, coeffs);
+
+    _colorin_gpu_clut_ctx_t cctx = { clut_buf, CLUT_LEVEL, { coeffs[0], coeffs[1], coeffs[2], coeffs[3] } };
+    const size_t row_bytes = (size_t)roi_in->width * 4 * sizeof(float);
+    dt_gpu_tile_config_t cfg = { 0 };
+    cfg.img_width = (uint32_t)roi_out->width;
+    cfg.img_height = (uint32_t)roi_out->height;
+    cfg.in_bpp = 4 * sizeof(float);
+    cfg.out_bpp = 4 * sizeof(float);
+    cfg.buffer_factor = 2.5f;
+    cfg.fixed_overhead = clut_bytes;
+    cfg.align = 16;
+    st = dt_gpu_run_tiled_2d(darktable.gpu, &cfg, i, row_bytes, o, row_bytes,
+                             _colorin_gpu_clut_tile, &cctx, NULL);
+    if(st == DT_GPU_OK && corrected)
+    {
+      for_four_channels(k)
+      {
+        pipe->dsc.temperature.coeffs[k] = wb->D65coeffs[k];
+        pipe->dsc.processed_maximum[k] *= coeffs[k];
+      }
+    }
+  }
+  dt_gpu_buffer_free(darktable.gpu, clut_buf);
+  return (int)st;
+}
+#endif
+
+#ifdef HAVE_OPENCL
 int process_cl(dt_iop_module_t *self,
                dt_dev_pixelpipe_iop_t *piece,
                cl_mem dev_in,

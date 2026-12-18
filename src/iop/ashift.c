@@ -26,6 +26,9 @@
 #include "common/math.h"
 #include "common/matrices.h"
 #include "common/opencl.h"
+#ifdef HAVE_DT_GPU
+#include "common/gpu/gpu_ops.h"
+#endif
 #include "control/control.h"
 #include "develop/develop.h"
 #include "develop/imageop.h"
@@ -3722,6 +3725,99 @@ int process_cl(dt_iop_module_t *self,
 error:
   dt_opencl_release_mem_object(dev_homo);
   return err;
+}
+#endif
+
+#ifdef HAVE_DT_GPU
+int process_gpu(dt_iop_module_t *self,
+                dt_dev_pixelpipe_iop_t *piece,
+                const void *const ivoid,
+                void *const ovoid,
+                const dt_iop_roi_t *const roi_in,
+                const dt_iop_roi_t *const roi_out)
+{
+  const dt_iop_ashift_data_t *const d = piece->data;
+  dt_iop_ashift_gui_data_t *g = self->gui_data;
+
+  /* Preserve preview-pipe buffer capture for interactive perspective fitting */
+  if(self->dev->gui_attached && g && dt_pipe_is_preview(piece->pipe))
+    return DT_GPU_ERR_UNAVAILABLE;
+
+  if(_isneutral(d))
+  {
+    dt_iop_copy_image_roi(ovoid, ivoid, 4, roi_in, roi_out);
+    return DT_GPU_OK;
+  }
+
+  const uint32_t iw = (uint32_t)roi_in->width;
+  const uint32_t ih = (uint32_t)roi_in->height;
+  const uint32_t ow = (uint32_t)roi_out->width;
+  const uint32_t oh = (uint32_t)roi_out->height;
+
+  dt_gpu_device_info_t info;
+  if(dt_gpu_get_device_info(darktable.gpu, &info) != DT_GPU_OK) return DT_GPU_ERR_UNAVAILABLE;
+  const uint64_t need_bytes = ((uint64_t)iw * ih + (uint64_t)ow * oh) * 16ULL;
+  if(need_bytes > (uint64_t)((double)info.available_vram * 0.65)
+     || (uint64_t)iw * ih * 16ULL > info.max_buffer_size
+     || (uint64_t)ow * oh * 16ULL > info.max_buffer_size)
+    return DT_GPU_ERR_OOM;
+
+  const dt_interpolation_t *interpolation = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
+  int interp_mode = 3;
+  switch(interpolation->id)
+  {
+    case DT_INTERPOLATION_BILINEAR: interp_mode = 0; break;
+    case DT_INTERPOLATION_BICUBIC:  interp_mode = 1; break;
+    case DT_INTERPOLATION_LANCZOS2: interp_mode = 2; break;
+    case DT_INTERPOLATION_LANCZOS3: interp_mode = 3; break;
+    default: return DT_GPU_ERR_UNAVAILABLE;
+  }
+
+  float DT_ALIGNED_ARRAY ihomograph[3][3];
+  _homography((float *)ihomograph, d->rotation, d->lensshift_v, d->lensshift_h,
+              d->shear, d->f_length_kb,
+              d->orthocorr, d->aspect,
+              piece->buf_in.width, piece->buf_in.height, ASHIFT_HOMOGRAPH_INVERTED);
+
+  const float fullwidth = (float)piece->buf_out.width / (d->cr - d->cl);
+  const float fullheight = (float)piece->buf_out.height / (d->cb - d->ct);
+  const float cx = roi_out->scale * fullwidth * d->cl;
+  const float cy = roi_out->scale * fullheight * d->ct;
+
+  dt_gpu_image_t *in_img = dt_gpu_image_alloc(darktable.gpu, iw, ih, 16, DT_GPU_MEM_DEVICE_PRIVATE);
+  dt_gpu_image_t *out_img = dt_gpu_image_alloc(darktable.gpu, ow, oh, 16, DT_GPU_MEM_DEVICE_PRIVATE);
+  if(!in_img || !out_img)
+  {
+    dt_gpu_image_free(darktable.gpu, in_img);
+    dt_gpu_image_free(darktable.gpu, out_img);
+    return DT_GPU_ERR_OOM;
+  }
+
+  dt_gpu_ashift_params_t p = { 0 };
+  p.roi_in_x = roi_in->x;
+  p.roi_in_y = roi_in->y;
+  p.roi_out_x = roi_out->x;
+  p.roi_out_y = roi_out->y;
+  p.interp_mode = interp_mode;
+  p.in_scale = roi_in->scale;
+  p.out_scale = roi_out->scale;
+  p.clip_x = cx;
+  p.clip_y = cy;
+  for(int c = 0; c < 3; c++)
+  {
+    p.h_row0[c] = ihomograph[0][c];
+    p.h_row1[c] = ihomograph[1][c];
+    p.h_row2[c] = ihomograph[2][c];
+  }
+
+  dt_gpu_status_t st = dt_gpu_buffer_upload(darktable.gpu, in_img->buffer, ivoid, (size_t)iw * ih * 16, 0);
+  if(st == DT_GPU_OK) st = dt_gpu_op_ashift(darktable.gpu, in_img, out_img, &p);
+  if(st == DT_GPU_OK) st = dt_gpu_sync(darktable.gpu);
+  if(st == DT_GPU_OK) st = dt_gpu_buffer_download(darktable.gpu, out_img->buffer, ovoid, (size_t)ow * oh * 16, 0);
+
+  dt_gpu_image_free(darktable.gpu, in_img);
+  dt_gpu_image_free(darktable.gpu, out_img);
+  return (int)st;
 }
 #endif
 

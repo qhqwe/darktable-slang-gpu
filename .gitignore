@@ -34,3 +34,8 @@ AGENTS.local.md
 
 # cache directories generated for Python tools
 __pycache__/
+
+# Local Slang/GPU build artifacts
+third_party/
+build_shaders/
+build_gpu_check/

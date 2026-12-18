@@ -57,6 +57,9 @@
 #include "common/mipmap_cache.h"
 #include "common/noiseprofiles.h"
 #include "common/opencl.h"
+#ifdef HAVE_DT_GPU
+#include "common/gpu/gpu.h"
+#endif
 #include "common/points.h"
 #include "common/resource_limits.h"
 #include "common/undo.h"
@@ -2406,6 +2409,28 @@ int dt_init(int argc,
 
   dt_splash_screen_set_progress(_("starting OpenCL"));
   darktable.opencl = (dt_opencl_t *)calloc(1, sizeof(dt_opencl_t));
+#ifdef HAVE_DT_GPU
+  dt_pthread_mutex_init(&darktable.gpu_threadsafe, NULL);
+  {
+    char shaderdir[PATH_MAX] = { 0 };
+    dt_loc_get_datadir(shaderdir, sizeof(shaderdir));
+    g_strlcat(shaderdir, "/shaders", sizeof(shaderdir));
+    darktable.gpu = dt_gpu_init(shaderdir, DT_GPU_BACKEND_AUTO);
+    if(darktable.gpu)
+    {
+      dt_gpu_device_info_t ginfo;
+      if(dt_gpu_get_device_info(darktable.gpu, &ginfo) == DT_GPU_OK)
+      {
+        dt_print(DT_DEBUG_ALWAYS,
+                 "[dt_gpu] initialized %s backend on '%s' (VRAM: %.1f MB, UMA: %s)",
+                 dt_gpu_backend_name(ginfo.backend),
+                 ginfo.name,
+                 (double)ginfo.total_vram / (1024.0 * 1024.0),
+                 ginfo.unified_memory ? "yes" : "no");
+      }
+    }
+  }
+#endif
   darktable.points = (dt_points_t *)calloc(1, sizeof(dt_points_t));
   dt_points_init(darktable.points, dt_get_num_threads());
 
@@ -2856,6 +2881,14 @@ void dt_cleanup()
   dt_opencl_cleanup(darktable.opencl);
   free(darktable.opencl);
   darktable.opencl = NULL;
+#ifdef HAVE_DT_GPU
+  if(darktable.gpu)
+  {
+    dt_gpu_shutdown(darktable.gpu);
+    darktable.gpu = NULL;
+  }
+  dt_pthread_mutex_destroy(&darktable.gpu_threadsafe);
+#endif
 #ifdef HAVE_GPHOTO2
   dt_camctl_destroy((dt_camctl_t *)darktable.camctl);
   darktable.camctl = NULL;

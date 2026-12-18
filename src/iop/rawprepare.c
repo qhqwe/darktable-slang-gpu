@@ -19,6 +19,9 @@
 */
 #include "bauhaus/bauhaus.h"
 #include "common/opencl.h"
+#ifdef HAVE_DT_GPU
+#include "common/gpu/gpu_ops.h"
+#endif
 #include "common/imagebuf.h"
 #include "common/image_cache.h"
 #include "common/dng_opcode.h"
@@ -644,6 +647,73 @@ finish:
   }
 
   return err;
+}
+#endif
+
+#ifdef HAVE_DT_GPU
+typedef struct _rawprepare_gpu_ctx_t
+{
+  dt_gpu_rawprepare_params_t params;
+} _rawprepare_gpu_ctx_t;
+
+static dt_gpu_status_t _rawprepare_4f_tile(dt_gpu_ctx_t *ctx,
+                                           dt_gpu_image_t *tile_in,
+                                           dt_gpu_image_t *tile_out,
+                                           const dt_gpu_tile_rect_t *rect,
+                                           void *user_data)
+{
+  (void)rect;
+  const _rawprepare_gpu_ctx_t *rc = (const _rawprepare_gpu_ctx_t *)user_data;
+  return dt_gpu_op_rawprepare_4f(ctx, tile_in, tile_out, &rc->params);
+}
+
+int process_gpu(dt_iop_module_t *self,
+                dt_dev_pixelpipe_iop_t *piece,
+                const void *const ivoid,
+                void *const ovoid,
+                const dt_iop_roi_t *const roi_in,
+                const dt_iop_roi_t *const roi_out)
+{
+  (void)self;
+  const dt_iop_rawprepare_data_t *const d = piece->data;
+  /* Accelerate 4-channel linear scanner/full-color RAW on Metal/Vulkan;
+     1-channel Bayer CFA, detail mask, or DNG Opcode3 gainmaps seamlessly fall back to CPU. */
+  if(piece->pipe->dsc.filters || piece->dsc_in.channels != 4
+     || d->gainmap_opcode3 || piece->pipe->want_detail_mask)
+    return DT_GPU_ERR_UNAVAILABLE;
+
+  const int csx = _compute_proper_crop(piece, roi_in, d->left);
+  const int csy = _compute_proper_crop(piece, roi_in, d->top);
+  if(csx != 0 || csy != 0 || roi_in->width != roi_out->width || roi_in->height != roi_out->height)
+    return DT_GPU_ERR_UNAVAILABLE;
+
+  if(piece->dsc_in.datatype != TYPE_FLOAT)
+    return DT_GPU_ERR_UNAVAILABLE;
+
+  _rawprepare_gpu_ctx_t rc = { 0 };
+  for(int k = 0; k < 4; k++)
+  {
+    rc.params.sub[k] = d->sub[k];
+    rc.params.div[k] = d->div[k];
+    rc.params.rdiv[k] = d->rdiv[k];
+  }
+
+  const size_t row_bytes = (size_t)roi_in->width * 4 * sizeof(float);
+  dt_gpu_tile_config_t cfg = { 0 };
+  cfg.img_width = (uint32_t)roi_out->width;
+  cfg.img_height = (uint32_t)roi_out->height;
+  cfg.in_bpp = 4 * sizeof(float);
+  cfg.out_bpp = 4 * sizeof(float);
+  cfg.buffer_factor = 2.5f;
+  cfg.align = 16;
+
+  const dt_gpu_status_t st = dt_gpu_run_tiled_2d(darktable.gpu, &cfg, ivoid, row_bytes, ovoid, row_bytes,
+                                                 _rawprepare_4f_tile, &rc, NULL);
+  if(st == DT_GPU_OK)
+  {
+    for(int k = 0; k < 4; k++) piece->pipe->dsc.processed_maximum[k] = 1.0f;
+  }
+  return (int)st;
 }
 #endif
 

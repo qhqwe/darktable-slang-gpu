@@ -19,6 +19,9 @@
 #include "bauhaus/bauhaus.h"
 #include "common/darktable.h"
 #include "common/opencl.h"
+#ifdef HAVE_DT_GPU
+#include "common/gpu/gpu_ops.h"
+#endif
 #include "control/control.h"
 #include "develop/develop.h"
 #include "develop/imageop.h"
@@ -375,6 +378,52 @@ int process_cl(dt_iop_module_t *const self, dt_dev_pixelpipe_iop_t *const piece,
   return dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_negadoctor, width, height,
     CLARG(dev_in), CLARG(dev_out), CLARG(width), CLARG(height), CLARG(d->Dmin), CLARG(d->wb_high),
     CLARG(d->offset), CLARG(d->exposure), CLARG(d->black), CLARG(d->gamma), CLARG(d->soft_clip), CLARG(d->soft_clip_comp));
+}
+#endif
+
+#ifdef HAVE_DT_GPU
+static dt_gpu_status_t _negadoctor_gpu_tile(dt_gpu_ctx_t *ctx,
+                                            dt_gpu_image_t *tile_in,
+                                            dt_gpu_image_t *tile_out,
+                                            const dt_gpu_tile_rect_t *rect,
+                                            void *user_data)
+{
+  (void)rect;
+  const dt_iop_negadoctor_data_t *const d = (const dt_iop_negadoctor_data_t *)user_data;
+  dt_gpu_negadoctor_params_t p = { 0 };
+  for(int k = 0; k < 4; k++)
+  {
+    p.Dmin[k] = d->Dmin[k];
+    p.wb_high[k] = d->wb_high[k];
+    p.offset[k] = d->offset[k];
+  }
+  p.exposure = d->exposure;
+  p.black = d->black;
+  p.gamma = d->gamma;
+  p.soft_clip = d->soft_clip;
+  p.soft_clip_comp = d->soft_clip_comp;
+  return dt_gpu_op_negadoctor(ctx, tile_in, tile_out, &p);
+}
+
+int process_gpu(dt_iop_module_t *const self,
+                dt_dev_pixelpipe_iop_t *const piece,
+                const void *const i,
+                void *const o,
+                const dt_iop_roi_t *const roi_in,
+                const dt_iop_roi_t *const roi_out)
+{
+  (void)self;
+  const dt_iop_negadoctor_data_t *const d = piece->data;
+  const size_t row_bytes = (size_t)roi_in->width * 4 * sizeof(float);
+  dt_gpu_tile_config_t cfg = { 0 };
+  cfg.img_width = (uint32_t)roi_out->width;
+  cfg.img_height = (uint32_t)roi_out->height;
+  cfg.in_bpp = 4 * sizeof(float);
+  cfg.out_bpp = 4 * sizeof(float);
+  cfg.buffer_factor = 2.5f;
+  cfg.align = 16;
+  return (int)dt_gpu_run_tiled_2d(darktable.gpu, &cfg, i, row_bytes, o, row_bytes,
+                                  _negadoctor_gpu_tile, (void *)d, NULL);
 }
 #endif
 

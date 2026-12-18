@@ -27,6 +27,9 @@
 #include "common/imagebuf.h"
 #include "common/iop_profile.h"
 #include "common/opencl.h"
+#ifdef HAVE_DT_GPU
+#include "common/gpu/gpu_ops.h"
+#endif
 #include "control/control.h"
 #include "develop/develop.h"
 #include "develop/imageop_gui.h"
@@ -1795,6 +1798,234 @@ void cleanup_global(dt_iop_module_so_t *self)
   dt_opencl_free_kernel(gd->kernel_filmic_bspline_vertical_detail);
   free(self->data);
   self->data = NULL;
+}
+#endif
+
+#ifdef HAVE_DT_GPU
+typedef struct _diffuse_gpu_tile_ctx_t
+{
+  const dt_iop_diffuse_data_t *data;
+  int scales;
+  int iterations;
+  float zoom;
+  dt_gpu_image_t *LF_even;
+  dt_gpu_image_t *LF_odd;
+  dt_gpu_image_t *blur_tmp;
+  dt_gpu_image_t *HF[MAX_NUM_SCALES];
+  dt_gpu_buffer_t *dummy_mask;
+  dt_gpu_kernel_t *k_bh;
+  dt_gpu_kernel_t *k_bvd;
+  dt_gpu_kernel_t *k_pde;
+} _diffuse_gpu_tile_ctx_t;
+
+typedef struct _dt_diffuse_bspline_ubo_t
+{
+  int32_t width, height, stride, mult;
+} _dt_diffuse_bspline_ubo_t;
+
+typedef struct _dt_diffuse_pde_ubo_t
+{
+  int32_t width, height, stride, has_mask;
+  float anisotropy[4];
+  int32_t isotropy_type[4];
+  float regularization;
+  float variance_threshold;
+  float current_radius_square;
+  int32_t mult;
+  float ABCD[4];
+  float strength;
+  float _pad[3];
+} _dt_diffuse_pde_ubo_t;
+
+static dt_gpu_status_t _diffuse_gpu_tile(dt_gpu_ctx_t *ctx,
+                                         dt_gpu_image_t *tile_in,
+                                         dt_gpu_image_t *tile_out,
+                                         const dt_gpu_tile_rect_t *rect,
+                                         void *user_data)
+{
+  (void)rect;
+  _diffuse_gpu_tile_ctx_t *dc = (_diffuse_gpu_tile_ctx_t *)user_data;
+  const dt_iop_diffuse_data_t *const data = dc->data;
+  const uint32_t w = tile_in->width;
+  const uint32_t h = tile_in->height;
+  const uint32_t stride = tile_in->stride_pixels;
+
+  dc->LF_even->width = dc->LF_odd->width = dc->blur_tmp->width = w;
+  dc->LF_even->height = dc->LF_odd->height = dc->blur_tmp->height = h;
+  dc->LF_even->stride_pixels = dc->LF_odd->stride_pixels = dc->blur_tmp->stride_pixels = stride;
+  for(int s = 0; s < dc->scales; s++)
+  {
+    dc->HF[s]->width = w;
+    dc->HF[s]->height = h;
+    dc->HF[s]->stride_pixels = stride;
+  }
+
+  const float anisotropy[4] = {
+    compute_anisotropy_factor(data->anisotropy_first),
+    compute_anisotropy_factor(data->anisotropy_second),
+    compute_anisotropy_factor(data->anisotropy_third),
+    compute_anisotropy_factor(data->anisotropy_fourth)
+  };
+  const int32_t isotropy_type[4] = {
+    (int32_t)check_isotropy_mode(data->anisotropy_first),
+    (int32_t)check_isotropy_mode(data->anisotropy_second),
+    (int32_t)check_isotropy_mode(data->anisotropy_third),
+    (int32_t)check_isotropy_mode(data->anisotropy_fourth)
+  };
+  const float regularization = powf(10.f, data->regularization) - 1.f;
+  const float variance_threshold = powf(10.f, data->variance_threshold);
+
+  dt_gpu_status_t st = DT_GPU_OK;
+  for(int it = 0; it < dc->iterations; it++)
+  {
+    dt_gpu_image_t *iter_in = (it == 0) ? tile_in : tile_out;
+    dt_gpu_image_t *residual = dc->LF_odd;
+
+    for(int s = 0; s < dc->scales; s++)
+    {
+      const int32_t mult = 1 << s;
+      dt_gpu_image_t *b_in = (s == 0) ? iter_in : ((s % 2 != 0) ? dc->LF_odd : dc->LF_even);
+      dt_gpu_image_t *b_out = (s % 2 == 0) ? dc->LF_odd : dc->LF_even;
+
+      _dt_diffuse_bspline_ubo_t pb = { (int32_t)w, (int32_t)h, (int32_t)stride, mult };
+      const dt_gpu_binding_t b1[2] = { { 1, b_in->buffer, 0 }, { 2, dc->blur_tmp->buffer, 0 } };
+      st = dt_gpu_dispatch_2d(ctx, dc->k_bh, w, h, 16, 16, &pb, sizeof(pb), b1, 2);
+      if(st != DT_GPU_OK) return st;
+
+      const dt_gpu_binding_t b2[4] = {
+        { 1, dc->blur_tmp->buffer, 0 },
+        { 2, b_out->buffer, 0 },
+        { 3, b_in->buffer, 0 },
+        { 4, dc->HF[s]->buffer, 0 },
+      };
+      st = dt_gpu_dispatch_2d(ctx, dc->k_bvd, w, h, 16, 16, &pb, sizeof(pb), b2, 4);
+      if(st != DT_GPU_OK) return st;
+
+      residual = b_out;
+    }
+
+    dt_gpu_image_t *temp = (residual == dc->LF_even) ? dc->LF_odd : dc->LF_even;
+    int count = 0;
+    for(int s = dc->scales - 1; s >= 0; s--)
+    {
+      const int32_t mult = 1 << s;
+      const float current_radius = equivalent_sigma_at_step(B_SPLINE_SIGMA, s);
+      const float real_radius = current_radius * dc->zoom;
+      const float norm = expf(-sqf(real_radius - (float)data->radius_center) / sqf(data->radius));
+
+      _dt_diffuse_pde_ubo_t pd = { 0 };
+      pd.width = (int32_t)w;
+      pd.height = (int32_t)h;
+      pd.stride = (int32_t)stride;
+      pd.has_mask = 0;
+      memcpy(pd.anisotropy, anisotropy, sizeof(anisotropy));
+      memcpy(pd.isotropy_type, isotropy_type, sizeof(isotropy_type));
+      pd.regularization = regularization;
+      pd.variance_threshold = variance_threshold;
+      pd.current_radius_square = sqf(current_radius);
+      pd.mult = mult;
+      pd.ABCD[0] = data->first * KAPPA * norm;
+      pd.ABCD[1] = data->second * KAPPA * norm;
+      pd.ABCD[2] = data->third * KAPPA * norm;
+      pd.ABCD[3] = data->fourth * KAPPA * norm;
+      pd.strength = data->sharpness * norm + 1.f;
+
+      dt_gpu_image_t *b_in = (count == 0) ? residual : ((count % 2 != 0) ? temp : residual);
+      dt_gpu_image_t *b_out = (count == 0) ? temp : ((count % 2 != 0) ? residual : temp);
+      if(s == 0) b_out = tile_out;
+
+      const dt_gpu_binding_t b3[4] = {
+        { 1, dc->HF[s]->buffer, 0 },
+        { 2, b_in->buffer, 0 },
+        { 3, dc->dummy_mask, 0 },
+        { 4, b_out->buffer, 0 },
+      };
+      st = dt_gpu_dispatch_2d(ctx, dc->k_pde, w, h, 16, 16, &pd, sizeof(pd), b3, 4);
+      if(st != DT_GPU_OK) return st;
+      count++;
+    }
+  }
+  return DT_GPU_OK;
+}
+
+int process_gpu(dt_iop_module_t *self,
+                dt_dev_pixelpipe_iop_t *piece,
+                const void *const ivoid,
+                void *const ovoid,
+                const dt_iop_roi_t *const roi_in,
+                const dt_iop_roi_t *const roi_out)
+{
+  (void)self;
+  const dt_iop_diffuse_data_t *const data = piece->data;
+  if(dt_pipe_is_fast(piece->pipe))
+  {
+    dt_iop_image_copy_by_size(ovoid, ivoid, roi_out->width, roi_out->height, 4);
+    return DT_GPU_OK;
+  }
+  if(data->threshold > 0.f || piece->colors != 4)
+    return DT_GPU_ERR_UNAVAILABLE;
+
+  const float scale = fmaxf(piece->iscale / roi_in->scale, 1.f);
+  const float final_radius = (data->radius + data->radius_center) * 2.f / scale;
+  const int iterations = MAX(data->iterations, 1);
+  const int diffusion_scales = num_steps_to_reach_equivalent_sigma(B_SPLINE_SIGMA, final_radius);
+  const int scales = CLAMP(diffusion_scales, 1, MAX_NUM_SCALES);
+
+  dt_gpu_kernel_t *k_bh = dt_gpu_kernel_load(darktable.gpu, "diffuse", "blur_2D_Bspline_horizontal");
+  dt_gpu_kernel_t *k_bvd = dt_gpu_kernel_load(darktable.gpu, "diffuse", "blur_2D_Bspline_vertical_detail");
+  dt_gpu_kernel_t *k_pde = dt_gpu_kernel_load(darktable.gpu, "diffuse", "diffuse_pde");
+  if(!k_bh || !k_bvd || !k_pde) return DT_GPU_ERR_SHADER_LOAD;
+
+  const uint32_t overlap = (uint32_t)MIN(256, (1 << scales) * 2);
+  dt_gpu_tile_config_t cfg = { 0 };
+  cfg.img_width = (uint32_t)roi_out->width;
+  cfg.img_height = (uint32_t)roi_out->height;
+  cfg.in_bpp = 16;
+  cfg.out_bpp = 16;
+  cfg.buffer_factor = (float)(scales + 6);
+  cfg.overlap = overlap;
+  cfg.align = 16;
+
+  dt_gpu_tile_plan_t plan;
+  if(dt_gpu_compute_tile_plan(darktable.gpu, &cfg, &plan) != DT_GPU_OK)
+    return DT_GPU_ERR_OOM;
+
+  _diffuse_gpu_tile_ctx_t dc = { 0 };
+  dc.data = data;
+  dc.scales = scales;
+  dc.iterations = iterations;
+  dc.zoom = scale;
+  dc.k_bh = k_bh;
+  dc.k_bvd = k_bvd;
+  dc.k_pde = k_pde;
+
+  const uint32_t tw = plan.max_tile_in_w;
+  const uint32_t th = plan.max_tile_in_h;
+  dc.LF_even = dt_gpu_image_alloc(darktable.gpu, tw, th, 16, DT_GPU_MEM_DEVICE_PRIVATE);
+  dc.LF_odd = dt_gpu_image_alloc(darktable.gpu, tw, th, 16, DT_GPU_MEM_DEVICE_PRIVATE);
+  dc.blur_tmp = dt_gpu_image_alloc(darktable.gpu, tw, th, 16, DT_GPU_MEM_DEVICE_PRIVATE);
+  dc.dummy_mask = dt_gpu_buffer_alloc(darktable.gpu, 16, DT_GPU_MEM_HOST_SHARED);
+  bool ok = dc.LF_even && dc.LF_odd && dc.blur_tmp && dc.dummy_mask;
+  for(int s = 0; s < scales; s++)
+  {
+    dc.HF[s] = dt_gpu_image_alloc(darktable.gpu, tw, th, 16, DT_GPU_MEM_DEVICE_PRIVATE);
+    if(!dc.HF[s]) ok = false;
+  }
+
+  dt_gpu_status_t st = DT_GPU_ERR_OOM;
+  if(ok)
+  {
+    const size_t row_bytes = (size_t)roi_in->width * 16;
+    st = dt_gpu_run_tiled_2d(darktable.gpu, &cfg, ivoid, row_bytes, ovoid, row_bytes,
+                             _diffuse_gpu_tile, &dc, NULL);
+  }
+
+  for(int s = 0; s < scales; s++) dt_gpu_image_free(darktable.gpu, dc.HF[s]);
+  dt_gpu_image_free(darktable.gpu, dc.LF_even);
+  dt_gpu_image_free(darktable.gpu, dc.LF_odd);
+  dt_gpu_image_free(darktable.gpu, dc.blur_tmp);
+  dt_gpu_buffer_free(darktable.gpu, dc.dummy_mask);
+  return (int)st;
 }
 #endif
 

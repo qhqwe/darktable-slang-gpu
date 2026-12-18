@@ -1,0 +1,275 @@
+name: Build Full darktable Packages (Apple Silicon Metal, Intel Mac Metal, Windows Vulkan)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master, slang-gpu ]
+
+env:
+  SLANG_VERSION: "2026.24.1"
+
+jobs:
+  # ============================================================================
+  # 1. Apple Silicon macOS (arm64) -> Native Metal (UMA Zero-Copy) .dmg
+  # ============================================================================
+  macos-apple-silicon-dmg:
+    name: macOS Apple Silicon (Metal UMA) DMG
+    runs-on: macos-15
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
+      SRC_DIR: ${{ github.workspace }}/src
+      BUILD_DIR: ${{ github.workspace }}/src/build
+      INSTALL_PREFIX: ${{ github.workspace }}/src/build/macosx
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: src
+          submodules: false
+      - name: Initialize required submodules
+        run: |
+          cd "${SRC_DIR}"
+          git submodule init
+          git config submodule.src/tests/integration.update none
+          git submodule update --depth 1
+      - name: Fetch Khronos Slang (macOS arm64)
+        run: |
+          mkdir -p "${SRC_DIR}/third_party/slang"
+          curl -fSL "https://github.com/shader-slang/slang/releases/download/v${SLANG_VERSION}/slang-${SLANG_VERSION}-macos-aarch64.tar.gz" \
+            | tar -xz -C "${SRC_DIR}/third_party/slang"
+          "${SRC_DIR}/third_party/slang/bin/slangc" -v
+      - name: Install darktable macOS dependencies (Homebrew arm64 bottles)
+        run: |
+          brew untap --force aws/tap || true
+          brew update >/dev/null || true
+          cd "${SRC_DIR}/.ci"
+          export HOMEBREW_NO_INSTALL_UPGRADE=1
+          brew bundle --verbose || true
+      - name: Configure, Build & Install darktable (Metal + Slang)
+        run: |
+          cmake -S "${SRC_DIR}" -B "${BUILD_DIR}" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="${INSTALL_PREFIX}" \
+            -DBINARY_PACKAGE_BUILD=ON \
+            -DUSE_SLANG_GPU=ON \
+            -DUSE_OPENCL=OFF \
+            -DUSE_GMIC=OFF \
+            -DUSE_OPENCV=OFF \
+            -DUSE_CAMERA_SUPPORT=OFF \
+            -DUSE_MAP=OFF \
+            -DUSE_PORTMIDI=OFF \
+            -DUSE_SDL2=OFF \
+            -DUSE_GRAPHICSMAGICK=OFF \
+            -DUSE_IMAGEMAGICK=OFF \
+            -DDONT_USE_INTERNAL_LIBRAW=ON
+          cmake --build "${BUILD_DIR}" -j
+          cmake --install "${BUILD_DIR}"
+          ls -la "${INSTALL_PREFIX}/share/darktable/shaders/"
+      - name: Package darktable.app & DMG
+        run: |
+          "${SRC_DIR}/packaging/macosx/3_make_hb_darktable_package.sh"
+          "${SRC_DIR}/packaging/macosx/4_make_hb_darktable_dmg.sh"
+          ls -lh "${INSTALL_PREFIX}"/*.dmg
+      - name: Upload Apple Silicon DMG
+        uses: actions/upload-artifact@v4
+        with:
+          name: darktable-slang-metal-macos-arm64
+          path: ${{ env.INSTALL_PREFIX }}/*.dmg
+          retention-days: 14
+
+  # ============================================================================
+  # 2. Intel macOS (x86_64) -> Native Metal (Discrete Staging DMA) .dmg
+  # ============================================================================
+  macos-intel-dmg:
+    name: macOS Intel (Metal) DMG
+    runs-on: macos-15-intel
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+      SRC_DIR: ${{ github.workspace }}/src
+      BUILD_DIR: ${{ github.workspace }}/src/build
+      INSTALL_PREFIX: ${{ github.workspace }}/src/build/macosx
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: src
+          submodules: false
+      - name: Initialize required submodules
+        run: |
+          cd "${SRC_DIR}"
+          git submodule init
+          git config submodule.src/tests/integration.update none
+          git submodule update --depth 1
+      - name: Fetch Khronos Slang (macOS x86_64)
+        run: |
+          mkdir -p "${SRC_DIR}/third_party/slang"
+          curl -fSL "https://github.com/shader-slang/slang/releases/download/v${SLANG_VERSION}/slang-${SLANG_VERSION}-macos-x86_64.tar.gz" \
+            | tar -xz -C "${SRC_DIR}/third_party/slang"
+          "${SRC_DIR}/third_party/slang/bin/slangc" -v
+      - name: Install core darktable dependencies (Homebrew)
+        run: |
+          brew untap --force aws/tap || true
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          export HOMEBREW_NO_INSTALL_UPGRADE=1
+          brew install coreutils cmake ninja pkg-config gettext glib gtk+3 gtk-mac-integration \
+            exiv2 lensfun librsvg pugixml json-glib little-cms2 libraw libomp openexr \
+            jpeg-turbo libpng libtiff webp libavif libheif jpeg-xl openjpeg libarchive \
+            sqlite curl intltool iso-codes adwaita-icon-theme shared-mime-info icu4c || true
+      - name: Configure, Build & Install darktable (Metal + Slang)
+        run: |
+          cmake -S "${SRC_DIR}" -B "${BUILD_DIR}" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="${INSTALL_PREFIX}" \
+            -DBINARY_PACKAGE_BUILD=ON \
+            -DUSE_SLANG_GPU=ON \
+            -DUSE_OPENCL=OFF \
+            -DUSE_GMIC=OFF \
+            -DUSE_OPENCV=OFF \
+            -DUSE_CAMERA_SUPPORT=OFF \
+            -DUSE_MAP=OFF \
+            -DUSE_LUA=OFF \
+            -DUSE_PORTMIDI=OFF \
+            -DUSE_SDL2=OFF \
+            -DUSE_GRAPHICSMAGICK=OFF \
+            -DUSE_IMAGEMAGICK=OFF \
+            -DDONT_USE_INTERNAL_LIBRAW=ON
+          cmake --build "${BUILD_DIR}" -j
+          cmake --install "${BUILD_DIR}"
+          ls -la "${INSTALL_PREFIX}/share/darktable/shaders/"
+      - name: Package darktable.app & DMG
+        run: |
+          "${SRC_DIR}/packaging/macosx/3_make_hb_darktable_package.sh"
+          "${SRC_DIR}/packaging/macosx/4_make_hb_darktable_dmg.sh"
+          ls -lh "${INSTALL_PREFIX}"/*.dmg
+      - name: Upload Intel Mac DMG
+        uses: actions/upload-artifact@v4
+        with:
+          name: darktable-slang-metal-macos-x86_64
+          path: ${{ env.INSTALL_PREFIX }}/*.dmg
+          retention-days: 14
+
+  # ============================================================================
+  # 3. Windows x64 (MSYS2 UCRT64) -> Native Vulkan (Dynamic vulkan-1.dll) .exe + .zip
+  # ============================================================================
+  windows-vulkan-installer:
+    name: Windows x64 (Vulkan) Installer & Portable ZIP
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    env:
+      SRC_DIR: ${{ github.workspace }}/src
+      BUILD_DIR: ${{ github.workspace }}/build
+      INSTALL_PREFIX: ${{ github.workspace }}/install
+    steps:
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          install: >-
+            git
+            intltool
+            po4a
+          pacboy: >-
+            cc:p
+            cmake:p
+            libxslt:p
+            ninja:p
+            python-jsonschema:p
+            curl:p
+            drmingw:p
+            exiv2:p
+            gcc-libs:p
+            gettext:p
+            gtk3:p
+            icu:p
+            imath:p
+            iso-codes:p
+            lcms2:p
+            lensfun:p
+            libarchive:p
+            libavif:p
+            libheif:p
+            libjpeg-turbo:p
+            libjxl:p
+            libpng:p
+            libraw:p
+            librsvg:p
+            libsecret:p
+            libtiff:p
+            libwebp:p
+            libxml2:p
+            lua54:p
+            omp:p
+            openexr:p
+            openjpeg2:p
+            pugixml:p
+            sqlite3:p
+            vulkan-headers:p
+            webp-pixbuf-loader:p
+            zlib:p
+          update: true
+      - run: git config --global core.autocrlf input
+        shell: bash
+      - uses: actions/checkout@v4
+        with:
+          path: src
+          submodules: false
+      - name: Initialize required submodules
+        run: |
+          cd "$(cygpath "${SRC_DIR}")"
+          git submodule init
+          git config submodule.src/tests/integration.update none
+          git submodule update --depth 1
+      - name: Fetch Khronos Slang (Windows x86_64)
+        run: |
+          SRC_U="$(cygpath "${SRC_DIR}")"
+          mkdir -p "${SRC_U}/third_party/slang"
+          curl -fSL -o slang.zip "https://github.com/shader-slang/slang/releases/download/v${SLANG_VERSION}/slang-${SLANG_VERSION}-windows-x86_64.zip"
+          unzip -q slang.zip -d "${SRC_U}/third_party/slang"
+          rm -f slang.zip
+          "${SRC_U}/third_party/slang/bin/slangc.exe" -v
+      - name: Configure, Build & Install darktable (Vulkan + Slang)
+        run: |
+          SRC_U="$(cygpath "${SRC_DIR}")"
+          BLD_U="$(cygpath "${BUILD_DIR}")"
+          INS_U="$(cygpath "${INSTALL_PREFIX}")"
+          cmake -S "${SRC_U}" -B "${BLD_U}" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="${INS_U}" \
+            -DBINARY_PACKAGE_BUILD=ON \
+            -DUSE_SLANG_GPU=ON \
+            -DUSE_OPENCL=ON \
+            -DUSE_GMIC=OFF \
+            -DUSE_OPENCV=OFF \
+            -DUSE_CAMERA_SUPPORT=OFF \
+            -DUSE_MAP=OFF \
+            -DUSE_PORTMIDI=OFF \
+            -DUSE_SDL2=OFF \
+            -DUSE_GRAPHICSMAGICK=OFF \
+            -DUSE_IMAGEMAGICK=OFF \
+            -DDONT_USE_INTERNAL_LIBRAW=ON
+          cmake --build "${BLD_U}" -j
+          cmake --install "${BLD_U}"
+          ls -la "${INS_U}/share/darktable/shaders/"
+      - name: Create Inno Setup Installer (.exe) & Portable ZIP
+        shell: pwsh
+        run: |
+          $ins = "${{ env.INSTALL_PREFIX }}"
+          $bld = "${{ env.BUILD_DIR }}"
+          Compress-Archive -Path "$ins\*" -DestinationPath "$bld\darktable-slang-vulkan-windows-x64-portable.zip" -Force
+          if (Test-Path "$bld\darktable.iss") {
+            choco install innosetup --no-progress -y
+            Copy-Item "$bld\darktable.iss" "$ins\"
+            Push-Location "$ins"
+            & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "darktable.iss"
+            if (Test-Path "Output\*.exe") {
+              Move-Item "Output\*.exe" "$bld\" -Force
+            }
+            Pop-Location
+          }
+      - name: Upload Windows Installer & Portable ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: darktable-slang-vulkan-windows-x64
+          path: |
+            ${{ env.BUILD_DIR }}/*.exe
+            ${{ env.BUILD_DIR }}/*-portable.zip
+          retention-days: 14

@@ -295,6 +295,17 @@ DEFAULT(int, process_tiling_cl, struct dt_iop_module_t *self,
                                 const int bpp);
 #endif
 
+#ifdef HAVE_DT_GPU
+/** Cross-platform Khronos Slang GPU path (Metal on macOS Intel/Apple Silicon, Vulkan on Windows/Linux).
+ *  Returns 0 (DT_GPU_OK) on success; non-zero transparently falls back to CPU process()/process_tiling(). */
+OPTIONAL(int, process_gpu, struct dt_iop_module_t *self,
+                           struct dt_dev_pixelpipe_iop_t *piece,
+                           const void *const i,
+                           void *const o,
+                           const struct dt_iop_roi_t *const roi_in,
+                           const struct dt_iop_roi_t *const roi_out);
+#endif
+
 /** this functions are used for distort iop
  * points is an array of float {x1,y1,x2,y2,...}
  * size is 2*points_count */

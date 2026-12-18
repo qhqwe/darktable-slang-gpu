@@ -24,6 +24,9 @@
 #include "common/imagebuf.h"
 #include "common/iop_profile.h"
 #include "common/opencl.h"
+#ifdef HAVE_DT_GPU
+#include "common/gpu/gpu_ops.h"
+#endif
 #include "common/utility.h"
 #include "control/conf.h"
 #include "control/control.h"
@@ -330,7 +333,7 @@ static float _lerp_lut(const float *const lut, const float v)
   return mixf(l1, l2, f);
 }
 
-#ifdef HAVE_OPENCL
+#if defined(HAVE_OPENCL) || defined(HAVE_DT_GPU)
 // sample xform on a CLUT_LEVEL^3 grid over the Lab range LittleCMS encodes
 // floats in (L 0..100, a and b -128..127), the first channel varying fastest
 // as in the lut3d module.
@@ -372,6 +375,65 @@ static float *_bake_clut(cmsHTRANSFORM xform)
   dt_free_align(lab);
   dt_free_align(rgb);
   return clut;
+}
+#endif
+
+#ifdef HAVE_DT_GPU
+typedef struct _colorout_gpu_clut_ctx_t
+{
+  dt_gpu_buffer_t *clut_buf;
+  int32_t level;
+  bool clip;
+} _colorout_gpu_clut_ctx_t;
+
+static dt_gpu_status_t _colorout_gpu_clut_tile(dt_gpu_ctx_t *ctx,
+                                               dt_gpu_image_t *tile_in,
+                                               dt_gpu_image_t *tile_out,
+                                               const dt_gpu_tile_rect_t *rect,
+                                               void *user_data)
+{
+  (void)rect;
+  const _colorout_gpu_clut_ctx_t *c = (const _colorout_gpu_clut_ctx_t *)user_data;
+  return dt_gpu_op_colorout_clut(ctx, tile_in, tile_out, c->clut_buf, c->level, c->clip, false);
+}
+
+int process_gpu(dt_iop_module_t *self,
+                dt_dev_pixelpipe_iop_t *piece,
+                const void *const i,
+                void *const o,
+                const dt_iop_roi_t *const roi_in,
+                const dt_iop_roi_t *const roi_out)
+{
+  (void)self;
+  dt_iop_colorout_data_t *d = piece->data;
+  if(d->type == DT_COLORSPACE_LAB || dt_is_valid_colormatrix(d->cmatrix[0][0]) || !d->xform || d->hdr_transfer)
+    return DT_GPU_ERR_UNAVAILABLE;
+
+  if(!d->clut) d->clut = _bake_clut(d->xform);
+  if(!d->clut) return DT_GPU_ERR_OOM;
+
+  const size_t clut_bytes = sizeof(float) * 3 * CLUT_LEVEL * CLUT_LEVEL * CLUT_LEVEL;
+  dt_gpu_buffer_t *clut_buf = dt_gpu_buffer_alloc(darktable.gpu, clut_bytes, DT_GPU_MEM_DEVICE_PRIVATE);
+  if(!clut_buf) return DT_GPU_ERR_OOM;
+
+  dt_gpu_status_t st = dt_gpu_buffer_upload(darktable.gpu, clut_buf, d->clut, clut_bytes, 0);
+  if(st == DT_GPU_OK)
+  {
+    _colorout_gpu_clut_ctx_t cctx = { clut_buf, CLUT_LEVEL, d->clip ? true : false };
+    const size_t row_bytes = (size_t)roi_in->width * 4 * sizeof(float);
+    dt_gpu_tile_config_t cfg = { 0 };
+    cfg.img_width = (uint32_t)roi_out->width;
+    cfg.img_height = (uint32_t)roi_out->height;
+    cfg.in_bpp = 4 * sizeof(float);
+    cfg.out_bpp = 4 * sizeof(float);
+    cfg.buffer_factor = 2.5f;
+    cfg.fixed_overhead = clut_bytes;
+    cfg.align = 16;
+    st = dt_gpu_run_tiled_2d(darktable.gpu, &cfg, i, row_bytes, o, row_bytes,
+                             _colorout_gpu_clut_tile, &cctx, NULL);
+  }
+  dt_gpu_buffer_free(darktable.gpu, clut_buf);
+  return (int)st;
 }
 #endif
 

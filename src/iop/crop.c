@@ -22,6 +22,9 @@
 #include "common/interpolation.h"
 #include "common/math.h"
 #include "common/opencl.h"
+#ifdef HAVE_DT_GPU
+#include "common/gpu/gpu_ops.h"
+#endif
 #include "control/conf.h"
 #include "control/control.h"
 #include "develop/develop.h"
@@ -614,6 +617,23 @@ int process_cl(dt_iop_module_t *self,
 {
   const size_t region[2] = { roi_out->width, roi_out->height };
   return dt_opencl_enqueue_copy_image(piece->pipe->devid, dev_in, dev_out, CLIMG_ORIGIN, CLIMG_ORIGIN, region);
+}
+#endif
+
+#ifdef HAVE_DT_GPU
+int process_gpu(dt_iop_module_t *self,
+                dt_dev_pixelpipe_iop_t *piece,
+                const void *const ivoid,
+                void *const ovoid,
+                const dt_iop_roi_t *const roi_in,
+                const dt_iop_roi_t *const roi_out)
+{
+  (void)self;
+  (void)piece;
+  /* Pure host-to-host ROI copy is faster directly via memcpy than a PCIe round-trip when
+     not already GPU-resident; keep crop instant and zero-VRAM on 300MP images. */
+  dt_iop_copy_image_roi(ovoid, ivoid, 4, roi_in, roi_out);
+  return DT_GPU_OK;
 }
 #endif
 

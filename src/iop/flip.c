@@ -26,6 +26,9 @@
 #include "common/debug.h"
 #include "common/image.h"
 #include "common/opencl.h"
+#ifdef HAVE_DT_GPU
+#include "common/gpu/gpu_ops.h"
+#endif
 #include "control/conf.h"
 #include "control/control.h"
 #include "develop/develop.h"
@@ -461,6 +464,62 @@ int process_cl(dt_iop_module_t *self,
     CLARG(dev_in), CLARG(dev_out),
     CLARG(roi_out->width), CLARG(roi_out->height), CLARG(width), CLARG(height),
     CLARG(swap), CLARG(bx), CLARG(ax.s), CLARG(by), CLARG(ay.s));
+}
+#endif
+
+#ifdef HAVE_DT_GPU
+int process_gpu(dt_iop_module_t *self,
+                dt_dev_pixelpipe_iop_t *piece,
+                const void *const ivoid,
+                void *const ovoid,
+                const dt_iop_roi_t *const roi_in,
+                const dt_iop_roi_t *const roi_out)
+{
+  (void)self;
+  if(piece->colors != 4) return DT_GPU_ERR_UNAVAILABLE;
+
+  const dt_iop_flip_data_t *const data = piece->data;
+  const uint32_t iw = (uint32_t)roi_in->width;
+  const uint32_t ih = (uint32_t)roi_in->height;
+  const uint32_t ow = (uint32_t)roi_out->width;
+  const uint32_t oh = (uint32_t)roi_out->height;
+
+  dt_gpu_device_info_t info;
+  if(dt_gpu_get_device_info(darktable.gpu, &info) != DT_GPU_OK) return DT_GPU_ERR_UNAVAILABLE;
+  const uint64_t need_bytes = ((uint64_t)iw * ih + (uint64_t)ow * oh) * 16ULL;
+  if(need_bytes > (uint64_t)((double)info.available_vram * 0.65)
+     || (uint64_t)iw * ih * 16ULL > info.max_buffer_size
+     || (uint64_t)ow * oh * 16ULL > info.max_buffer_size)
+    return DT_GPU_ERR_OOM; /* 300MP non-point-to-point flip falls back to CPU gather cleanly */
+
+  dt_gpu_image_t *in_img = dt_gpu_image_alloc(darktable.gpu, iw, ih, 16, DT_GPU_MEM_DEVICE_PRIVATE);
+  dt_gpu_image_t *out_img = dt_gpu_image_alloc(darktable.gpu, ow, oh, 16, DT_GPU_MEM_DEVICE_PRIVATE);
+  if(!in_img || !out_img)
+  {
+    dt_gpu_image_free(darktable.gpu, in_img);
+    dt_gpu_image_free(darktable.gpu, out_img);
+    return DT_GPU_ERR_OOM;
+  }
+
+  _flip_axis_t ax, ay;
+  _axis(piece, data->orientation, roi_out, TRUE, &ax);
+  _axis(piece, data->orientation, roi_out, FALSE, &ay);
+
+  dt_gpu_crop_flip_params_t p = { 0 };
+  p.swap_xy = (data->orientation & ORIENTATION_SWAP_XY) ? 1 : 0;
+  p.bx = ax.b - roi_in->x;
+  p.sx = ax.s;
+  p.by = ay.b - roi_in->y;
+  p.sy = ay.s;
+
+  dt_gpu_status_t st = dt_gpu_buffer_upload(darktable.gpu, in_img->buffer, ivoid, (size_t)iw * ih * 16, 0);
+  if(st == DT_GPU_OK) st = dt_gpu_op_crop_flip(darktable.gpu, in_img, out_img, &p);
+  if(st == DT_GPU_OK) st = dt_gpu_sync(darktable.gpu);
+  if(st == DT_GPU_OK) st = dt_gpu_buffer_download(darktable.gpu, out_img->buffer, ovoid, (size_t)ow * oh * 16, 0);
+
+  dt_gpu_image_free(darktable.gpu, in_img);
+  dt_gpu_image_free(darktable.gpu, out_img);
+  return (int)st;
 }
 #endif
 

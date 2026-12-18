@@ -19,6 +19,9 @@
 #include "bauhaus/bauhaus.h"
 #include "common/imagebuf.h"
 #include "common/opencl.h"
+#ifdef HAVE_DT_GPU
+#include "common/gpu/gpu_ops.h"
+#endif
 #include "control/control.h"
 #include "develop/develop.h"
 #include "develop/imageop.h"
@@ -229,6 +232,81 @@ error:
   dt_opencl_release_mem_object(dev_tmp);
   dt_free_align(mat);
   return err;
+}
+#endif
+
+#ifdef HAVE_DT_GPU
+typedef struct _sharpen_gpu_ctx_t
+{
+  dt_gpu_sharpen_params_t params;
+  dt_gpu_image_t *scratch_a;
+  dt_gpu_image_t *scratch_b;
+} _sharpen_gpu_ctx_t;
+
+static dt_gpu_status_t _sharpen_gpu_tile(dt_gpu_ctx_t *ctx,
+                                         dt_gpu_image_t *tile_in,
+                                         dt_gpu_image_t *tile_out,
+                                         const dt_gpu_tile_rect_t *rect,
+                                         void *user_data)
+{
+  (void)rect;
+  _sharpen_gpu_ctx_t *sc = (_sharpen_gpu_ctx_t *)user_data;
+  sc->scratch_a->width = tile_in->width;
+  sc->scratch_a->height = tile_in->height;
+  sc->scratch_a->stride_pixels = tile_in->stride_pixels;
+  sc->scratch_b->width = tile_in->width;
+  sc->scratch_b->height = tile_in->height;
+  sc->scratch_b->stride_pixels = tile_in->stride_pixels;
+  return dt_gpu_op_sharpen(ctx, tile_in, tile_out, sc->scratch_a, sc->scratch_b, &sc->params);
+}
+
+int process_gpu(dt_iop_module_t *self,
+                dt_dev_pixelpipe_iop_t *piece,
+                const void *const i,
+                void *const o,
+                const dt_iop_roi_t *const roi_in,
+                const dt_iop_roi_t *const roi_out)
+{
+  (void)self;
+  const dt_iop_sharpen_data_t *const d = piece->data;
+  const int rad = MIN(MAXR, (int)ceilf(d->radius * roi_in->scale / piece->iscale));
+  if(rad <= 0 || roi_in->width < 2 * rad + 1 || roi_in->height < 2 * rad + 1)
+    return DT_GPU_ERR_INVALID_ARG;
+
+  dt_gpu_tile_config_t cfg = { 0 };
+  cfg.img_width = (uint32_t)roi_out->width;
+  cfg.img_height = (uint32_t)roi_out->height;
+  cfg.in_bpp = 4 * sizeof(float);
+  cfg.out_bpp = 4 * sizeof(float);
+  cfg.buffer_factor = 4.5f;
+  cfg.overlap = (uint32_t)rad;
+  cfg.align = 16;
+
+  dt_gpu_tile_plan_t plan;
+  if(dt_gpu_compute_tile_plan(darktable.gpu, &cfg, &plan) != DT_GPU_OK)
+    return DT_GPU_ERR_OOM;
+
+  _sharpen_gpu_ctx_t sc = { 0 };
+  sc.params.radius = d->radius * roi_in->scale / piece->iscale;
+  sc.params.amount = d->amount;
+  sc.params.threshold = d->threshold;
+  sc.scratch_a = dt_gpu_image_alloc(darktable.gpu, plan.max_tile_in_w, plan.max_tile_in_h,
+                                    4 * sizeof(float), DT_GPU_MEM_DEVICE_PRIVATE);
+  sc.scratch_b = dt_gpu_image_alloc(darktable.gpu, plan.max_tile_in_w, plan.max_tile_in_h,
+                                    4 * sizeof(float), DT_GPU_MEM_DEVICE_PRIVATE);
+  if(!sc.scratch_a || !sc.scratch_b)
+  {
+    dt_gpu_image_free(darktable.gpu, sc.scratch_a);
+    dt_gpu_image_free(darktable.gpu, sc.scratch_b);
+    return DT_GPU_ERR_OOM;
+  }
+
+  const size_t row_bytes = (size_t)roi_in->width * 4 * sizeof(float);
+  const dt_gpu_status_t st = dt_gpu_run_tiled_2d(darktable.gpu, &cfg, i, row_bytes, o, row_bytes,
+                                                 _sharpen_gpu_tile, &sc, NULL);
+  dt_gpu_image_free(darktable.gpu, sc.scratch_a);
+  dt_gpu_image_free(darktable.gpu, sc.scratch_b);
+  return (int)st;
 }
 #endif
 

@@ -24,6 +24,9 @@
 #include "common/darktable_ucs_22_helpers.h"
 #include "common/gamut_mapping.h"
 #include "common/opencl.h"
+#ifdef HAVE_DT_GPU
+#include "common/gpu/gpu_ops.h"
+#endif
 #include "develop/blend.h"
 #include "develop/imageop.h"
 #include "develop/imageop_math.h"
@@ -1093,6 +1096,116 @@ void cleanup_global(dt_iop_module_so_t *self)
   dt_opencl_free_kernel(gd->kernel_colorbalance_rgb);
   free(self->data);
   self->data = NULL;
+}
+#endif
+
+#ifdef HAVE_DT_GPU
+typedef struct _colorbalancergb_gpu_ctx_t
+{
+  dt_gpu_colorbalancergb_params_t params;
+  dt_gpu_buffer_t *gamut_lut_buf;
+} _colorbalancergb_gpu_ctx_t;
+
+static dt_gpu_status_t _colorbalancergb_gpu_tile(dt_gpu_ctx_t *ctx,
+                                                 dt_gpu_image_t *tile_in,
+                                                 dt_gpu_image_t *tile_out,
+                                                 const dt_gpu_tile_rect_t *rect,
+                                                 void *user_data)
+{
+  (void)rect;
+  const _colorbalancergb_gpu_ctx_t *c = (const _colorbalancergb_gpu_ctx_t *)user_data;
+  return dt_gpu_op_colorbalancergb(ctx, tile_in, tile_out, c->gamut_lut_buf, &c->params);
+}
+
+int process_gpu(dt_iop_module_t *self,
+                dt_dev_pixelpipe_iop_t *piece,
+                const void *const ivoid,
+                void *const ovoid,
+                const dt_iop_roi_t *const roi_in,
+                const dt_iop_roi_t *const roi_out)
+{
+  const dt_iop_colorbalancergb_data_t *const d = piece->data;
+  const dt_iop_colorbalancergb_gui_data_t *const g = self->gui_data;
+
+  if(piece->colors != 4 || d->saturation_formula != DT_COLORBALANCE_SATURATION_DTUCS)
+    return DT_GPU_ERR_UNAVAILABLE;
+
+  if(self->dev->gui_attached && g && dt_pipe_is_full(piece->pipe))
+  {
+    dt_iop_gui_enter_critical_section(self);
+    const gboolean mask_display = g->mask_display;
+    dt_iop_gui_leave_critical_section(self);
+    if(mask_display) return DT_GPU_ERR_UNAVAILABLE;
+  }
+
+  const dt_iop_order_iccprofile_info_t *const work_profile
+      = dt_ioppr_get_pipe_current_profile_info(self, piece->pipe);
+  if(!work_profile) return DT_GPU_ERR_UNAVAILABLE;
+
+  dt_colormatrix_t input_matrix, output_matrix;
+  dt_colormatrix_mul(output_matrix, XYZ_D50_to_D65_CAT16, work_profile->matrix_in);
+  dt_colormatrix_mul(input_matrix, XYZ_D65_to_LMS_2006_D65, output_matrix);
+  dt_colormatrix_mul(output_matrix, work_profile->matrix_out, XYZ_D65_to_D50_CAT16);
+
+  _colorbalancergb_gpu_ctx_t cctx = { 0 };
+  for(int k = 0; k < 3; k++)
+  {
+    cctx.params.mat_in_0[k] = input_matrix[0][k];
+    cctx.params.mat_in_1[k] = input_matrix[1][k];
+    cctx.params.mat_in_2[k] = input_matrix[2][k];
+    cctx.params.mat_out_0[k] = output_matrix[0][k];
+    cctx.params.mat_out_1[k] = output_matrix[1][k];
+    cctx.params.mat_out_2[k] = output_matrix[2][k];
+  }
+  cctx.params.shadows_weight = d->shadows_weight;
+  cctx.params.highlights_weight = d->highlights_weight;
+  cctx.params.midtones_weight = d->midtones_weight;
+  cctx.params.mask_grey_fulcrum = d->mask_grey_fulcrum;
+  cctx.params.hue_rot[0] = cosf(d->hue_angle);
+  cctx.params.hue_rot[1] = -sinf(d->hue_angle);
+  cctx.params.hue_rot[2] = sinf(d->hue_angle);
+  cctx.params.hue_rot[3] = cosf(d->hue_angle);
+  cctx.params.chroma_global = d->chroma_global;
+  cctx.params.vibrance = d->vibrance;
+  cctx.params.brilliance_global = d->brilliance_global;
+  cctx.params.saturation_global = d->saturation_global;
+  for(int k = 0; k < 4; k++)
+  {
+    cctx.params.chroma[k] = d->chroma[k];
+    cctx.params.global_offset[k] = d->global[k];
+    cctx.params.shadows[k] = d->shadows[k];
+    cctx.params.highlights[k] = d->highlights[k];
+    cctx.params.midtones[k] = d->midtones[k];
+    cctx.params.brilliance[k] = d->brilliance[k];
+    cctx.params.saturation[k] = d->saturation[k];
+  }
+  cctx.params.white_fulcrum = d->white_fulcrum;
+  cctx.params.midtones_Y = d->midtones_Y;
+  cctx.params.grey_fulcrum = d->grey_fulcrum;
+  cctx.params.contrast = d->contrast;
+  cctx.params.L_white = Y_to_dt_UCS_L_star(d->white_fulcrum);
+  cctx.params.saturation_formula = (int32_t)d->saturation_formula;
+
+  const size_t lut_bytes = LUT_ELEM * sizeof(float);
+  cctx.gamut_lut_buf = dt_gpu_buffer_alloc(darktable.gpu, lut_bytes, DT_GPU_MEM_HOST_SHARED);
+  if(!cctx.gamut_lut_buf) return DT_GPU_ERR_OOM;
+
+  dt_gpu_status_t st = dt_gpu_buffer_upload(darktable.gpu, cctx.gamut_lut_buf, d->gamut_LUT, lut_bytes, 0);
+  if(st == DT_GPU_OK)
+  {
+    const size_t row_bytes = (size_t)roi_in->width * 16;
+    dt_gpu_tile_config_t cfg = { 0 };
+    cfg.img_width = (uint32_t)roi_out->width;
+    cfg.img_height = (uint32_t)roi_out->height;
+    cfg.in_bpp = 16;
+    cfg.out_bpp = 16;
+    cfg.buffer_factor = 2.5f;
+    cfg.align = 16;
+    st = dt_gpu_run_tiled_2d(darktable.gpu, &cfg, ivoid, row_bytes, ovoid, row_bytes,
+                             _colorbalancergb_gpu_tile, &cctx, NULL);
+  }
+  dt_gpu_buffer_free(darktable.gpu, cctx.gamut_lut_buf);
+  return (int)st;
 }
 #endif
 
