@@ -59,6 +59,8 @@ dt_job_t *dt_image_load_job_create(dt_imgid_t id, dt_mipmap_size_t mip)
   dt_control_job_set_params_with_size(job, params, sizeof(dt_image_load_t), free);
   params->imgid = id;
   params->mip = mip;
+  if(mip < DT_MIPMAP_F)
+    dt_control_job_set_serial_thumb(job);
   return job;
 }
 

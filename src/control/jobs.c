@@ -55,6 +55,7 @@ typedef struct _dt_job_t
   char description[DT_CONTROL_DESCRIPTION_LEN];
   dt_view_type_flags_t view_creator;
   gboolean is_synchronous;
+  gboolean is_serial_thumb;
 } _dt_job_t;
 
 /** check if two jobs are to be considered equal. a simple memcmp won't work since the mutexes probably won't
@@ -274,8 +275,8 @@ static _dt_job_t *_control_schedule_job(dt_control_t *control)
   {
     if(control->queues[i] == NULL) continue;
     if(control->export_scheduled && i == DT_JOB_QUEUE_USER_EXPORT) continue;
-    if(serial_thumbs && control->system_fg_running > 0 && i == DT_JOB_QUEUE_SYSTEM_FG) continue;
     _dt_job_t *_job = (_dt_job_t *)control->queues[i]->data;
+    if(serial_thumbs && control->system_fg_running > 0 && _job->is_serial_thumb) continue;
     if(_job->priority > max_priority)
     {
       max_priority = _job->priority;
@@ -299,7 +300,7 @@ static _dt_job_t *_control_schedule_job(dt_control_t *control)
   *queue = g_list_delete_link(*queue, *queue);
   control->queue_length[winner_queue]--;
   if(winner_queue == DT_JOB_QUEUE_USER_EXPORT) control->export_scheduled = TRUE;
-  if(winner_queue == DT_JOB_QUEUE_SYSTEM_FG) control->system_fg_running++;
+  if(job->is_serial_thumb) control->system_fg_running++;
 
   // and place it in scheduled job array (for job deduping)
   control->job[_control_get_threadid()] = job;
@@ -346,7 +347,7 @@ static gboolean _control_run_job(dt_control_t *control)
   dt_pthread_mutex_lock(&control->queue_mutex);
   control->job[_control_get_threadid()] = NULL;
   if(job->queue == DT_JOB_QUEUE_USER_EXPORT) control->export_scheduled = FALSE;
-  if(job->queue == DT_JOB_QUEUE_SYSTEM_FG && control->system_fg_running > 0) control->system_fg_running--;
+  if(job->is_serial_thumb && control->system_fg_running > 0) control->system_fg_running--;
   dt_pthread_mutex_unlock(&control->queue_mutex);
 
   // and free it
@@ -581,6 +582,11 @@ void dt_control_job_add_progress(dt_job_t *job, const char *message, const gbool
   job->progress = dt_control_progress_create(TRUE, message);
   if(cancellable)
     dt_control_progress_attach_job(job->progress, job);
+}
+
+void dt_control_job_set_serial_thumb(dt_job_t *job)
+{
+  if(job) job->is_serial_thumb = TRUE;
 }
 
 void dt_control_job_set_progress_message(dt_job_t *job, const char *message, ...)
