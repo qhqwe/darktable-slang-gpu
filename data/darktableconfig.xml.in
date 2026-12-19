@@ -2712,6 +2712,13 @@
     <longdescription/>
   </dtconfig>
   <dtconfig prefs="processing" section="general">
+    <name>display/enable_hdr</name>
+    <type>bool</type>
+    <default>false</default>
+    <shortdescription>enable HDR display output (EDR / Wayland HDR)</shortdescription>
+    <longdescription>when disabled (default), darktable uses classic SDR display rendering and system/custom ICC profiles identical to older versions without triggering macOS EDR or HDR mode.\nenable this only if you are actively editing HDR images on an HDR monitor. takes effect immediately after closing preferences.</longdescription>
+  </dtconfig>
+  <dtconfig prefs="processing" section="general">
     <name>plugins/lighttable/export/force_lcms2</name>
     <type>bool</type>
     <default>false</default>

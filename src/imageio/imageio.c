@@ -1079,15 +1079,16 @@ typedef struct _dt_fast_tiff_ifd_t
   uint32_t rows_per_strip;
   uint32_t strip_count;
   uint32_t strip_offsets_type;
-  uint32_t strip_offsets_pos;
-  uint32_t strip_offsets_inline;
+  uint64_t strip_offsets_pos;
+  uint64_t strip_offsets_inline;
+  uint8_t strip_offsets_inline_raw[8];
   uint32_t tile_width;
   uint32_t has_active_area;
   uint32_t has_black;
   uint32_t black_level[4];
   uint32_t has_white;
   uint32_t white_level;
-  uint32_t icc_pos;
+  uint64_t icc_pos;
   uint32_t icc_len;
   uint16_t illum1;
   uint16_t illum2;
@@ -1112,7 +1113,14 @@ static inline uint32_t _dt_rd32(const uint8_t *p, gboolean big_endian)
     : (((uint32_t)p[3] << 24) | ((uint32_t)p[2] << 16) | ((uint32_t)p[1] << 8) | p[0]);
 }
 
-static gboolean _dt_read_srat9(FILE *fp, uint32_t pos, gboolean big_endian, float out[9])
+static inline uint64_t _dt_rd64(const uint8_t *p, gboolean big_endian)
+{
+  return big_endian
+    ? (((uint64_t)_dt_rd32(p, TRUE) << 32) | (uint64_t)_dt_rd32(p + 4, TRUE))
+    : (((uint64_t)_dt_rd32(p + 4, FALSE) << 32) | (uint64_t)_dt_rd32(p, FALSE));
+}
+
+static gboolean _dt_read_srat9(FILE *fp, uint64_t pos, gboolean big_endian, float out[9])
 {
   uint8_t buf[72];
   if(_DT_FSEEK64(fp, pos) != 0 || fread(buf, 1, 72, fp) != 72) return FALSE;
@@ -1127,10 +1135,11 @@ static gboolean _dt_read_srat9(FILE *fp, uint32_t pos, gboolean big_endian, floa
 }
 
 static gboolean _dt_parse_tiff_ifd(FILE *fp,
-                                   uint32_t ifd_off,
+                                   uint64_t ifd_off,
                                    gboolean big_endian,
+                                   gboolean bigtiff,
                                    _dt_fast_tiff_ifd_t *out,
-                                   uint32_t *subifds,
+                                   uint64_t *subifds,
                                    int *num_subifds,
                                    int max_subifds)
 {
@@ -1139,106 +1148,160 @@ static gboolean _dt_parse_tiff_ifd(FILE *fp,
   out->compression = 1;
 
   if(_DT_FSEEK64(fp, ifd_off) != 0) return FALSE;
-  uint8_t cnt_buf[2];
-  if(fread(cnt_buf, 1, 2, fp) != 2) return FALSE;
-  const uint16_t n_entries = _dt_rd16(cnt_buf, big_endian);
+  uint64_t n_entries = 0;
+  if(bigtiff)
+  {
+    uint8_t cnt_buf[8];
+    if(fread(cnt_buf, 1, 8, fp) != 8) return FALSE;
+    n_entries = _dt_rd64(cnt_buf, big_endian);
+  }
+  else
+  {
+    uint8_t cnt_buf[2];
+    if(fread(cnt_buf, 1, 2, fp) != 2) return FALSE;
+    n_entries = _dt_rd16(cnt_buf, big_endian);
+  }
   if(n_entries == 0 || n_entries > 4096) return FALSE;
 
-  uint8_t *entries = malloc((size_t)n_entries * 12);
+  const size_t entry_sz = bigtiff ? 20 : 12;
+  const size_t inline_max = bigtiff ? 8 : 4;
+  uint8_t *entries = malloc((size_t)n_entries * entry_sz);
   if(!entries) return FALSE;
-  if(fread(entries, 12, n_entries, fp) != n_entries)
+  if(fread(entries, entry_sz, (size_t)n_entries, fp) != (size_t)n_entries)
   {
     free(entries);
     return FALSE;
   }
 
-  for(uint16_t e = 0; e < n_entries; e++)
+  for(uint64_t e = 0; e < n_entries; e++)
   {
-    const uint8_t *ep = entries + (size_t)e * 12;
+    const uint8_t *ep = entries + (size_t)e * entry_sz;
     const uint16_t tag = _dt_rd16(ep, big_endian);
     const uint16_t typ = _dt_rd16(ep + 2, big_endian);
-    const uint32_t cnt = _dt_rd32(ep + 4, big_endian);
-    const uint32_t val32 = _dt_rd32(ep + 8, big_endian);
-    const uint32_t val_scalar = (typ == 3 && cnt == 1) ? _dt_rd16(ep + 8, big_endian) : val32;
+    const uint64_t cnt64 = bigtiff ? _dt_rd64(ep + 4, big_endian) : (uint64_t)_dt_rd32(ep + 4, big_endian);
+    const uint8_t *valp = ep + (bigtiff ? 12 : 8);
+    const uint64_t val64 = bigtiff ? _dt_rd64(valp, big_endian) : (uint64_t)_dt_rd32(valp, big_endian);
+    uint64_t val_scalar = val64;
+    if(cnt64 == 1)
+    {
+      if(typ == 3) val_scalar = _dt_rd16(valp, big_endian);
+      else if(typ == 4) val_scalar = _dt_rd32(valp, big_endian);
+      else if(typ == 16 || typ == 18) val_scalar = val64;
+    }
 
     switch(tag)
     {
-      case 256: out->width = val_scalar; break;
-      case 257: out->height = val_scalar; break;
+      case 256: out->width = (uint32_t)val_scalar; break;
+      case 257: out->height = (uint32_t)val_scalar; break;
       case 258:
-        if(cnt == 1)
-          out->bps = val_scalar;
-        else if(typ == 3 && cnt >= 3 && cnt <= 4)
+        if(cnt64 == 1)
+          out->bps = (uint32_t)val_scalar;
+        else if(typ == 3 && cnt64 >= 3 && cnt64 <= 4)
         {
           uint8_t bbuf[8];
-          if(_DT_FSEEK64(fp, val32) == 0 && fread(bbuf, 2, cnt, fp) == cnt)
+          const size_t bbytes = (size_t)cnt64 * 2;
+          gboolean have_bps = FALSE;
+          if(bbytes <= inline_max)
+          {
+            memcpy(bbuf, valp, bbytes);
+            have_bps = TRUE;
+          }
+          else if(_DT_FSEEK64(fp, val64) == 0 && fread(bbuf, 2, (size_t)cnt64, fp) == (size_t)cnt64)
+          {
+            have_bps = TRUE;
+          }
+          if(have_bps)
           {
             const uint16_t b0 = _dt_rd16(bbuf, big_endian);
             gboolean same = TRUE;
-            for(uint32_t k = 1; k < cnt; k++)
+            for(uint64_t k = 1; k < cnt64; k++)
               if(_dt_rd16(bbuf + 2 * k, big_endian) != b0) same = FALSE;
             out->bps = same ? b0 : 0;
           }
         }
         break;
-      case 259: out->compression = val_scalar; break;
-      case 262: out->photometric = val_scalar; break;
+      case 259: out->compression = (uint32_t)val_scalar; break;
+      case 262: out->photometric = (uint32_t)val_scalar; break;
       case 273:
-        out->strip_count = cnt;
-        out->strip_offsets_type = typ;
-        out->strip_offsets_pos = val32;
-        out->strip_offsets_inline = val_scalar;
-        break;
-      case 277: out->spp = val_scalar; break;
-      case 278: out->rows_per_strip = val_scalar; break;
-      case 284: out->planar = val_scalar; break;
-      case 322: out->tile_width = val_scalar; break;
-      case 330:
-        if(subifds && num_subifds && cnt >= 1)
+        if(cnt64 <= 0x1000000ULL)
         {
-          if(cnt == 1)
+          out->strip_count = (uint32_t)cnt64;
+          out->strip_offsets_type = typ;
+          out->strip_offsets_pos = val64;
+          out->strip_offsets_inline = val_scalar;
+          memcpy(out->strip_offsets_inline_raw, valp, inline_max);
+        }
+        break;
+      case 277: out->spp = (uint32_t)val_scalar; break;
+      case 278: out->rows_per_strip = (uint32_t)val_scalar; break;
+      case 284: out->planar = (uint32_t)val_scalar; break;
+      case 322: out->tile_width = (uint32_t)val_scalar; break;
+      case 330:
+        if(subifds && num_subifds && cnt64 >= 1)
+        {
+          if(cnt64 == 1)
           {
-            if(*num_subifds < max_subifds) subifds[(*num_subifds)++] = val32;
+            if(*num_subifds < max_subifds) subifds[(*num_subifds)++] = val_scalar;
           }
           else
           {
-            const uint32_t to_read = (cnt < (uint32_t)max_subifds) ? cnt : (uint32_t)max_subifds;
-            uint8_t sbuf[16];
-            if(to_read <= 4 && _DT_FSEEK64(fp, val32) == 0 && fread(sbuf, 4, to_read, fp) == to_read)
+            const size_t esz = (typ == 16 || typ == 18) ? 8 : 4;
+            const uint64_t to_read = (cnt64 < (uint64_t)max_subifds) ? cnt64 : (uint64_t)max_subifds;
+            uint8_t sbuf[32];
+            if(to_read <= 4 && to_read * esz <= sizeof(sbuf))
             {
-              for(uint32_t k = 0; k < to_read && *num_subifds < max_subifds; k++)
-                subifds[(*num_subifds)++] = _dt_rd32(sbuf + 4 * k, big_endian);
+              gboolean ok_sub = FALSE;
+              if(cnt64 * esz <= inline_max)
+              {
+                memcpy(sbuf, valp, (size_t)(to_read * esz));
+                ok_sub = TRUE;
+              }
+              else if(_DT_FSEEK64(fp, val64) == 0 && fread(sbuf, esz, (size_t)to_read, fp) == (size_t)to_read)
+              {
+                ok_sub = TRUE;
+              }
+              if(ok_sub)
+              {
+                for(uint64_t k = 0; k < to_read && *num_subifds < max_subifds; k++)
+                  subifds[(*num_subifds)++] = (esz == 8) ? _dt_rd64(sbuf + 8 * k, big_endian)
+                                                         : (uint64_t)_dt_rd32(sbuf + 4 * k, big_endian);
+              }
             }
           }
         }
         break;
       case 34675:
-        if(cnt > 128 && cnt < 16 * 1024 * 1024)
+        if(cnt64 > 128 && cnt64 < 16 * 1024 * 1024)
         {
-          out->icc_pos = val32;
-          out->icc_len = cnt;
+          out->icc_pos = val64;
+          out->icc_len = (uint32_t)cnt64;
         }
         break;
       case 50714: /* BlackLevel */
-        if(cnt == 1 && (typ == 3 || typ == 4))
+        if(cnt64 == 1 && (typ == 3 || typ == 4))
         {
           out->has_black = 1;
-          for(int k = 0; k < 4; k++) out->black_level[k] = val_scalar;
+          for(int k = 0; k < 4; k++) out->black_level[k] = (uint32_t)val_scalar;
         }
         break;
       case 50717: /* WhiteLevel */
-        if(cnt >= 1 && (typ == 3 || typ == 4))
+        if(cnt64 >= 1 && (typ == 3 || typ == 4))
         {
-          if(cnt == 1)
+          if(cnt64 == 1)
           {
             out->has_white = 1;
-            out->white_level = val_scalar;
+            out->white_level = (uint32_t)val_scalar;
           }
           else
           {
             uint8_t wbuf[4];
             const size_t esz = (typ == 3) ? 2 : 4;
-            if(_DT_FSEEK64(fp, val32) == 0 && fread(wbuf, esz, 1, fp) == 1)
+            if(cnt64 * esz <= inline_max)
+            {
+              out->has_white = 1;
+              out->white_level = (typ == 3) ? _dt_rd16(valp, big_endian) : _dt_rd32(valp, big_endian);
+            }
+            else if(_DT_FSEEK64(fp, val64) == 0 && fread(wbuf, esz, 1, fp) == 1)
             {
               out->has_white = 1;
               out->white_level = (typ == 3) ? _dt_rd16(wbuf, big_endian) : _dt_rd32(wbuf, big_endian);
@@ -1247,18 +1310,18 @@ static gboolean _dt_parse_tiff_ifd(FILE *fp,
         }
         break;
       case 50721: /* ColorMatrix1 */
-        if(typ == 10 && cnt == 9)
-          out->has_cm1 = _dt_read_srat9(fp, val32, big_endian, out->cm1);
+        if(typ == 10 && cnt64 == 9)
+          out->has_cm1 = _dt_read_srat9(fp, val64, big_endian, out->cm1);
         break;
       case 50722: /* ColorMatrix2 */
-        if(typ == 10 && cnt == 9)
-          out->has_cm2 = _dt_read_srat9(fp, val32, big_endian, out->cm2);
+        if(typ == 10 && cnt64 == 9)
+          out->has_cm2 = _dt_read_srat9(fp, val64, big_endian, out->cm2);
         break;
       case 50728: /* AsShotNeutral */
-        if(typ == 5 && cnt == 3)
+        if(typ == 5 && cnt64 == 3)
         {
           uint8_t wbuf[24];
-          if(_DT_FSEEK64(fp, val32) == 0 && fread(wbuf, 1, 24, fp) == 24)
+          if(_DT_FSEEK64(fp, val64) == 0 && fread(wbuf, 1, 24, fp) == 24)
           {
             gboolean ok_wb = TRUE;
             for(int k = 0; k < 3; k++)
@@ -1299,8 +1362,8 @@ static gboolean _dt_ifd_is_uncompressed_rgb(const _dt_fast_tiff_ifd_t *ifd)
   return TRUE;
 }
 
-/* Fast stride-read thumbnail proxy for huge (16MP-300MP+) uncompressed RGB Linear DNG & TIFF scans.
-   Reads only ~6-12% of rows directly from disk via strip offsets instead of loading 1.2 GB+ / 3.3 GB float4
+/* Fast stride-read thumbnail proxy for huge (16MP-1000MP+, Classic TIFF & >4GB BigTIFF) uncompressed RGB Linear DNG & TIFF scans.
+   Reads only ~6-12% of rows directly from disk via 64-bit strip offsets instead of loading 1.2-10+ GB float4
    into DT_MIPMAP_FULL, cutting lighttable thumbnail time by 10-20x with zero effect on Darkroom or Export. */
 static float *_dt_try_load_fast_rgb_thumb_proxy(dt_image_t *img,
                                                 int req_w,
@@ -1321,7 +1384,7 @@ static float *_dt_try_load_fast_rgb_thumb_proxy(dt_image_t *img,
   FILE *fp = g_fopen(fullpath, "rb");
   if(!fp) return NULL;
 
-  uint8_t hdr[8];
+  uint8_t hdr[16];
   if(fread(hdr, 1, 8, fp) != 8)
   {
     fclose(fp);
@@ -1337,21 +1400,38 @@ static float *_dt_try_load_fast_rgb_thumb_proxy(dt_image_t *img,
     return NULL;
   }
 
-  /* Classic TIFF/DNG magic 42 only (BigTIFF 43 falls back safely to normal loader) */
-  if(_dt_rd16(hdr + 2, big_endian) != 42)
+  const uint16_t magic = _dt_rd16(hdr + 2, big_endian);
+  gboolean bigtiff = FALSE;
+  uint64_t ifd0_off = 0;
+  if(magic == 42)
+  {
+    ifd0_off = (uint64_t)_dt_rd32(hdr + 4, big_endian);
+  }
+  else if(magic == 43)
+  {
+    /* BigTIFF: bytes 4..5 = 8 (offset byte size), bytes 6..7 = 0, bytes 8..15 = 64-bit IFD0 offset */
+    if(_dt_rd16(hdr + 4, big_endian) != 8 || _dt_rd16(hdr + 6, big_endian) != 0
+       || fread(hdr + 8, 1, 8, fp) != 8)
+    {
+      fclose(fp);
+      return NULL;
+    }
+    bigtiff = TRUE;
+    ifd0_off = _dt_rd64(hdr + 8, big_endian);
+  }
+  else
   {
     fclose(fp);
     return NULL;
   }
-  const uint32_t ifd0_off = _dt_rd32(hdr + 4, big_endian);
 
   _dt_fast_tiff_ifd_t root_ifd = { 0 };
   _dt_fast_tiff_ifd_t best = { 0 };
   gboolean found = FALSE;
-  uint32_t subifds[4] = { 0 };
+  uint64_t subifds[4] = { 0 };
   int num_subifds = 0;
 
-  if(_dt_parse_tiff_ifd(fp, ifd0_off, big_endian, &root_ifd, subifds, &num_subifds, 4)
+  if(_dt_parse_tiff_ifd(fp, ifd0_off, big_endian, bigtiff, &root_ifd, subifds, &num_subifds, 4)
      && _dt_ifd_is_uncompressed_rgb(&root_ifd))
   {
     best = root_ifd;
@@ -1360,7 +1440,7 @@ static float *_dt_try_load_fast_rgb_thumb_proxy(dt_image_t *img,
   for(int s = 0; s < num_subifds; s++)
   {
     _dt_fast_tiff_ifd_t cand;
-    if(_dt_parse_tiff_ifd(fp, subifds[s], big_endian, &cand, NULL, NULL, 0)
+    if(_dt_parse_tiff_ifd(fp, subifds[s], big_endian, bigtiff, &cand, NULL, NULL, 0)
        && _dt_ifd_is_uncompressed_rgb(&cand))
     {
       if(!found || (uint64_t)cand.width * cand.height > (uint64_t)best.width * best.height)
@@ -1393,8 +1473,8 @@ static float *_dt_try_load_fast_rgb_thumb_proxy(dt_image_t *img,
   const int pw = MAX(64, (int)llround((double)best.width * sc));
   const int ph = MAX(64, (int)llround((double)best.height * sc));
 
-  /* Read strip offsets table */
-  uint32_t *strips = malloc((size_t)best.strip_count * sizeof(uint32_t));
+  /* Read 64-bit strip offsets table (supports SHORT, LONG, and BigTIFF LONG8) */
+  uint64_t *strips = malloc((size_t)best.strip_count * sizeof(uint64_t));
   if(!strips)
   {
     fclose(fp);
@@ -1406,30 +1486,50 @@ static float *_dt_try_load_fast_rgb_thumb_proxy(dt_image_t *img,
   }
   else
   {
-    const size_t elem_sz = (best.strip_offsets_type == 3) ? 2 : 4;
-    if(best.strip_offsets_type != 3 && best.strip_offsets_type != 4)
+    size_t elem_sz = 0;
+    if(best.strip_offsets_type == 3) elem_sz = 2;
+    else if(best.strip_offsets_type == 4) elem_sz = 4;
+    else if(best.strip_offsets_type == 16) elem_sz = 8;
+    else
     {
       free(strips);
       fclose(fp);
       return NULL;
     }
-    uint8_t *raw_st = malloc((size_t)best.strip_count * elem_sz);
-    if(!raw_st || _DT_FSEEK64(fp, best.strip_offsets_pos) != 0
-       || fread(raw_st, elem_sz, best.strip_count, fp) != best.strip_count)
+    const size_t inline_max = bigtiff ? 8 : 4;
+    const size_t table_bytes = (size_t)best.strip_count * elem_sz;
+    if(table_bytes <= inline_max)
     {
+      for(uint32_t i = 0; i < best.strip_count; i++)
+      {
+        if(elem_sz == 2) strips[i] = _dt_rd16(best.strip_offsets_inline_raw + 2 * i, big_endian);
+        else if(elem_sz == 4) strips[i] = _dt_rd32(best.strip_offsets_inline_raw + 4 * i, big_endian);
+        else strips[i] = _dt_rd64(best.strip_offsets_inline_raw + 8 * i, big_endian);
+      }
+    }
+    else
+    {
+      uint8_t *raw_st = malloc(table_bytes);
+      if(!raw_st || _DT_FSEEK64(fp, best.strip_offsets_pos) != 0
+         || fread(raw_st, elem_sz, best.strip_count, fp) != best.strip_count)
+      {
+        free(raw_st);
+        free(strips);
+        fclose(fp);
+        return NULL;
+      }
+      for(uint32_t i = 0; i < best.strip_count; i++)
+      {
+        if(elem_sz == 2) strips[i] = _dt_rd16(raw_st + 2 * i, big_endian);
+        else if(elem_sz == 4) strips[i] = _dt_rd32(raw_st + 4 * i, big_endian);
+        else strips[i] = _dt_rd64(raw_st + 8 * i, big_endian);
+      }
       free(raw_st);
-      free(strips);
-      fclose(fp);
-      return NULL;
     }
-    for(uint32_t i = 0; i < best.strip_count; i++)
-      strips[i] = (elem_sz == 2) ? _dt_rd16(raw_st + 2 * i, big_endian)
-                                 : _dt_rd32(raw_st + 4 * i, big_endian);
-    free(raw_st);
   }
 
   /* Optionally read embedded ICC profile for TIFFs (or DNGs carrying tag 34675) */
-  uint32_t icc_pos = best.icc_len ? best.icc_pos : root_ifd.icc_pos;
+  uint64_t icc_pos = best.icc_len ? best.icc_pos : root_ifd.icc_pos;
   uint32_t icc_len = best.icc_len ? best.icc_len : root_ifd.icc_len;
   uint8_t *icc_buf = NULL;
   if(icc_len > 0 && out_icc)

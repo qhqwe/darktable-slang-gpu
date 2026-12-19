@@ -106,11 +106,23 @@ int write_image(dt_imageio_module_data_t *d_tmp, const char *filename, const voi
       n_pages += g_hash_table_size(((dt_dev_pixelpipe_iop_t *)iter->data)->raster_masks);
   }
 
-  // Create little endian tiff image
+  const uint64_t est_bytes = (uint64_t)d->global.width
+                           * (uint64_t)d->global.height
+                           * (uint64_t)MAX(d->bpp / 8, 1)
+                           * (uint64_t)(d->shortfile ? 1 : 3)
+                           * (uint64_t)n_pages;
+  const gboolean use_bigtiff = (est_bytes > 3500000000ULL);
+  const char *open_mode = use_bigtiff ? "wl8" : "wl";
+  if(use_bigtiff)
+    dt_print(DT_DEBUG_IMAGEIO,
+             "[tiff] estimated size %.2f GB > 3.5 GB -> using BigTIFF (64-bit offsets) for `%s'",
+             (double)est_bytes / (1024.0 * 1024.0 * 1024.0), filename);
+
+  // Create little endian tiff (or BigTIFF when > 3.5 GB)
 #ifdef _WIN32
-  tif = TIFFOpenW(wfilename, "wl");
+  tif = TIFFOpenW(wfilename, open_mode);
 #else
-  tif = TIFFOpen(filename, "wl");
+  tif = TIFFOpen(filename, open_mode);
 #endif
 
   if(!tif)
@@ -339,21 +351,27 @@ int write_image(dt_imageio_module_data_t *d_tmp, const char *filename, const voi
     TIFFClose(tif);
     tif = NULL;
   }
-  if(exif)
+  if(exif && !use_bigtiff)
   {
     rc = dt_exif_write_blob(exif, exif_len, filename, d->compress > 0);
     // Until we get symbolic error status codes, if rc is 1, return 0
     rc = (rc == 1) ? 0 : 1;
+  }
+  else if(exif && use_bigtiff)
+  {
+    /* Exiv2 does not support writing EXIF into >4GB BigTIFF; keep exported BigTIFF & ICC intact */
+    dt_print(DT_DEBUG_IMAGEIO, "[tiff] skipping Exiv2 blob write on BigTIFF `%s'", filename);
   }
 
   // exiv2 doesn't support multi page tiffs. so we have to write in two steps. :-(
 
   if(rc == 0 && n_pages > 1)
   {
+    const char *append_mode = use_bigtiff ? "al8" : "al";
 #ifdef _WIN32
-    tif = TIFFOpenW(wfilename, "al");
+    tif = TIFFOpenW(wfilename, append_mode);
 #else
-    tif = TIFFOpen(filename, "al");
+    tif = TIFFOpen(filename, append_mode);
 #endif
 
     if(!tif)

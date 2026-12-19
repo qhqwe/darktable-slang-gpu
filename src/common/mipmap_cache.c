@@ -86,34 +86,37 @@ static const int dt_mipmap_cache_exif_data_adobergb_length
 // Define the static images.  We make the definitions macros so that they can be expanded to either
 // 4-channel 8 bits/channel integer images or 4-channel float images, depending on how __ and XX
 // are defined at the time of use.
+/* Clean 29x29 circle-with-diagonal-slash placeholder for missing/offline images */
 #define DEAD_IMAGE \
-  { __,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__, \
-    __,XX,XX,XX,XX,XX,XX,XX,XX,XX,XX,XX,XX,XX,XX,__,__,__,__,__, \
-    __,XX,__,__,__,__,__,__,__,__,__,__,__,XX,__,XX,__,__,__,__, \
-    __,XX,__,__,__,__,__,__,__,__,__,__,__,XX,__,__,XX,__,__,__, \
-    __,XX,__,__,__,__,__,__,__,__,__,__,__,XX,__,__,__,XX,__,__, \
-    __,XX,__,__,__,__,__,__,__,__,__,__,__,XX,__,__,__,__,XX,__, \
-    __,XX,__,__,__,__,__,__,__,__,__,__,__,XX,XX,XX,XX,XX,XX,__, \
-    __,XX,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,XX,__, \
-    __,XX,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,XX,__, \
-    __,XX,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,XX,__, \
-    __,XX,__,__,XX,__,__,__,__,__,__,__,__,__,__,XX,__,__,XX,__, \
-    __,XX,__,__,__,XX,__,__,__,__,__,__,__,__,XX,__,__,__,XX,__, \
-    __,XX,__,__,__,__,XX,__,__,__,__,__,__,XX,__,__,__,__,XX,__, \
-    __,XX,__,__,__,__,__,XX,__,__,__,__,XX,__,__,__,__,__,XX,__, \
-    __,XX,__,__,__,__,__,__,XX,__,__,XX,__,__,__,__,__,__,XX,__, \
-    __,XX,__,__,__,__,__,__,__,XX,XX,__,__,__,__,__,__,__,XX,__, \
-    __,XX,__,__,__,__,__,__,__,XX,XX,__,__,__,__,__,__,__,XX,__, \
-    __,XX,__,__,__,__,__,__,XX,__,__,XX,__,__,__,__,__,__,XX,__, \
-    __,XX,__,__,__,__,__,XX,__,__,__,__,XX,__,__,__,__,__,XX,__, \
-    __,XX,__,__,__,__,XX,__,__,__,__,__,__,XX,__,__,__,__,XX,__, \
-    __,XX,__,__,__,XX,__,__,__,__,__,__,__,__,XX,__,__,__,XX,__, \
-    __,XX,__,__,XX,__,__,__,__,__,__,__,__,__,__,XX,__,__,XX,__, \
-    __,XX,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,XX,__, \
-    __,XX,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,XX,__, \
-    __,XX,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,XX,__, \
-    __,XX,XX,XX,XX,XX,XX,XX,XX,XX,XX,XX,XX,XX,XX,XX,XX,XX,XX,__, \
-    __,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__ }
+  { __,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__, \
+    __,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__, \
+    __,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__, \
+    __,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__, \
+    __,__,__,__,__,__,__,__,__,__,__,__,XX,XX,XX,XX,XX,__,__,__,__,__,__,__,__,__,__,__,__, \
+    __,__,__,__,__,__,__,__,__,__,XX,XX,XX,XX,XX,XX,XX,XX,XX,__,__,__,__,__,__,__,__,__,__, \
+    __,__,__,__,__,__,__,__,XX,XX,XX,XX,XX,XX,XX,XX,XX,XX,XX,XX,XX,__,__,__,__,__,__,__,__, \
+    __,__,__,__,__,__,__,XX,XX,XX,XX,__,__,__,__,__,__,__,XX,XX,XX,XX,__,__,__,__,__,__,__, \
+    __,__,__,__,__,__,XX,XX,XX,__,__,__,__,__,__,__,__,__,__,XX,XX,XX,XX,__,__,__,__,__,__, \
+    __,__,__,__,__,__,XX,XX,__,__,__,__,__,__,__,__,__,__,XX,XX,XX,XX,XX,__,__,__,__,__,__, \
+    __,__,__,__,__,XX,XX,XX,__,__,__,__,__,__,__,__,__,XX,XX,XX,__,XX,XX,XX,__,__,__,__,__, \
+    __,__,__,__,__,XX,XX,__,__,__,__,__,__,__,__,__,XX,XX,XX,__,__,__,XX,XX,__,__,__,__,__, \
+    __,__,__,__,XX,XX,XX,__,__,__,__,__,__,__,__,XX,XX,XX,__,__,__,__,XX,XX,XX,__,__,__,__, \
+    __,__,__,__,XX,XX,XX,__,__,__,__,__,__,__,XX,XX,XX,__,__,__,__,__,XX,XX,XX,__,__,__,__, \
+    __,__,__,__,XX,XX,XX,__,__,__,__,__,__,XX,XX,XX,__,__,__,__,__,__,XX,XX,XX,__,__,__,__, \
+    __,__,__,__,XX,XX,XX,__,__,__,__,__,XX,XX,XX,__,__,__,__,__,__,__,XX,XX,XX,__,__,__,__, \
+    __,__,__,__,XX,XX,XX,__,__,__,__,XX,XX,XX,__,__,__,__,__,__,__,__,XX,XX,XX,__,__,__,__, \
+    __,__,__,__,__,XX,XX,__,__,__,XX,XX,XX,__,__,__,__,__,__,__,__,__,XX,XX,__,__,__,__,__, \
+    __,__,__,__,__,XX,XX,XX,__,XX,XX,XX,__,__,__,__,__,__,__,__,__,XX,XX,XX,__,__,__,__,__, \
+    __,__,__,__,__,__,XX,XX,XX,XX,XX,__,__,__,__,__,__,__,__,__,__,XX,XX,__,__,__,__,__,__, \
+    __,__,__,__,__,__,XX,XX,XX,XX,__,__,__,__,__,__,__,__,__,__,XX,XX,XX,__,__,__,__,__,__, \
+    __,__,__,__,__,__,__,XX,XX,XX,XX,__,__,__,__,__,__,__,XX,XX,XX,XX,__,__,__,__,__,__,__, \
+    __,__,__,__,__,__,__,__,XX,XX,XX,XX,XX,XX,XX,XX,XX,XX,XX,XX,XX,__,__,__,__,__,__,__,__, \
+    __,__,__,__,__,__,__,__,__,__,XX,XX,XX,XX,XX,XX,XX,XX,XX,__,__,__,__,__,__,__,__,__,__, \
+    __,__,__,__,__,__,__,__,__,__,__,__,XX,XX,XX,XX,XX,__,__,__,__,__,__,__,__,__,__,__,__, \
+    __,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__, \
+    __,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__, \
+    __,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__, \
+    __,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__ }
 
 #define UNSUPPORTED_IMAGE \
   { __,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__,__, \
@@ -208,12 +211,12 @@ static inline void _dead_image_8(dt_mipmap_buffer_t *buf)
 {
   if(!buf->buf) return;
   dt_mipmap_buffer_dsc_t *dsc = (dt_mipmap_buffer_dsc_t *)buf->buf - 1;
-  dsc->width = 20; dsc->height = 27;
+  dsc->width = dsc->height = 29;
   dsc->iscale = 1.0f;
   buf->color_space = dsc->color_space = DT_COLORSPACE_DISPLAY;
-  assert(dsc->size > 210 * sizeof(uint32_t));
-#define __ 0
-#define XX 0xffffffffu
+  assert(dsc->size >= dsc->width * dsc->height * sizeof(uint32_t));
+#define __ 0xff2e2e2eu
+#define XX 0xff8e8e8eu
   static const uint32_t image[] = DEAD_IMAGE;
 #undef __
 #undef XX
@@ -224,13 +227,13 @@ static inline void _dead_image_f(dt_mipmap_buffer_t *buf)
 {
   if(!buf->buf) return;
   dt_mipmap_buffer_dsc_t *dsc = (dt_mipmap_buffer_dsc_t *)buf->buf - 1;
-  dsc->width = 20; dsc->height = 27;
+  dsc->width = dsc->height = 29;
   dsc->iscale = 1.0f;
   buf->color_space = dsc->color_space = DT_COLORSPACE_DISPLAY;
-  assert(dsc->size > 210 * 4 * sizeof(float));
+  assert(dsc->size >= dsc->width * dsc->height * 4 * sizeof(float));
 
-#define XX 1.0f, 1.0f, 1.0f, 1.0f
-#define __ 0.0f, 0.0f, 0.0f, 0.0f
+#define XX 0.56f, 0.56f, 0.56f, 1.0f
+#define __ 0.18f, 0.18f, 0.18f, 1.0f
   static const float image[] = DEAD_IMAGE;
 #undef XX
 #undef __
@@ -770,9 +773,9 @@ void dt_mipmap_cache_init()
   dt_cache_set_cleanup_callback(&cache->mip_thumbs.cache,
                                 _mipmap_cache_deallocate_dynamic, cache);
 
-  // one entry per worker thread plus one for the darkroom pipe. Each
-  // entry holds a whole decoded raw, so the count sets the memory use
-  const int32_t max_mem_bufs = dt_worker_threads() + 1;
+  // Cap full-resolution decoded RAW/TIFF cache slots to avoid OOM on 200MP-600MP+ scans
+  // (a single 600MP float4 buffer is ~9.6 GB; holding 9 slots would require ~86 GB RAM).
+  const int32_t max_mem_bufs = MIN(dt_worker_threads() + 1, 3);
 
   // for this buffer, because it can be very busy during import
   dt_cache_init(&cache->mip_full.cache, 0, max_mem_bufs);

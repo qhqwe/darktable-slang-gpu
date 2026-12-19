@@ -968,8 +968,9 @@ dt_view_surface_value_t dt_view_image_get_surface_cached(const dt_imgid_t imgid,
     // pixels.  in 1 iir mode for the right mip, we want to see
     // exactly what the pipe gave us, 1:1 pixel for pixel.  in
     // between, filtering just makes stuff go unsharp.
-    if((buf_wd <= 30 && buf_ht <= 30)
-       || fabsf(scale - 1.0f) < 0.01f)
+    if(buf_wd <= 30 && buf_ht <= 30)
+      cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_GOOD);
+    else if(fabsf(scale - 1.0f) < 0.01f)
       cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_NEAREST);
     else if(mip != buf.size)
       cairo_pattern_set_filter(cairo_get_source(cr),

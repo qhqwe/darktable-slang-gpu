@@ -160,16 +160,23 @@ static void _toplevel_unrealize(GtkWidget *toplevel,
   g_object_set_data(G_OBJECT(toplevel), WINDOW_KEY, NULL);
 }
 
+static inline gboolean _display_hdr_disabled(void)
+{
+  return dt_conf_get_bool("ui_last/display_force_cairo")
+      || !dt_conf_get_bool("display/enable_hdr");
+}
+
 // the one place that decides the window's backend and platform: at the
 // window's first presenting draw, and from the idle every later request
 // queues
 static void _choose(dt_presenter_window_t *window)
 {
   const char *name = window->kind == DT_COLORSPACE_DISPLAY ? "main" : "second";
-  // an escape hatch for compositor or driver bugs in the native backends.
+  // an escape hatch for compositor or driver bugs in the native backends,
+  // or when the user disabled global HDR display output (classic SDR mode).
   // stored on every choice: the preferences handler retries a failed
   // window only when the key differs from the one the window follows
-  window->forced = dt_conf_get_bool("ui_last/display_force_cairo");
+  window->forced = _display_hdr_disabled();
 
   // why native setup failed in this choice
   gchar *reason = NULL;
@@ -263,7 +270,7 @@ void dt_presenter_window_choose(dt_presenter_window_t *window)
 static void _preferences_changed(gpointer instance,
                                  dt_presenter_window_t *window)
 {
-  const gboolean forced = dt_conf_get_bool("ui_last/display_force_cairo");
+  const gboolean forced = _display_hdr_disabled();
   if(forced == window->forced) return;
   window->failed = FALSE;
   dt_presenter_window_choose(window);

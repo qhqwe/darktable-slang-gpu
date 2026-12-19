@@ -44106,3 +44106,17 @@ msgstr "鼠标行为"
 
 #~ msgid "delete path"
 #~ msgstr "删除标签路径"
+
+msgid "enable HDR display output (EDR / Wayland HDR)"
+msgstr "启用 HDR 显示输出（macOS EDR / Wayland HDR）"
+
+msgid ""
+"when disabled (default), darktable uses classic SDR display rendering and "
+"system/custom ICC profiles identical to older versions without triggering "
+"macOS EDR or HDR mode.\n"
+"enable this only if you are actively editing HDR images on an HDR monitor. "
+"takes effect immediately after closing preferences."
+msgstr ""
+"关闭时（默认），darktable 使用与旧版本一致的传统 SDR 显示渲染和系统/自定义 ICC "
+"配置文件，不会触发 macOS EDR 或 HDR 模式。\n"
+"仅在 HDR 显示器上编辑 HDR 图像时才需要开启；关闭首选项窗口后立即生效。"
