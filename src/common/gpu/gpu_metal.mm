@@ -79,19 +79,22 @@ static id<MTLDevice> _pick_best_metal_device(void)
   return best;
 }
 
+#define DT_METAL_STAGING_MAX_CHUNK (64ULL * 1024ULL * 1024ULL)
+
 static id<MTLBuffer> _ensure_staging(dt_metal_ctx_t *m, size_t needed)
 {
+  if(needed > DT_METAL_STAGING_MAX_CHUNK) needed = DT_METAL_STAGING_MAX_CHUNK;
   if(m->staging_buf && m->staging_cap >= needed) return m->staging_buf;
 
-  /* Grow in 16 MB increments to avoid frequent reallocations during 300MP tiling */
-  const size_t gran = 16ULL * 1024ULL * 1024ULL;
-  const size_t alloc_size = ((needed + gran - 1) / gran) * gran;
+  /* Grow in 8 MB increments, capped at 64 MB so wired RAM stays tiny and WindowServer never stutters */
+  const size_t gran = 8ULL * 1024ULL * 1024ULL;
+  size_t alloc_size = ((needed + gran - 1) / gran) * gran;
+  if(alloc_size > DT_METAL_STAGING_MAX_CHUNK) alloc_size = DT_METAL_STAGING_MAX_CHUNK;
 
   m->staging_buf = [m->device newBufferWithLength:alloc_size
                                           options:MTLResourceStorageModeShared];
   if(!m->staging_buf)
   {
-    /* Fallback to exact requested size */
     m->staging_buf = [m->device newBufferWithLength:needed
                                             options:MTLResourceStorageModeShared];
     m->staging_cap = m->staging_buf ? needed : 0;
@@ -228,6 +231,12 @@ static dt_gpu_buffer_t *_metal_buffer_alloc(void *backend_ctx, size_t size_bytes
   }
 }
 
+static dt_gpu_status_t _metal_buffer_upload(void *backend_ctx,
+                                            dt_gpu_buffer_t *dst,
+                                            const void *host_src,
+                                            size_t size_bytes,
+                                            size_t dst_offset);
+
 static dt_gpu_buffer_t *_metal_buffer_wrap_host(void *backend_ctx, void *host_ptr, size_t size_bytes)
 {
   dt_metal_ctx_t *m = (dt_metal_ctx_t *)backend_ctx;
@@ -277,21 +286,13 @@ static dt_gpu_buffer_t *_metal_buffer_wrap_host(void *backend_ctx, void *host_pt
     }
     else
     {
-      id<MTLBuffer> stg = _ensure_staging(m, size_bytes);
-      if(!stg)
+      if(_metal_buffer_upload(m, buf, host_ptr, size_bytes, 0) != DT_GPU_OK)
       {
         mb->mtl_buf = nil;
         delete mb;
         free(buf);
         return NULL;
       }
-      memcpy(stg.contents, host_ptr, size_bytes);
-      id<MTLCommandBuffer> cmd = [m->queue commandBuffer];
-      id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
-      [blit copyFromBuffer:stg sourceOffset:0 toBuffer:mb->mtl_buf destinationOffset:0 size:size_bytes];
-      [blit endEncoding];
-      [cmd commit];
-      [cmd waitUntilCompleted];
     }
     return buf;
   }
@@ -333,19 +334,27 @@ static dt_gpu_status_t _metal_buffer_upload(void *backend_ctx,
       return DT_GPU_OK;
     }
 
-    id<MTLBuffer> stg = _ensure_staging(m, size_bytes);
-    if(!stg) return DT_GPU_ERR_OOM;
+    size_t offset = 0;
+    while(offset < size_bytes)
+    {
+      const size_t rem = size_bytes - offset;
+      const size_t chunk = (rem > DT_METAL_STAGING_MAX_CHUNK) ? DT_METAL_STAGING_MAX_CHUNK : rem;
+      id<MTLBuffer> stg = _ensure_staging(m, chunk);
+      if(!stg) return DT_GPU_ERR_OOM;
 
-    memcpy(stg.contents, host_src, size_bytes);
+      memcpy(stg.contents, (const uint8_t *)host_src + offset, chunk);
 
-    id<MTLCommandBuffer> cmd = [m->queue commandBuffer];
-    id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
-    [blit copyFromBuffer:stg sourceOffset:0 toBuffer:mb->mtl_buf destinationOffset:dst_offset size:size_bytes];
-    [blit endEncoding];
-    [cmd commit];
-    [cmd waitUntilCompleted];
+      id<MTLCommandBuffer> cmd = [m->queue commandBuffer];
+      id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+      [blit copyFromBuffer:stg sourceOffset:0 toBuffer:mb->mtl_buf destinationOffset:(dst_offset + offset) size:chunk];
+      [blit endEncoding];
+      [cmd commit];
+      [cmd waitUntilCompleted];
+      if(cmd.status == MTLCommandBufferStatusError) return DT_GPU_ERR_SYNC;
 
-    return (cmd.status == MTLCommandBufferStatusError) ? DT_GPU_ERR_SYNC : DT_GPU_OK;
+      offset += chunk;
+    }
+    return DT_GPU_OK;
   }
 }
 
@@ -368,18 +377,25 @@ static dt_gpu_status_t _metal_buffer_download(void *backend_ctx,
       return DT_GPU_OK;
     }
 
-    id<MTLBuffer> stg = _ensure_staging(m, size_bytes);
-    if(!stg) return DT_GPU_ERR_OOM;
+    size_t offset = 0;
+    while(offset < size_bytes)
+    {
+      const size_t rem = size_bytes - offset;
+      const size_t chunk = (rem > DT_METAL_STAGING_MAX_CHUNK) ? DT_METAL_STAGING_MAX_CHUNK : rem;
+      id<MTLBuffer> stg = _ensure_staging(m, chunk);
+      if(!stg) return DT_GPU_ERR_OOM;
 
-    id<MTLCommandBuffer> cmd = [m->queue commandBuffer];
-    id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
-    [blit copyFromBuffer:mb->mtl_buf sourceOffset:src_offset toBuffer:stg destinationOffset:0 size:size_bytes];
-    [blit endEncoding];
-    [cmd commit];
-    [cmd waitUntilCompleted];
+      id<MTLCommandBuffer> cmd = [m->queue commandBuffer];
+      id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+      [blit copyFromBuffer:mb->mtl_buf sourceOffset:(src_offset + offset) toBuffer:stg destinationOffset:0 size:chunk];
+      [blit endEncoding];
+      [cmd commit];
+      [cmd waitUntilCompleted];
+      if(cmd.status == MTLCommandBufferStatusError) return DT_GPU_ERR_SYNC;
 
-    if(cmd.status == MTLCommandBufferStatusError) return DT_GPU_ERR_SYNC;
-    memcpy(host_dst, stg.contents, size_bytes);
+      memcpy((uint8_t *)host_dst + offset, stg.contents, chunk);
+      offset += chunk;
+    }
     return DT_GPU_OK;
   }
 }

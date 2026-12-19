@@ -675,6 +675,12 @@ int process_gpu(dt_iop_module_t *self,
                 const dt_iop_roi_t *const roi_out)
 {
   (void)self;
+  /* On discrete PCIe GPUs, a simple 1-pass black/white-point normalize is ~10-20x faster
+     directly in host RAM via OpenMP than copying 3-5 GB across PCIe twice; keep UMA on GPU. */
+  dt_gpu_device_info_t ginfo;
+  if(dt_gpu_get_device_info(darktable.gpu, &ginfo) != DT_GPU_OK || !ginfo.unified_memory)
+    return DT_GPU_ERR_UNAVAILABLE;
+
   const dt_iop_rawprepare_data_t *const d = piece->data;
   /* Accelerate 4-channel linear scanner/full-color RAW on Metal/Vulkan;
      1-channel Bayer CFA, detail mask, or DNG Opcode3 gainmaps seamlessly fall back to CPU. */

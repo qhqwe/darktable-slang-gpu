@@ -304,8 +304,11 @@ static void _vk_destroy_raw_buf(dt_vk_ctx_t *v, dt_vk_buf_t *b)
   memset(b, 0, sizeof(*b));
 }
 
+#define DT_VK_STAGING_MAX_CHUNK (64ULL * 1024ULL * 1024ULL)
+
 static bool _vk_ensure_staging(dt_vk_ctx_t *v, size_t needed)
 {
+  if(needed > DT_VK_STAGING_MAX_CHUNK) needed = DT_VK_STAGING_MAX_CHUNK;
   if(v->staging.buffer && v->staging_cap >= needed) return true;
   _vk_destroy_raw_buf(v, &v->staging);
   v->staging_cap = 0;
@@ -689,27 +692,34 @@ static dt_gpu_status_t _vk_buffer_upload(void *backend_ctx,
     return DT_GPU_OK;
   }
 
-  if(!_vk_ensure_staging(v, size_bytes)) return DT_GPU_ERR_OOM;
-  memcpy(v->staging.mapped, host_src, size_bytes);
+  size_t offset = 0;
+  while(offset < size_bytes)
+  {
+    const size_t rem = size_bytes - offset;
+    const size_t chunk = (rem > DT_VK_STAGING_MAX_CHUNK) ? DT_VK_STAGING_MAX_CHUNK : rem;
+    if(!_vk_ensure_staging(v, chunk)) return DT_GPU_ERR_OOM;
+    memcpy(v->staging.mapped, (const uint8_t *)host_src + offset, chunk);
 
-  v->fn.vkResetCommandBuffer(v->copy_cmd, 0);
-  VkCommandBufferBeginInfo bi = { 0 };
-  bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-  bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-  v->fn.vkBeginCommandBuffer(v->copy_cmd, &bi);
+    v->fn.vkResetCommandBuffer(v->copy_cmd, 0);
+    VkCommandBufferBeginInfo bi = { 0 };
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    v->fn.vkBeginCommandBuffer(v->copy_cmd, &bi);
 
-  VkBufferCopy region = { 0, (VkDeviceSize)dst_offset, (VkDeviceSize)size_bytes };
-  v->fn.vkCmdCopyBuffer(v->copy_cmd, v->staging.buffer, vb->buffer, 1, &region);
-  v->fn.vkEndCommandBuffer(v->copy_cmd);
+    VkBufferCopy region = { 0, (VkDeviceSize)(dst_offset + offset), (VkDeviceSize)chunk };
+    v->fn.vkCmdCopyBuffer(v->copy_cmd, v->staging.buffer, vb->buffer, 1, &region);
+    v->fn.vkEndCommandBuffer(v->copy_cmd);
 
-  VkSubmitInfo si = { 0 };
-  si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-  si.commandBufferCount = 1;
-  si.pCommandBuffers = &v->copy_cmd;
-  v->fn.vkResetFences(v->device, 1, &v->fence);
-  if(v->fn.vkQueueSubmit(v->queue, 1, &si, v->fence) != VK_SUCCESS)
-    return DT_GPU_ERR_SYNC;
-  v->fn.vkWaitForFences(v->device, 1, &v->fence, VK_TRUE, UINT64_MAX);
+    VkSubmitInfo si = { 0 };
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &v->copy_cmd;
+    v->fn.vkResetFences(v->device, 1, &v->fence);
+    if(v->fn.vkQueueSubmit(v->queue, 1, &si, v->fence) != VK_SUCCESS)
+      return DT_GPU_ERR_SYNC;
+    v->fn.vkWaitForFences(v->device, 1, &v->fence, VK_TRUE, UINT64_MAX);
+    offset += chunk;
+  }
   return DT_GPU_OK;
 }
 
@@ -757,28 +767,35 @@ static dt_gpu_status_t _vk_buffer_download(void *backend_ctx,
     return DT_GPU_OK;
   }
 
-  if(!_vk_ensure_staging(v, size_bytes)) return DT_GPU_ERR_OOM;
+  size_t offset = 0;
+  while(offset < size_bytes)
+  {
+    const size_t rem = size_bytes - offset;
+    const size_t chunk = (rem > DT_VK_STAGING_MAX_CHUNK) ? DT_VK_STAGING_MAX_CHUNK : rem;
+    if(!_vk_ensure_staging(v, chunk)) return DT_GPU_ERR_OOM;
 
-  v->fn.vkResetCommandBuffer(v->copy_cmd, 0);
-  VkCommandBufferBeginInfo bi = { 0 };
-  bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-  bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-  v->fn.vkBeginCommandBuffer(v->copy_cmd, &bi);
+    v->fn.vkResetCommandBuffer(v->copy_cmd, 0);
+    VkCommandBufferBeginInfo bi = { 0 };
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    v->fn.vkBeginCommandBuffer(v->copy_cmd, &bi);
 
-  VkBufferCopy region = { (VkDeviceSize)src_offset, 0, (VkDeviceSize)size_bytes };
-  v->fn.vkCmdCopyBuffer(v->copy_cmd, vb->buffer, v->staging.buffer, 1, &region);
-  v->fn.vkEndCommandBuffer(v->copy_cmd);
+    VkBufferCopy region = { (VkDeviceSize)(src_offset + offset), 0, (VkDeviceSize)chunk };
+    v->fn.vkCmdCopyBuffer(v->copy_cmd, vb->buffer, v->staging.buffer, 1, &region);
+    v->fn.vkEndCommandBuffer(v->copy_cmd);
 
-  VkSubmitInfo si = { 0 };
-  si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-  si.commandBufferCount = 1;
-  si.pCommandBuffers = &v->copy_cmd;
-  v->fn.vkResetFences(v->device, 1, &v->fence);
-  if(v->fn.vkQueueSubmit(v->queue, 1, &si, v->fence) != VK_SUCCESS)
-    return DT_GPU_ERR_SYNC;
-  v->fn.vkWaitForFences(v->device, 1, &v->fence, VK_TRUE, UINT64_MAX);
+    VkSubmitInfo si = { 0 };
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &v->copy_cmd;
+    v->fn.vkResetFences(v->device, 1, &v->fence);
+    if(v->fn.vkQueueSubmit(v->queue, 1, &si, v->fence) != VK_SUCCESS)
+      return DT_GPU_ERR_SYNC;
+    v->fn.vkWaitForFences(v->device, 1, &v->fence, VK_TRUE, UINT64_MAX);
 
-  memcpy(host_dst, v->staging.mapped, size_bytes);
+    memcpy((uint8_t *)host_dst + offset, v->staging.mapped, chunk);
+    offset += chunk;
+  }
   return DT_GPU_OK;
 }
 

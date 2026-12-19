@@ -569,6 +569,12 @@ int process_gpu(dt_iop_module_t *self,
                 const dt_iop_roi_t *const roi_in,
                 const dt_iop_roi_t *const roi_out)
 {
+  /* On discrete PCIe GPUs, a single linear multiply/subtract is ~10x faster in host RAM via
+     OpenMP than a 6.6 GB PCIe round-trip on 200MP+ scans; keep Apple Silicon UMA on GPU. */
+  dt_gpu_device_info_t ginfo;
+  if(dt_gpu_get_device_info(darktable.gpu, &ginfo) != DT_GPU_OK || !ginfo.unified_memory)
+    return DT_GPU_ERR_UNAVAILABLE;
+
   dt_iop_exposure_data_t *d = piece->data;
   _process_common_setup(self, piece);
   const size_t row_bytes = (size_t)roi_in->width * 4 * sizeof(float);

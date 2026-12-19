@@ -453,12 +453,13 @@ dt_gpu_status_t dt_gpu_compute_tile_plan(const dt_gpu_ctx_t *ctx,
   const float factor = cfg->buffer_factor > 2.0f ? cfg->buffer_factor : 2.0f;
   const uint32_t align = cfg->align > 0 ? cfg->align : 16;
 
-  /* Safe VRAM budget: 65% of available VRAM (leaving headroom for display/compositor/driver),
-     further capped by max_buffer_size per individual tile buffer. */
+  /* Safe VRAM budget: leave generous headroom for macOS WindowServer / Windows DWM so
+     the desktop never stutters during 200MP-300MP batch exports or thumbnail rendering. */
   uint64_t budget = cfg->budget_override;
   if(budget == 0)
   {
-    budget = (uint64_t)((double)ctx->info.available_vram * 0.65);
+    const double vram_frac = ctx->info.unified_memory ? 0.55 : 0.45;
+    budget = (uint64_t)((double)ctx->info.available_vram * vram_frac);
   }
   if(budget <= cfg->fixed_overhead + (1ULL * 1024ULL * 1024ULL))
     return DT_GPU_ERR_OOM;
@@ -468,6 +469,14 @@ dt_gpu_status_t dt_gpu_compute_tile_plan(const dt_gpu_ctx_t *ctx,
   if(ctx->info.max_buffer_size > 0 && single_buf_limit > (uint64_t)((double)ctx->info.max_buffer_size * 0.85))
   {
     single_buf_limit = (uint64_t)((double)ctx->info.max_buffer_size * 0.85);
+  }
+  /* On discrete PCIe GPUs, cap individual tile buffers at 256 MB (unless budget_override is set)
+     so each GPU submission stays short (~20-60ms) and never stalls desktop compositing. */
+  if(cfg->budget_override == 0 && !ctx->info.unified_memory)
+  {
+    const uint64_t discrete_tile_cap = 256ULL * 1024ULL * 1024ULL;
+    if(single_buf_limit > discrete_tile_cap)
+      single_buf_limit = discrete_tile_cap;
   }
 
   const uint64_t full_single_bytes = (uint64_t)cfg->img_width * (uint64_t)cfg->img_height * (uint64_t)max_bpp;
@@ -499,13 +508,18 @@ dt_gpu_status_t dt_gpu_compute_tile_plan(const dt_gpu_ctx_t *ctx,
   uint32_t tile_w = max_side;
   uint32_t tile_h = max_side;
 
-  /* If full width fits in a horizontal strip without excessive height loss, prefer wider strips for coalesced memory */
-  if(cfg->img_width <= max_side)
+  /* Prefer full-width horizontal strips whenever a full row fits with reasonable height:
+     horizontal strips are 100% contiguous in host RAM, eliminating pack_scratch allocation
+     and CPU row-by-row memcpy completely! */
   {
-    tile_w = cfg->img_width;
-    uint32_t h_cand = (uint32_t)(max_tile_pixels / (uint64_t)tile_w);
-    if(h_cand > cfg->img_height) h_cand = cfg->img_height;
-    tile_h = _align_down_u32(h_cand, align);
+    const uint64_t strip_h_raw = max_tile_pixels / (uint64_t)cfg->img_width;
+    const uint32_t min_useful_h = halo2 + (cfg->overlap > 0 ? (halo2 > 256 ? halo2 : 256) : 64);
+    if(strip_h_raw >= (uint64_t)min_useful_h)
+    {
+      tile_w = cfg->img_width;
+      uint32_t h_cand = (strip_h_raw > (uint64_t)cfg->img_height) ? cfg->img_height : (uint32_t)strip_h_raw;
+      tile_h = (h_cand >= cfg->img_height) ? cfg->img_height : _align_down_u32(h_cand, align);
+    }
   }
 
   const uint32_t inner_w = (tile_w >= cfg->img_width) ? cfg->img_width : _align_down_u32(tile_w - halo2, align);
@@ -626,6 +640,13 @@ dt_gpu_status_t dt_gpu_run_tiled_2d(dt_gpu_ctx_t *ctx,
 cleanup:
   dt_gpu_image_free(ctx, tile_in);
   dt_gpu_image_free(ctx, tile_out);
+  /* Release large transient row-packing scratch so 200MP+ ops never hold idle RAM */
+  if(ctx->pack_scratch_cap > (64ULL * 1024ULL * 1024ULL))
+  {
+    free(ctx->pack_scratch);
+    ctx->pack_scratch = NULL;
+    ctx->pack_scratch_cap = 0;
+  }
   return st;
 }
 
