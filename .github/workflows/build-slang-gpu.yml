@@ -482,7 +482,7 @@ jobs:
             -DCMAKE_INSTALL_PREFIX="${INS_U}" \
             -DBINARY_PACKAGE_BUILD=ON \
             -DUSE_SLANG_GPU=ON \
-            -DUSE_OPENCL=ON \
+            -DUSE_OPENCL=OFF \
             -DUSE_GMIC=OFF \
             -DUSE_OPENCV=OFF \
             -DUSE_CAMERA_SUPPORT=OFF \

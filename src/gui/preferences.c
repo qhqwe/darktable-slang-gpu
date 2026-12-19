@@ -42,6 +42,10 @@
 // the generated processing tab in preferences_gen.h calls it
 static void _preferences_opencl_devices(GtkGrid *grid, int *line, const char *title);
 #endif
+#ifdef HAVE_DT_GPU
+#include "common/gpu/gpu.h"
+static void _preferences_slang_gpu(GtkGrid *grid, int *line, const char *title);
+#endif
 #include "preferences_gen.h"
 #ifdef USE_LUA
 #include "lua/preferences.h"
@@ -1651,6 +1655,74 @@ static void _preferences_opencl_devices(GtkGrid *grid,
                         headroom_widgets, (GClosureNotify)g_list_free, 0);
   gtk_grid_attach(grid, label, 0, *line, 1, 1);
   gtk_grid_attach(grid, widget, 2, (*line)++, 1, 1);
+}
+#endif
+
+#ifdef HAVE_DT_GPU
+static void _slang_gpu_toggled(GtkToggleButton *button,
+                               gpointer user_data)
+{
+  (void)user_data;
+  const gboolean enabled = gtk_toggle_button_get_active(button);
+  dt_conf_set_bool("slang_gpu", enabled);
+}
+
+static void _preferences_slang_gpu(GtkGrid *grid,
+                                   int *line,
+                                   const char *title)
+{
+  GtkWidget *seclabel = gtk_label_new(title);
+  GtkWidget *lbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+  gtk_box_pack_start(GTK_BOX(lbox), seclabel, FALSE, FALSE, 0);
+  gtk_widget_set_name(lbox, "pref_section");
+  gtk_grid_attach(grid, lbox, 0, (*line)++, 2, 1);
+
+  /* Row 1: Enable / disable toggle (instant, no restart needed) */
+  GtkWidget *en_label = gtk_label_new(_("enable Slang GPU acceleration (Metal / Vulkan)"));
+  gtk_label_set_xalign(GTK_LABEL(en_label), .0);
+  GtkWidget *en_check = gtk_check_button_new();
+  const gboolean ready = darktable.gpu && dt_gpu_is_ready(darktable.gpu);
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(en_check), ready && dt_conf_get_bool("slang_gpu"));
+  gtk_widget_set_sensitive(en_check, ready);
+  gtk_widget_set_tooltip_text(en_check,
+                              _("use native Metal (macOS) or Vulkan (Windows) Khronos Slang compute shaders "
+                                "with automatic 300MP+ tiling. takes effect immediately."));
+  g_signal_connect(en_check, "toggled", G_CALLBACK(_slang_gpu_toggled), NULL);
+  gtk_grid_attach(grid, en_label, 0, *line, 1, 1);
+  gtk_grid_attach(grid, en_check, 2, (*line)++, 1, 1);
+
+  /* Row 2: Detected backend & GPU hardware info */
+  GtkWidget *dev_key = gtk_label_new(_("GPU backend & device"));
+  gtk_label_set_xalign(GTK_LABEL(dev_key), .0);
+  gchar *dev_str = NULL;
+  dt_gpu_device_info_t ginfo;
+  if(ready && dt_gpu_get_device_info(darktable.gpu, &ginfo) == DT_GPU_OK)
+  {
+    dev_str = g_strdup_printf("%s — %s (%.0f MB, %s)",
+                              dt_gpu_backend_name(ginfo.backend),
+                              ginfo.name,
+                              (double)ginfo.total_vram / (1024.0 * 1024.0),
+                              ginfo.unified_memory ? _("unified memory") : _("dedicated VRAM"));
+  }
+  else
+  {
+    dev_str = g_strdup(_("unavailable (CPU fallback; run with '-d common' for details)"));
+  }
+  GtkWidget *dev_val = gtk_label_new(dev_str);
+  g_free(dev_str);
+  gtk_label_set_xalign(GTK_LABEL(dev_val), .0);
+  gtk_label_set_ellipsize(GTK_LABEL(dev_val), PANGO_ELLIPSIZE_END);
+  gtk_grid_attach(grid, dev_key, 0, *line, 1, 1);
+  gtk_grid_attach(grid, dev_val, 2, (*line)++, 1, 1);
+
+  /* Row 3: Accelerated film workflow modules */
+  GtkWidget *mod_key = gtk_label_new(_("accelerated modules"));
+  gtk_label_set_xalign(GTK_LABEL(mod_key), .0);
+  GtkWidget *mod_val = gtk_label_new("negadoctor, 3D LUT ICC (colorin/colorout), cacorrectrgb, diffuse, sharpen, colorbalancergb, rgbcurve, exposure, rawprepare, crop/flip/ashift");
+  gtk_label_set_xalign(GTK_LABEL(mod_val), .0);
+  gtk_label_set_line_wrap(GTK_LABEL(mod_val), TRUE);
+  gtk_grid_attach(grid, mod_key, 0, *line, 1, 1);
+  gtk_grid_attach(grid, mod_val, 2, (*line)++, 1, 1);
 }
 #endif
 

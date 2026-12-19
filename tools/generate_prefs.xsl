@@ -373,6 +373,13 @@ static void init_tab_generated(GtkWidget *dialog, GtkWidget *stack)
   <xsl:for-each select="./section">
     <xsl:variable name="section" select="@name"/>
     <xsl:choose>
+    <!-- Slang Metal/Vulkan GPU status & toggle, built dynamically by preferences.c -->
+    <xsl:when test="$section = 'slanggpu'">
+      <xsl:text>
+#ifdef HAVE_DT_GPU
+    _preferences_slang_gpu(GTK_GRID(grid), &amp;line, _("</xsl:text><xsl:value-of select="@title"/><xsl:text>"));
+#endif</xsl:text>
+    </xsl:when>
     <!-- the devices are only known at runtime, preferences.c builds this section -->
     <xsl:when test="$section = 'cldevices'">
       <xsl:if test="$HAVE_OPENCL = 1">

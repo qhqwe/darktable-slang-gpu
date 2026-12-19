@@ -16,6 +16,7 @@
     <section name="general" title="image processing"/>
     <section name="hdr_alignment" title="HDR alignment"/>
     <section name="cpugpu" title="CPU / memory"/>
+    <section name="slanggpu" title="Slang GPU acceleration (Metal / Vulkan)"/>
     <section name="opencl" title="OpenCL GPU acceleration"/>
     <section name="platform" title="OpenCL drivers"/>
     <section name="cldevices" title="OpenCL devices"/>
@@ -36,6 +37,13 @@
     <section name="slideshow" title="slideshow view"/>
   </dttab>
 
+  <dtconfig common="yes">
+    <name>slang_gpu</name>
+    <type>bool</type>
+    <default>true</default>
+    <shortdescription>enable Slang GPU acceleration (Metal / Vulkan)</shortdescription>
+    <longdescription>use the cross-platform Khronos Slang Metal (macOS) / Vulkan (Windows) compute backend for 300MP+ tiled film pipeline acceleration.</longdescription>
+  </dtconfig>
   <dtconfig common="yes">
     <name>themes/usercss</name>
     <type>bool</type>

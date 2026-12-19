@@ -1878,7 +1878,7 @@ static gboolean _pixelpipe_process_on_CPU(dt_dev_pixelpipe_t *pipe,
 
   gboolean handled_by_dt_gpu = FALSE;
 #ifdef HAVE_DT_GPU
-  if(!bcaching && darktable.gpu && dt_gpu_is_ready(darktable.gpu) && module->process_gpu)
+  if(!bcaching && dt_conf_get_bool("slang_gpu") && darktable.gpu && dt_gpu_is_ready(darktable.gpu) && module->process_gpu)
   {
     dt_pthread_mutex_lock(&darktable.gpu_threadsafe);
     const int gpu_err = module->process_gpu(module, piece, tmp, *output, roi_in, roi_out);
