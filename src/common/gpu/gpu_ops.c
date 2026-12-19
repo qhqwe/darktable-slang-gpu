@@ -736,3 +736,173 @@ cleanup:
   dt_gpu_image_free(ctx, ga); dt_gpu_image_free(ctx, gb);
   return st;
 }
+
+typedef struct _irdust_ubo_t
+{
+  int32_t width;
+  int32_t height;
+  int32_t display_mode;
+  int32_t max_steps;
+  float shift_x;
+  float shift_y;
+  float crosstalk_alpha;
+  float log_r_ref;
+  float newton_weight;
+  float thresh_high;
+  float thresh_low;
+  float expand_radius;
+  float grain_amount;
+  int32_t tile_x0;
+  int32_t tile_y0;
+  int32_t dilate_axis;
+} _irdust_ubo_t;
+
+dt_gpu_status_t dt_gpu_op_irdust(dt_gpu_ctx_t *ctx,
+                                 dt_gpu_image_t *in_img,
+                                 dt_gpu_image_t *out_img,
+                                 const dt_gpu_irdust_params_t *params)
+{
+  if(!ctx || !in_img || !out_img || !params) return DT_GPU_ERR_INVALID_ARG;
+
+  dt_gpu_kernel_t *k_prep   = dt_gpu_kernel_load(ctx, "irdust", "irdust_prepare");
+  dt_gpu_kernel_t *k_nr     = dt_gpu_kernel_load(ctx, "irdust", "irdust_newton_prep");
+  dt_gpu_kernel_t *k_seed   = dt_gpu_kernel_load(ctx, "irdust", "irdust_mask_seed");
+  dt_gpu_kernel_t *k_hyst   = dt_gpu_kernel_load(ctx, "irdust", "irdust_hysteresis");
+  dt_gpu_kernel_t *k_dil    = dt_gpu_kernel_load(ctx, "irdust", "irdust_dilate");
+  dt_gpu_kernel_t *k_rays   = dt_gpu_kernel_load(ctx, "irdust", "irdust_inpaint_rays");
+  dt_gpu_kernel_t *k_smooth = dt_gpu_kernel_load(ctx, "irdust", "irdust_harmonic_smooth");
+  dt_gpu_kernel_t *k_fin    = dt_gpu_kernel_load(ctx, "irdust", "irdust_finalize");
+  if(!k_prep || !k_nr || !k_seed || !k_hyst || !k_dil || !k_rays || !k_smooth || !k_fin)
+    return DT_GPU_ERR_SHADER_LOAD;
+
+  const uint32_t w = in_img->width;
+  const uint32_t h = in_img->height;
+  if(w < 2 || h < 2) return DT_GPU_ERR_INVALID_ARG;
+
+  const float cmin_any[4] = { -1e30f, -1e30f, -1e30f, -1e30f };
+  const float cmin_pos[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+  const float cmax_any[4] = { 1e30f, 1e30f, 1e30f, 1e30f };
+
+  dt_gpu_image_t *feat     = dt_gpu_image_alloc(ctx, w, h, 16, DT_GPU_MEM_DEVICE_PRIVATE);
+  dt_gpu_image_t *ir_tiny  = dt_gpu_image_alloc(ctx, w, h, 16, DT_GPU_MEM_DEVICE_PRIVATE);
+  dt_gpu_image_t *bg_med   = dt_gpu_image_alloc(ctx, w, h, 16, DT_GPU_MEM_DEVICE_PRIVATE);
+  dt_gpu_image_t *bg_broad = dt_gpu_image_alloc(ctx, w, h, 16, DT_GPU_MEM_DEVICE_PRIVATE);
+  dt_gpu_image_t *ga       = dt_gpu_image_alloc(ctx, w, h, 16, DT_GPU_MEM_DEVICE_PRIVATE);
+  dt_gpu_image_t *gb       = dt_gpu_image_alloc(ctx, w, h, 16, DT_GPU_MEM_DEVICE_PRIVATE);
+
+  dt_gpu_status_t st = DT_GPU_ERR_OOM;
+  if(!feat || !ir_tiny || !bg_med || !bg_broad || !ga || !gb)
+    goto cleanup;
+
+  _irdust_ubo_t ubo = {
+    .width           = (int32_t)w,
+    .height          = (int32_t)h,
+    .display_mode    = params->display_mode,
+    .max_steps       = params->max_steps,
+    .shift_x         = params->shift_x,
+    .shift_y         = params->shift_y,
+    .crosstalk_alpha = params->crosstalk_alpha,
+    .log_r_ref       = params->log_r_ref,
+    .newton_weight   = params->newton_weight,
+    .thresh_high     = params->thresh_high,
+    .thresh_low      = params->thresh_low,
+    .expand_radius   = params->expand_radius,
+    .grain_amount    = params->grain_amount,
+    .tile_x0         = params->tile_x0,
+    .tile_y0         = params->tile_y0,
+    .dilate_axis     = 0,
+  };
+
+  dt_gpu_begin_batch(ctx);
+
+  /* 1. Sub-pixel IR shift + Beer-Lambert Red->IR log crosstalk removal */
+  const dt_gpu_binding_t b_prep[2] = { { 1, in_img->buffer, 0 }, { 5, feat->buffer, 0 } };
+  st = dt_gpu_dispatch_2d(ctx, k_prep, w, h, 16, 16, &ubo, sizeof(ubo), b_prep, 2);
+  if(st != DT_GPU_OK) goto cleanup;
+
+  /* 2. Multi-scale Gaussian blurs (tiny pre-denoise, medium Newton tracking, broad background) */
+  st = dt_gpu_op_gaussian_blur_4c(ctx, feat, ir_tiny, ga, gb, params->sigma_tiny, cmin_any, cmax_any);
+  if(st != DT_GPU_OK) goto cleanup;
+  st = dt_gpu_op_gaussian_blur_4c(ctx, feat, bg_med, ga, gb, params->sigma_med, cmin_any, cmax_any);
+  if(st != DT_GPU_OK) goto cleanup;
+  st = dt_gpu_op_gaussian_blur_4c(ctx, feat, bg_broad, ga, gb, params->sigma_broad, cmin_any, cmax_any);
+  if(st != DT_GPU_OK) goto cleanup;
+
+  /* 3. Positive interference crest & raw dust optical-density dip -> ga (nr_buf) */
+  const dt_gpu_binding_t b_nr[5] = {
+    { 1, feat->buffer, 0 }, { 2, ir_tiny->buffer, 0 },
+    { 3, bg_med->buffer, 0 }, { 4, bg_broad->buffer, 0 },
+    { 5, ga->buffer, 0 },
+  };
+  st = dt_gpu_dispatch_2d(ctx, k_nr, w, h, 16, 16, &ubo, sizeof(ubo), b_nr, 5);
+  if(st != DT_GPU_OK) goto cleanup;
+
+  /* 4. Smooth positive Newton's-ring crest envelope: ga (nr_buf) -> feat (ring_env) */
+  st = dt_gpu_op_gaussian_blur_4c(ctx, ga, feat, ir_tiny, gb, params->sigma_ring, cmin_pos, cmax_any);
+  if(st != DT_GPU_OK) goto cleanup;
+
+  /* 5. Seed core & hysteresis candidate masks -> bg_med */
+  const dt_gpu_binding_t b_seed[3] = {
+    { 1, ga->buffer, 0 }, { 2, feat->buffer, 0 }, { 5, bg_med->buffer, 0 },
+  };
+  st = dt_gpu_dispatch_2d(ctx, k_seed, w, h, 16, 16, &ubo, sizeof(ubo), b_seed, 3);
+  if(st != DT_GPU_OK) goto cleanup;
+
+  /* 6. Connected 5x5 hysteresis propagation (2 ping-pong passes) */
+  const dt_gpu_binding_t b_h1[2] = { { 1, bg_med->buffer, 0 }, { 5, bg_broad->buffer, 0 } };
+  st = dt_gpu_dispatch_2d(ctx, k_hyst, w, h, 16, 16, &ubo, sizeof(ubo), b_h1, 2);
+  if(st != DT_GPU_OK) goto cleanup;
+
+  const dt_gpu_binding_t b_h2[2] = { { 1, bg_broad->buffer, 0 }, { 5, bg_med->buffer, 0 } };
+  st = dt_gpu_dispatch_2d(ctx, k_hyst, w, h, 16, 16, &ubo, sizeof(ubo), b_h2, 2);
+  if(st != DT_GPU_OK) goto cleanup;
+
+  /* 7. Separable soft morphological dilation (H then V) -> final mask in bg_med */
+  ubo.dilate_axis = 0;
+  st = dt_gpu_dispatch_2d(ctx, k_dil, w, h, 16, 16, &ubo, sizeof(ubo), b_h1, 2);
+  if(st != DT_GPU_OK) goto cleanup;
+
+  ubo.dilate_axis = 1;
+  st = dt_gpu_dispatch_2d(ctx, k_dil, w, h, 16, 16, &ubo, sizeof(ubo), b_h2, 2);
+  if(st != DT_GPU_OK) goto cleanup;
+
+  /* 8. 8-Directional edge-guided ray inpainting + grain RMS -> bg_broad */
+  const dt_gpu_binding_t b_rays[3] = {
+    { 1, in_img->buffer, 0 }, { 2, bg_med->buffer, 0 }, { 5, bg_broad->buffer, 0 },
+  };
+  st = dt_gpu_dispatch_2d(ctx, k_rays, w, h, 16, 16, &ubo, sizeof(ubo), b_rays, 3);
+  if(st != DT_GPU_OK) goto cleanup;
+
+  /* 9. Masked harmonic diffusion inside repaired patches (2 ping-pong passes) */
+  if(params->display_mode == 0)
+  {
+    const dt_gpu_binding_t b_s1[3] = {
+      { 1, bg_broad->buffer, 0 }, { 2, bg_med->buffer, 0 }, { 5, feat->buffer, 0 },
+    };
+    st = dt_gpu_dispatch_2d(ctx, k_smooth, w, h, 16, 16, &ubo, sizeof(ubo), b_s1, 3);
+    if(st != DT_GPU_OK) goto cleanup;
+
+    const dt_gpu_binding_t b_s2[3] = {
+      { 1, feat->buffer, 0 }, { 2, bg_med->buffer, 0 }, { 5, bg_broad->buffer, 0 },
+    };
+    st = dt_gpu_dispatch_2d(ctx, k_smooth, w, h, 16, 16, &ubo, sizeof(ubo), b_s2, 3);
+    if(st != DT_GPU_OK) goto cleanup;
+  }
+
+  /* 10. Final grain synthesis & blend -> out_img (w = 0.0f) */
+  const dt_gpu_binding_t b_fin[4] = {
+    { 1, bg_broad->buffer, 0 }, { 2, in_img->buffer, 0 },
+    { 3, bg_med->buffer, 0 }, { 5, out_img->buffer, 0 },
+  };
+  st = dt_gpu_dispatch_2d(ctx, k_fin, w, h, 16, 16, &ubo, sizeof(ubo), b_fin, 4);
+
+cleanup:
+  dt_gpu_end_batch(ctx, true);
+  dt_gpu_image_free(ctx, feat);
+  dt_gpu_image_free(ctx, ir_tiny);
+  dt_gpu_image_free(ctx, bg_med);
+  dt_gpu_image_free(ctx, bg_broad);
+  dt_gpu_image_free(ctx, ga);
+  dt_gpu_image_free(ctx, gb);
+  return st;
+}

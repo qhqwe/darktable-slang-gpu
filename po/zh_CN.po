@@ -44130,3 +44130,169 @@ msgid ""
 "entering darkroom."
 msgstr ""
 "关闭时（默认），无论导入单张还是多张图像都会停留在光台，方便先套用风格或整理标签后再进入暗房。"
+
+
+msgid "infrared dust removal (iSRD)"
+msgstr "红外除尘 (iSRD)"
+
+msgid "dust|scratch|infrared|isrd|ice|scanner|film|newton"
+msgstr "除尘|灰尘|划痕|红外|isrd|ice|扫描|胶片|牛顿环"
+
+msgid ""
+"remove dust, hairs and scratches from 64-bit RGBI film scans using the infrared channel,\n"
+"with sub-pixel IR alignment, anti-Newton's-ring glass-mount suppression and grain synthesis"
+msgstr ""
+"利用 64 位 RGBI 胶片扫描文件的独立红外通道自动检测并修复灰尘、细丝与划痕，\n"
+"支持亚像素级红外位移对齐、压片玻璃抗牛顿环干涉抑制及局部胶片颗粒还原"
+
+msgid "linear, raw or RGB, scene-referred"
+msgstr "线性，RAW 或 RGB，场景参考"
+
+msgid "linear, raw or RGB"
+msgstr "线性，RAW 或 RGB"
+
+msgid "detection sensitivity"
+msgstr "检测灵敏度"
+
+msgid "edge expansion"
+msgstr "边缘扩展"
+
+msgid "maximum defect size"
+msgstr "最大缺陷尺寸"
+
+msgid "anti-Newton's rings"
+msgstr "抗牛顿环抑制"
+
+msgid "IR horizontal offset (X)"
+msgstr "红外水平微调 (X)"
+
+msgid "IR vertical offset (Y)"
+msgstr "红外垂直微调 (Y)"
+
+msgid "automatic red-leakage compensation"
+msgstr "自动补偿红光染料串扰"
+
+msgid "red-leakage fine tune"
+msgstr "红光串扰微调"
+
+msgid "film grain restoration"
+msgstr "胶片颗粒还原"
+
+msgid "standard film holder (balanced)"
+msgstr "标准片夹扫描（均衡）"
+
+msgid "glass mount (strong anti-Newton's rings)"
+msgstr "压片玻璃扫描（强力抗牛顿环）"
+
+msgid "fine micro-dust & hairs"
+msgstr "精细微尘与细丝强化"
+
+msgid "Kodachrome / dense slide film"
+msgstr "Kodachrome / 高密度反转片（防青色串扰）"
+
+msgid "✓ 64-bit RGBI infrared channel detected (do not enable on silver-halide B&W film)"
+msgstr "✓ 已检测到 64 位 RGBI 红外通道（切勿在传统银盐黑白底片上开启）"
+
+msgid "ℹ no dedicated 64-bit infrared channel detected; module will safely pass through"
+msgstr "ℹ 当前图像不含独立 64 位红外通道，模块将自动安全直通"
+
+msgid "preview mode"
+msgstr "预览模式"
+
+msgid ""
+"choose live diagnostic view while tuning alignment, sensitivity and anti-Newton's-ring suppression\n"
+"(automatically returns to repaired image when leaving the module; never affects exports)"
+msgstr ""
+"在微调红外对齐、灵敏度与抗牛顿环抑制时切换实时辅助视图\n"
+"（切换到其他模块时自动恢复为修复后图像，绝不会影响缩略图与导出）"
+
+msgid "repaired image"
+msgstr "修复后图像"
+
+msgid "highlight defects (red overlay)"
+msgstr "缺陷蒙版高亮（红标预览）"
+
+msgid "infrared channel (cleaned)"
+msgstr "纯净红外通道（对齐去串扰）"
+
+msgctxt "section"
+msgid "defect detection"
+msgstr "缺陷检测"
+
+msgid ""
+"infrared optical-density threshold for detecting dust, hairs and scratches.\n"
+"higher values catch fainter micro-dust; lower values restrict repair to opaque defects"
+msgstr ""
+"检测灰尘、毛丝与划痕的红外光密度阈值。\n"
+"数值越高越能捕捉微弱细尘；数值越低则仅修复遮挡明显的深色缺陷"
+
+msgid ""
+"expand and feather the defect mask outward (in full-resolution scanner pixels)\n"
+"to cover diffraction halos around dust edges"
+msgstr ""
+"将缺陷蒙版向外柔和扩展与羽化（按原图扫描像素计），\n"
+"以完整覆盖灰尘与划痕边缘的光学衍射晕圈"
+
+msgid ""
+"maximum expected dust radius or scratch width in scanner pixels.\n"
+"controls background estimation scale and directional ray-inpainting search range"
+msgstr ""
+"预期的最大灰尘半径或划痕宽度（按原图扫描像素计）。\n"
+"决定多尺度背景估计范围与八方向边缘引导修复的搜索跨度"
+
+msgctxt "section"
+msgid "glass mount & interference"
+msgstr "压片玻璃与干涉抑制"
+
+msgid ""
+"suppress Newton's rings caused by glass-mounted scanning.\n"
+"narrow-band infrared LEDs create symmetric bright/dark interference fringes between glass and film;\n"
+"increasing this cancels oscillatory IR rings so they are not mistaken for scratches,\n"
+"while preserving one-sided real dust absorption dips"
+msgstr ""
+"抑制压片玻璃扫描在红外图层上产生的牛顿环。\n"
+"红外窄带光源在玻璃与片基之间易形成明暗对称交替的薄膜干涉条纹；\n"
+"提高此值可抵消周期振荡的干涉暗纹、防止牛顿环被误判为划痕印入画面，同时保留单向吸收的真实灰尘"
+
+msgctxt "section"
+msgid "infrared alignment & crosstalk"
+msgstr "红外对齐与通道解耦"
+
+msgid ""
+"sub-pixel horizontal offset of the infrared pass relative to RGB.\n"
+"switch preview mode to 'highlight defects (red overlay)' to align red markers onto dust specks"
+msgstr ""
+"红外通道相对于 RGB 图层的亚像素水平位移。\n"
+"建议将预览模式切换为“缺陷蒙版高亮（红标预览）”，微调至红色标记与灰尘完全重合"
+
+msgid ""
+"sub-pixel vertical offset of the infrared pass relative to RGB.\n"
+"useful on two-pass flatbed scanners where stepping motor backlash shifts the IR channel"
+msgstr ""
+"红外通道相对于 RGB 图层的亚像素垂直位移。\n"
+"适用于双次步进扫描的平板扫描仪因机械回差导致的红外图层错位修正"
+
+msgid ""
+"automatically decouple cyan-dye red absorption leaking into the infrared channel\n"
+"(prevents dark shadows on Kodachrome or dense reversal film from triggering false repairs)"
+msgstr ""
+"自动解耦胶片青色染料在近红外波段的残余吸收串扰\n"
+"（防止 Kodachrome 或高密度反转片的暗部细节在红外通道中显影并触发误修复）"
+
+msgid ""
+"manual fine-tuning of Red-to-IR Beer-Lambert dye crosstalk removal.\n"
+"increase if dark cyan/shadow image details appear faintly in 'infrared channel (cleaned)' view"
+msgstr ""
+"手动微调红光至红外的比尔-朗伯（Beer-Lambert）对数串扰补偿量。\n"
+"若在“纯净红外通道”预览中仍能隐约看到画面暗部轮廓，可适当提高此值"
+
+msgctxt "section"
+msgid "inpainting & grain"
+msgstr "边缘修复与颗粒还原"
+
+msgid ""
+"synthesize matching local emulsion grain inside repaired dust and scratch patches\n"
+"so larger repairs blend seamlessly without looking overly smooth"
+msgstr ""
+"根据缺陷周围干净区域的真实颗粒度，在修复区域内自动合成匹配的胶片乳剂颗粒，\n"
+"避免较大灰尘与划痕修复后出现涂抹感"

@@ -43,7 +43,6 @@ void rawprepare_4f(uint3 tid : SV_DispatchThreadID)
   const float4 q = n * p.rdiv;
   const float4 rem = fma(-q, p.div, n);
   float4 oval = fma(rem, p.rdiv, q);
-  oval.w = 0.0f;
 
   img_out_f4[(uint)y * (uint)p.out_stride + (uint)x] = oval;
 }
@@ -72,7 +71,6 @@ void rawprepare_4u16(uint3 tid : SV_DispatchThreadID)
   const float4 q = n * p.rdiv;
   const float4 rem = fma(-q, p.div, n);
   float4 oval = fma(rem, p.rdiv, q);
-  oval.w = 0.0f;
 
   img_out_f4[(uint)y * (uint)p.out_stride + (uint)x] = oval;
 }

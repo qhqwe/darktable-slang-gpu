@@ -106,6 +106,8 @@ typedef enum
   DT_IMAGE_AI_DENOISED = 1 << 21,
   // set when Lr import has been applied to this image.
   DT_IMAGE_FOREIGN_XMP_APPLIED = 1 << 22,
+  // image contains a 4th infrared (IR) dust/scratch channel (64-bit RGBI DNG/TIFF)
+  DT_IMAGE_HAS_IR = 1 << 23,
 } dt_image_flags_t;
 
 typedef enum dt_image_colorspace_t

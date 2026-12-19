@@ -247,6 +247,32 @@ dt_gpu_status_t dt_gpu_op_cacorrectrgb(dt_gpu_ctx_t *ctx,
                                        dt_gpu_image_t *out_img,
                                        const dt_gpu_cacorrectrgb_params_t *params);
 
+typedef struct dt_gpu_irdust_params_t
+{
+  int32_t display_mode;     /* 0 = repaired result, 1 = red defect overlay, 2 = clean IR channel */
+  int32_t max_steps;        /* max ray-march radius in current ROI pixels */
+  float shift_x;            /* sub-pixel IR X offset in current ROI pixels */
+  float shift_y;            /* sub-pixel IR Y offset in current ROI pixels */
+  float crosstalk_alpha;    /* Beer-Lambert Red -> IR log crosstalk slope */
+  float log_r_ref;          /* reference mean log(R) */
+  float newton_weight;      /* 0..1 anti-Newton's-ring suppression */
+  float thresh_high;        /* core defect log-density threshold */
+  float thresh_low;         /* connected tail log-density threshold */
+  float expand_radius;      /* morphological dilation radius in current ROI pixels */
+  float grain_amount;       /* 0..1 film grain synthesis strength */
+  float sigma_tiny;         /* pre-denoise Gaussian sigma */
+  float sigma_med;          /* medium Newton-tracking Gaussian sigma */
+  float sigma_broad;        /* broad background Gaussian sigma */
+  float sigma_ring;         /* positive fringe envelope Gaussian sigma */
+  int32_t tile_x0;          /* global tile origin X */
+  int32_t tile_y0;          /* global tile origin Y */
+} dt_gpu_irdust_params_t;
+
+dt_gpu_status_t dt_gpu_op_irdust(dt_gpu_ctx_t *ctx,
+                                 dt_gpu_image_t *in_img,
+                                 dt_gpu_image_t *out_img,
+                                 const dt_gpu_irdust_params_t *params);
+
 #ifdef __cplusplus
 }
 #endif

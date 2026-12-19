@@ -65,6 +65,14 @@ SHADERS=(
   "cacorrectrgb:cacorrectrgb_apply"
   "cacorrectrgb:cacorrectrgb_artifacts_prepare"
   "cacorrectrgb:cacorrectrgb_artifacts"
+  "irdust:irdust_prepare"
+  "irdust:irdust_newton_prep"
+  "irdust:irdust_mask_seed"
+  "irdust:irdust_hysteresis"
+  "irdust:irdust_dilate"
+  "irdust:irdust_inpaint_rays"
+  "irdust:irdust_harmonic_smooth"
+  "irdust:irdust_finalize"
 )
 
 echo "Compiling ${#SHADERS[@]} Slang compute entry points using ${SLANGC} -> ${OUT_DIR}"
@@ -86,7 +94,7 @@ for item in "${SHADERS[@]}"; do
   fi
 
   # 3) Compile to Vulkan SPIR-V 1.4 (.spv) for Windows / Linux
-  "${SLANGC}" "${src}" -I "${SCRIPT_DIR}" -target spirv -profile spirv_1_4 -emit-spirv-directly -entry "${entry}" -stage compute -o "${base}.spv"
+  "${SLANGC}" "${src}" -I "${SCRIPT_DIR}" -target spirv -profile spirv_1_4 -emit-spirv-directly -fvk-use-entrypoint-name -entry "${entry}" -stage compute -o "${base}.spv"
 
   echo "  [OK] ${shader}::${entry} -> .metal${HAS_APPLE_METAL:+, .metallib}, .spv"
 done

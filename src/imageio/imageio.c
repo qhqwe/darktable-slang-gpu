@@ -1109,6 +1109,7 @@ typedef struct _dt_fast_tiff_ifd_t
   float cm2[9];
   gboolean has_wb;
   double wb[4];
+  uint16_t extra_sample_type;
 } _dt_fast_tiff_ifd_t;
 
 static inline uint16_t _dt_rd16(const uint8_t *p, gboolean big_endian)
@@ -1247,6 +1248,9 @@ static gboolean _dt_parse_tiff_ifd(FILE *fp,
       case 278: out->rows_per_strip = (uint32_t)val_scalar; break;
       case 284: out->planar = (uint32_t)val_scalar; break;
       case 322: out->tile_width = (uint32_t)val_scalar; break;
+      case 338: /* ExtraSamples: 0 = unspecified (scanner IR), 1 = assoc alpha, 2 = unassoc alpha */
+        if(cnt64 >= 1) out->extra_sample_type = (uint16_t)val_scalar;
+        break;
       case 330:
         if(subifds && num_subifds && cnt64 >= 1)
         {
@@ -1570,6 +1574,8 @@ static float *_dt_try_load_fast_rgb_thumb_proxy(dt_image_t *img,
 
   const float inv_max = (best.bps == 16) ? (1.0f / 65535.0f) : (1.0f / 255.0f);
   const double step_x = (double)best.width / (double)pw;
+  const gboolean maybe_ir = (best.spp == 4) && (best.photometric == 34892 || best.extra_sample_type == 0);
+  float ir_min = 2.0f, ir_max = -1.0f;
   gboolean ok = TRUE;
 
   for(int py = 0; py < ph; py++)
@@ -1595,7 +1601,7 @@ static float *_dt_try_load_fast_rgb_thumb_proxy(dt_image_t *img,
     {
       const double fx0 = px * step_x;
       /* 4-tap horizontal box sample across [fx0, fx0 + step_x) for clean anti-aliased thumbnails */
-      float acc[3] = { 0.0f, 0.0f, 0.0f };
+      float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
       for(int t = 0; t < 4; t++)
       {
         uint32_t sx = (uint32_t)(fx0 + ((t + 0.5) * 0.25) * step_x);
@@ -1606,19 +1612,44 @@ static float *_dt_try_load_fast_rgb_thumb_proxy(dt_image_t *img,
           acc[0] += (float)_dt_rd16(sp, big_endian);
           acc[1] += (float)_dt_rd16(sp + 2, big_endian);
           acc[2] += (float)_dt_rd16(sp + 4, big_endian);
+          if(maybe_ir) acc[3] += (float)_dt_rd16(sp + 6, big_endian);
         }
         else
         {
           acc[0] += (float)sp[0];
           acc[1] += (float)sp[1];
           acc[2] += (float)sp[2];
+          if(maybe_ir) acc[3] += (float)sp[3];
         }
       }
       const float scale4 = 0.25f * inv_max;
       dst[4 * px + 0] = acc[0] * scale4;
       dst[4 * px + 1] = acc[1] * scale4;
       dst[4 * px + 2] = acc[2] * scale4;
-      dst[4 * px + 3] = 0.0f;
+      if(maybe_ir)
+      {
+        const float ir_v = acc[3] * scale4;
+        dst[4 * px + 3] = ir_v;
+        if(ir_v < ir_min) ir_min = ir_v;
+        if(ir_v > ir_max) ir_max = ir_v;
+      }
+      else
+      {
+        dst[4 * px + 3] = 0.0f;
+      }
+    }
+  }
+
+  if(ok && maybe_ir)
+  {
+    if(best.photometric == 34892 || (ir_max - ir_min > 1e-4f && ir_min < 0.9995f))
+    {
+      img->flags |= DT_IMAGE_HAS_IR;
+    }
+    else
+    {
+      for(size_t k = 3; k < (size_t)4 * pw * ph; k += 4)
+        proxy[k] = 0.0f;
     }
   }
 
@@ -1819,7 +1850,7 @@ static dt_imageio_retval_t _dt_open_uncompressed_rgbi_dng(dt_image_t *img,
   img->buf_dsc.cst = IOP_CS_RGB;
   img->buf_dsc.filters = 0u;
   img->flags &= ~(DT_IMAGE_LDR | DT_IMAGE_RAW);
-  img->flags |= DT_IMAGE_S_RAW;
+  img->flags |= (DT_IMAGE_S_RAW | DT_IMAGE_HAS_IR);
   img->loader = LOADER_RAWSPEED;
   img->raw_black_level = best.has_black ? best.black_level[0] : 0;
   for(int k = 0; k < 4; k++)
@@ -1947,7 +1978,7 @@ static dt_imageio_retval_t _dt_open_uncompressed_rgbi_dng(dt_image_t *img,
           dst[0] = (float)sp[0] * inv_max;
           dst[1] = (float)sp[1] * inv_max;
           dst[2] = (float)sp[2] * inv_max;
-          dst[3] = 0.0f;
+          dst[3] = (float)sp[3] * inv_max;
         }
       }
       else
@@ -1958,7 +1989,7 @@ static dt_imageio_retval_t _dt_open_uncompressed_rgbi_dng(dt_image_t *img,
           dst[0] = (float)_dt_rd16(sp, TRUE) * inv_max;
           dst[1] = (float)_dt_rd16(sp + 2, TRUE) * inv_max;
           dst[2] = (float)_dt_rd16(sp + 4, TRUE) * inv_max;
-          dst[3] = 0.0f;
+          dst[3] = (float)_dt_rd16(sp + 6, TRUE) * inv_max;
         }
       }
     }
@@ -1970,7 +2001,7 @@ static dt_imageio_retval_t _dt_open_uncompressed_rgbi_dng(dt_image_t *img,
         dst[0] = (float)sp[0] * inv_max;
         dst[1] = (float)sp[1] * inv_max;
         dst[2] = (float)sp[2] * inv_max;
-        dst[3] = 0.0f;
+        dst[3] = (float)sp[3] * inv_max;
       }
     }
   }

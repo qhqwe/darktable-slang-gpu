@@ -1788,6 +1788,7 @@ void init_presets(dt_lib_module_t *self)
   AM("bilateral");
   AM("cacorrect");
   AM("cacorrectrgb");
+  AM("irdust");
   AM("denoiseprofile");
   AM("dither");
   AM("hazeremoval");
@@ -1891,6 +1892,7 @@ void init_presets(dt_lib_module_t *self)
   SMG(C_("modulegroup", "correct"), "correct");
   AM("cacorrect");
   AM("cacorrectrgb");
+  AM("irdust");
   AM("denoiseprofile");
   AM("hazeremoval");
   AM("hotpixels");
@@ -1949,6 +1951,7 @@ void init_presets(dt_lib_module_t *self)
   SMG(C_("modulegroup", "correct"), "correct");
   AM("cacorrect");
   AM("cacorrectrgb");
+  AM("irdust");
   AM("denoiseprofile");
   AM("hazeremoval");
   AM("hotpixels");

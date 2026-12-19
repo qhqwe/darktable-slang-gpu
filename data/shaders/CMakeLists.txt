@@ -41,6 +41,14 @@ set(DT_SLANG_ENTRY_POINTS
   "cacorrectrgb:cacorrectrgb_apply"
   "cacorrectrgb:cacorrectrgb_artifacts_prepare"
   "cacorrectrgb:cacorrectrgb_artifacts"
+  "irdust:irdust_prepare"
+  "irdust:irdust_newton_prep"
+  "irdust:irdust_mask_seed"
+  "irdust:irdust_hysteresis"
+  "irdust:irdust_dilate"
+  "irdust:irdust_inpaint_rays"
+  "irdust:irdust_harmonic_smooth"
+  "irdust:irdust_finalize"
 )
 
 if(SLANGC_EXECUTABLE)

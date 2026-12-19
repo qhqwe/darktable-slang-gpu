@@ -191,6 +191,11 @@
     background-image: url('../pixmaps/plugins/darkroom/invert.svg');
 }
 
+#iop-panel-icon-irdust
+{
+    background-image: url('../pixmaps/plugins/darkroom/spots.svg');
+}
+
 #iop-panel-icon-lens
 {
     background-image: url('../pixmaps/plugins/darkroom/lens.svg');

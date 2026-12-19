@@ -48,6 +48,9 @@ typedef struct tiff_t
   dt_image_t *image;
   float *mipbuf;
   tdata_t buf;
+  gboolean maybe_ir;
+  float ir_min;
+  float ir_max;
 } tiff_t;
 
 #ifndef HAVE_IMATH
@@ -115,7 +118,15 @@ static inline int _read_chunky_8(tiff_t *t, uint16_t photometric)
         out[2] = ((float)in[2]) * (1.0f / 255.0f);
       }
 
-      out[3] = 0;
+      if(t->maybe_ir && t->spp >= 4)
+      {
+        const float ir_v = ((float)in[3]) * (1.0f / 255.0f);
+        out[3] = ir_v;
+        if(ir_v < t->ir_min) t->ir_min = ir_v;
+        if(ir_v > t->ir_max) t->ir_max = ir_v;
+      }
+      else
+        out[3] = 0;
     }
   }
 
@@ -146,7 +157,15 @@ static inline int _read_chunky_16(tiff_t *t)
         out[2] = ((float)in[2]) * (1.0f / 65535.0f);
       }
 
-      out[3] = 0;
+      if(t->maybe_ir && t->spp >= 4)
+      {
+        const float ir_v = ((float)in[3]) * (1.0f / 65535.0f);
+        out[3] = ir_v;
+        if(ir_v < t->ir_min) t->ir_min = ir_v;
+        if(ir_v > t->ir_max) t->ir_max = ir_v;
+      }
+      else
+        out[3] = 0;
     }
   }
 
@@ -186,7 +205,19 @@ static inline int _read_chunky_h(tiff_t *t)
 #endif
       }
 
-      out[3] = 0;
+      if(t->maybe_ir && t->spp >= 4)
+      {
+#ifdef HAVE_IMATH
+        const float ir_v = imath_half_to_float(in[3]);
+#else
+        const float ir_v = _half_to_float(in[3]);
+#endif
+        out[3] = ir_v;
+        if(ir_v < t->ir_min) t->ir_min = ir_v;
+        if(ir_v > t->ir_max) t->ir_max = ir_v;
+      }
+      else
+        out[3] = 0;
     }
   }
 
@@ -217,7 +248,15 @@ static inline int _read_chunky_f(tiff_t *t)
         out[2] = in[2];
       }
 
-      out[3] = 0;
+      if(t->maybe_ir && t->spp >= 4)
+      {
+        const float ir_v = in[3];
+        out[3] = ir_v;
+        if(ir_v < t->ir_min) t->ir_min = ir_v;
+        if(ir_v > t->ir_max) t->ir_max = ir_v;
+      }
+      else
+        out[3] = 0;
     }
   }
 
@@ -544,6 +583,21 @@ dt_imageio_retval_t dt_imageio_open_tiff(dt_image_t *img,
   int ok = 1;
   dt_imageio_retval_t ret = DT_IMAGEIO_LOAD_FAILED;
 
+  t.maybe_ir = FALSE;
+  t.ir_min = 2.0f;
+  t.ir_max = -1.0f;
+  if(t.spp == 4 && photometric == PHOTOMETRIC_RGB)
+  {
+    uint16_t extra_cnt = 0;
+    uint16_t *extra_types = NULL;
+    if(!TIFFGetField(t.tiff, TIFFTAG_EXTRASAMPLES, &extra_cnt, &extra_types)
+       || extra_cnt == 0
+       || extra_types[0] == EXTRASAMPLE_UNSPECIFIED)
+    {
+      t.maybe_ir = TRUE;
+    }
+  }
+
   if((photometric == PHOTOMETRIC_CIELAB || photometric == PHOTOMETRIC_ICCLAB)
      && t.bpp == 8
      && t.sampleformat == SAMPLEFORMAT_UINT)
@@ -587,6 +641,19 @@ dt_imageio_retval_t dt_imageio_open_tiff(dt_image_t *img,
 
   if(ok == 1)
   {
+    if(t.maybe_ir)
+    {
+      if(t.ir_max - t.ir_min > 1e-4f && t.ir_min < 0.9995f)
+      {
+        img->flags |= DT_IMAGE_HAS_IR;
+      }
+      else
+      {
+        const size_t npix = (size_t)t.width * t.height;
+        for(size_t k = 0; k < npix; k++)
+          t.mipbuf[4 * k + 3] = 0.0f;
+      }
+    }
     img->flags &= ~DT_IMAGE_RAW;
     img->flags &= ~DT_IMAGE_S_RAW;
     img->loader = LOADER_TIFF;
