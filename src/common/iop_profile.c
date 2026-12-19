@@ -482,7 +482,7 @@ static gboolean _ioppr_generate_profile_info(dt_iop_order_iccprofile_info_t *pro
   profile_info->nonlinearlut = 0;
   profile_info->grey = 0.1842f;
 
-  if(type == DT_COLORSPACE_FILE && check_file
+  if(type == DT_COLORSPACE_FILE && check_file && !profile
     && (!filename || !filename[0] || !g_file_test(filename, G_FILE_TEST_IS_REGULAR)))
   {
     dt_print(DT_DEBUG_PARAMS, "[generate_profile_info] icc profile '%s' not available",
@@ -664,9 +664,14 @@ dt_ioppr_add_profile_info_to_list(struct dt_develop_t *dev,
   const dt_colorspaces_color_profile_t *entry =
     dt_colorspaces_get_profile(profile_type, profile_filename, DT_PROFILE_DIRECTION_ANY);
   cmsHPROFILE profile = entry ? entry->profile : NULL;
+  char resolved_filename[PATH_MAX] = { 0 };
+  if(entry && profile_type == DT_COLORSPACE_FILE && entry->filename[0])
+    g_strlcpy(resolved_filename, entry->filename, sizeof(resolved_filename));
+  else if(profile_filename)
+    g_strlcpy(resolved_filename, profile_filename, sizeof(resolved_filename));
   if(display) pthread_rwlock_unlock(&darktable.color_profiles->xprofile_lock);
 
-  return _add_profile_info(dev, profile_type, profile_filename, profile, intent);
+  return _add_profile_info(dev, profile_type, resolved_filename, profile, intent);
 }
 
 dt_iop_order_iccprofile_info_t *

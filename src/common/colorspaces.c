@@ -1954,15 +1954,11 @@ dt_colorspaces_t *dt_colorspaces_init()
     res->softproof_intent = DT_INTENT_PERCEPTUAL;
 
   if((unsigned int)res->softproof_type >= DT_COLORSPACE_LAST
-     || (res->softproof_type == DT_COLORSPACE_FILE
-         && (!res->softproof_filename[0]
-             || !g_file_test(res->softproof_filename, G_FILE_TEST_IS_REGULAR))))
+     || (res->softproof_type == DT_COLORSPACE_FILE && !res->softproof_filename[0]))
     res->softproof_type = DT_COLORSPACE_SRGB;
 
   if((unsigned int)res->histogram_type >= DT_COLORSPACE_LAST
-     || (res->histogram_type == DT_COLORSPACE_FILE
-         && (!res->histogram_filename[0]
-             || !g_file_test(res->histogram_filename, G_FILE_TEST_IS_REGULAR))))
+     || (res->histogram_type == DT_COLORSPACE_FILE && !res->histogram_filename[0]))
     res->histogram_type = DT_COLORSPACE_SRGB;
 
   // temporary list of profiles to be added, we keep this separate to
@@ -2035,6 +2031,26 @@ dt_colorspaces_t *dt_colorspaces_init()
     }
   }
   res->profiles = g_list_concat(res->profiles, temp_profiles);
+
+  if(res->softproof_type == DT_COLORSPACE_FILE)
+  {
+    const dt_colorspaces_color_profile_t *sp =
+      _get_profile(res, DT_COLORSPACE_FILE, res->softproof_filename, DT_PROFILE_DIRECTION_OUT);
+    if(sp)
+      g_strlcpy(res->softproof_filename, sp->filename, sizeof(res->softproof_filename));
+    else if(!g_file_test(res->softproof_filename, G_FILE_TEST_IS_REGULAR))
+      res->softproof_type = DT_COLORSPACE_SRGB;
+  }
+
+  if(res->histogram_type == DT_COLORSPACE_FILE)
+  {
+    const dt_colorspaces_color_profile_t *hp =
+      _get_profile(res, DT_COLORSPACE_FILE, res->histogram_filename, DT_PROFILE_DIRECTION_OUT);
+    if(hp)
+      g_strlcpy(res->histogram_filename, hp->filename, sizeof(res->histogram_filename));
+    else if(!g_file_test(res->histogram_filename, G_FILE_TEST_IS_REGULAR))
+      res->histogram_type = DT_COLORSPACE_SRGB;
+  }
 
   _drop_unoffered_choices(res);
 
