@@ -1651,6 +1651,11 @@ static float *_dt_try_load_fast_rgb_thumb_proxy(dt_image_t *img,
     else if(m_src->illum2 == 21 && m_src->has_cm2) cm = m_src->cm2;
     else if(best.illum1 == 21 && best.has_cm1) cm = best.cm1;
     else if(best.illum2 == 21 && best.has_cm2) cm = best.cm2;
+    /* Fallback for scanner DNGs (e.g. Epson V700/V800/V850) where CalibrationIlluminant1 is undefined */
+    else if(m_src->has_cm1) cm = m_src->cm1;
+    else if(best.has_cm1) cm = best.cm1;
+    else if(m_src->has_cm2) cm = m_src->cm2;
+    else if(best.has_cm2) cm = best.cm2;
     if(cm)
     {
       for(int k = 0; k < 3; k++)
@@ -1658,6 +1663,11 @@ static float *_dt_try_load_fast_rgb_thumb_proxy(dt_image_t *img,
           img->adobe_XYZ_to_CAM[k][i] = cm[k * 3 + i];
       for(int i = 0; i < 3; i++)
         img->adobe_XYZ_to_CAM[3][i] = 0.0f;
+      if(!dt_is_valid_colormatrix(img->d65_color_matrix[0]))
+      {
+        for(int j = 0; j < 9; j++)
+          img->d65_color_matrix[j] = cm[j];
+      }
     }
     if(m_src->has_wb || best.has_wb)
     {

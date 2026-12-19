@@ -22,6 +22,7 @@
 #include <errno.h>
 #include <exiv2/types.hpp>
 #include <glib.h>
+#include <glib/gstdio.h>
 #include <sqlite3.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -2107,6 +2108,194 @@ static void _check_shading_compensation(Exiv2::ExifData &exifData,
   }
 }
 
+static void _check_dng_colormatrix(Exiv2::ExifData &exifData, dt_image_t *img)
+{
+  Exiv2::ExifData::const_iterator pos;
+  if(!FIND_EXIF_TAG("Exif.Image.DNGVersion"))
+    return;
+
+  // initialize matrixes and data with noop / defaults
+  float CM[3][9];
+  float CC[3][9];
+  float AB[9];
+
+  for(int k = 0; k < 3; k++)    // found illuminants
+    for(int y = 0; y < 3; y++)
+      for(int x = 0; x < 3; x++)
+      {
+        const int i = 3 * y + x;
+        CM[k][i] = CC[k][i] = AB[i] = x == y ? 1.0f : 0.0f;
+      }
+
+  // flags about what we got as exif tags
+  gboolean has_CM[3] = { FALSE, FALSE, FALSE };
+  gboolean has_CC[3] = { FALSE, FALSE, FALSE };
+  gboolean has_AB = FALSE;
+
+  dt_dng_illuminant_t illu[3] = { DT_LS_Unknown, DT_LS_Unknown, DT_LS_Unknown };
+
+  // make sure for later testing fallback later via
+  // `find_illuminant_xy_from_as_shot_coeffs` if there is no valid illuminant
+  dt_mark_colormatrix_invalid(&img->d65_color_matrix[0]);
+
+#if EXIV2_TEST_VERSION(0,27,4)
+  Exiv2::ExifData::const_iterator ab_pos =
+    exifData.findKey(Exiv2::ExifKey("Exif.Image.AnalogBalance"));
+  if(ab_pos != exifData.end() && ab_pos->count() == 3)
+  {
+    AB[0] = ab_pos->toFloat(0);
+    AB[4] = ab_pos->toFloat(1);
+    AB[8] = ab_pos->toFloat(2);
+    has_AB = TRUE;
+  }
+#endif
+
+  if(FIND_EXIF_TAG("Exif.Image.CalibrationIlluminant1"))
+    illu[0] = MIN(DT_LS_Other, (dt_dng_illuminant_t) pos->toLong());
+
+  if(FIND_EXIF_TAG("Exif.Image.CalibrationIlluminant2"))
+    illu[1] = MIN(DT_LS_Other, (dt_dng_illuminant_t) pos->toLong());
+
+#if EXIV2_TEST_VERSION(0,27,4)
+  if(FIND_EXIF_TAG("Exif.Image.CalibrationIlluminant3"))
+    illu[2] = MIN(DT_LS_Other, (dt_dng_illuminant_t) pos->toLong());
+#endif
+
+  Exiv2::ExifData::const_iterator cm1_pos =
+    exifData.findKey(Exiv2::ExifKey("Exif.Image.ColorMatrix1"));
+  if(cm1_pos != exifData.end() && cm1_pos->count() == 9)
+  {
+    for(int i = 0; i < 9; i++) CM[0][i] = cm1_pos->toFloat(i);
+    has_CM[0] = TRUE;
+
+    Exiv2::ExifData::const_iterator cc1_pos =
+      exifData.findKey(Exiv2::ExifKey("Exif.Image.CameraCalibration1"));
+    if(cc1_pos != exifData.end() && cc1_pos->count() == 9)
+    {
+      for(int i = 0; i < 9; i++) CC[0][i] = cc1_pos->toFloat(i);
+      has_CC[0] = TRUE;
+    }
+  }
+
+  Exiv2::ExifData::const_iterator cm2_pos =
+    exifData.findKey(Exiv2::ExifKey("Exif.Image.ColorMatrix2"));
+  if(cm2_pos != exifData.end() && cm2_pos->count() == 9)
+  {
+    for(int i = 0; i < 9; i++) CM[1][i] = cm2_pos->toFloat(i);
+    has_CM[1] = TRUE;
+
+    Exiv2::ExifData::const_iterator cc2_pos =
+      exifData.findKey(Exiv2::ExifKey("Exif.Image.CameraCalibration2"));
+    if(cc2_pos != exifData.end() && cc2_pos->count() == 9)
+    {
+      for(int i = 0; i < 9; i++) CC[1][i] = cc2_pos->toFloat(i);
+      has_CC[1] = TRUE;
+    }
+  }
+
+#if EXIV2_TEST_VERSION(0,27,4)
+  Exiv2::ExifData::const_iterator cm3_pos =
+    exifData.findKey(Exiv2::ExifKey("Exif.Image.ColorMatrix3"));
+  if(cm3_pos != exifData.end() && cm3_pos->count() == 9)
+  {
+    for(int i = 0; i < 9; i++) CM[2][i] = cm3_pos->toFloat(i);
+    has_CM[2] = TRUE;
+
+    Exiv2::ExifData::const_iterator cc3_pos =
+      exifData.findKey(Exiv2::ExifKey("Exif.Image.CameraCalibration3"));
+    if(cc3_pos != exifData.end() && cc3_pos->count() == 9)
+    {
+      for(int i = 0; i < 9; i++) CC[2][i] = cc3_pos->toFloat(i);
+      has_CC[2] = TRUE;
+    }
+  }
+#endif
+
+  dt_print(DT_DEBUG_IMAGEIO, "[exif] check dng exif data in `%s`", img->filename);
+  if(has_AB)
+    dt_print(DT_DEBUG_IMAGEIO, "has AnalogBalance %.4f %.4f %.4f", AB[0], AB[4], AB[8]);
+
+  for(int k = 0; k < 3; k++)
+  {
+    const gboolean anymat = has_CM[k] || has_CC[k];
+
+    // Currently dt does not support DT_LS_Other so we log this
+    if(illu[k] == DT_LS_Other)
+    {
+      illu[k] = DT_LS_D65;
+      dt_print(DT_DEBUG_IMAGEIO, "undefined CalibrationIlluminant%i falling back to D65", k+1);
+    }
+
+    if(illu[k] != DT_LS_Unknown)
+      dt_print(DT_DEBUG_IMAGEIO, "has CalibrationIlluminant%i = %s", k+1, _illu_to_str(illu[k]));
+    else if(anymat)
+      dt_print(DT_DEBUG_IMAGEIO, "undefined CalibrationIlluminant%i", k+1);
+
+    if(has_CM[k]) _print_matrix_data("has ColorMatrix", k+1, CM[k]);
+    if(has_CC[k]) _print_matrix_data("has CameraCalibration", k+1, CC[k]);
+  }
+
+  int sel_illu = -1;
+  int sel_temp = 0;
+  int min_temp = 100000;
+  const int D65temp = _illu_to_temp(DT_LS_D65);
+  int delta_min = D65temp;
+
+  // Which illuminant will be used for the color matrix?
+  // We first try to find D65 or take the next higher.
+  for(int i = 0; i < 3; ++i)
+  {
+    if(illu[i] != DT_LS_Unknown)
+    {
+      const int temp_cur = _illu_to_temp(illu[i]);
+      min_temp = MIN(min_temp, temp_cur);
+      const int delta_cur = abs(temp_cur - D65temp);
+      if(temp_cur > sel_temp && delta_cur <= delta_min)
+      {
+        sel_illu = i;
+        sel_temp = temp_cur;
+        delta_min = delta_cur;
+      }
+    }
+  }
+
+  // If there is none defined we'll use the first valid color matrix assuming it's D65 (keep dt < 3.8 behavior).
+  if(sel_illu == -1)
+  {
+    for(int i = 0; i < 3; i++)
+    {
+      if(illu[i] == DT_LS_Unknown && has_CM[i])
+      {
+        sel_illu = i;
+        sel_temp = D65temp;
+        dt_print(DT_DEBUG_IMAGEIO, "[exif] Unknown Illuminant fallback to D65");
+        illu[i] = DT_LS_D65;
+        break;
+      }
+    }
+  }
+
+  if(sel_illu > -1 && sel_illu < 3)
+  {
+    const dt_dng_illuminant_t illuminant = illu[sel_illu];
+
+    dt_print(DT_DEBUG_IMAGEIO,
+      "closest illuminant is %s: from [1] %s, [2] %s%s%s",
+              _illu_to_str(illuminant),
+              _illu_to_str(illu[0]), _illu_to_str(illu[1]),
+              illu[2] ? ", [3] " : "", illu[2] ? _illu_to_str(illu[2]) : "" );
+
+    float DT_ALIGNED_ARRAY cameratoXYZ[9];
+    float DT_ALIGNED_ARRAY ABxCC[9];
+
+    mat3mul(ABxCC, AB, CC[sel_illu]);
+    mat3mul(cameratoXYZ, ABxCC, CM[sel_illu]);
+
+    mat3mul(img->d65_color_matrix, illuminant_data[illuminant].CA, cameratoXYZ);
+    _print_matrix_data("img d65_color_matrix", 0, img->d65_color_matrix);
+  }
+}
+
 void dt_exif_img_check_additional_tags(dt_image_t *img,
                                        const char *filename)
 {
@@ -2124,6 +2313,8 @@ void dt_exif_img_check_additional_tags(dt_image_t *img,
     Exiv2::ExifData &exifData = image->exifData();
     if(!exifData.empty())
     {
+      if(!dt_is_valid_colormatrix(img->d65_color_matrix[0]))
+        _check_dng_colormatrix(exifData, img);
       _check_usercrop(exifData, img);
       _check_camera_aspect(exifData, img);
       _check_dng_opcodes(exifData, img);
@@ -2873,193 +3064,7 @@ static bool _exif_decode_exif_data(dt_image_t *img, Exiv2::ExifData &exifData)
     }
 
     // Read embedded color matrix and DNG related tags.
-    if(FIND_EXIF_TAG("Exif.Image.DNGVersion"))
-    {
-      // initialize matrixes and data with noop / defaults
-      float CM[3][9];
-      float CC[3][9];
-      float AB[9];
-
-      for(int k = 0; k < 3; k++)    // found illuminants
-        for(int y = 0; y < 3; y++)
-          for(int x = 0; x < 3; x++)
-          {
-            const int i = 3 * y + x;
-            CM[k][i] = CC[k][i] = AB[i] = x == y ? 1.0f : 0.0f;
-          }
-
-      // flags about what we got as exif tags
-      gboolean has_CM[3] = { FALSE, FALSE, FALSE };
-      gboolean has_CC[3] = { FALSE, FALSE, FALSE };
-      gboolean has_AB = FALSE;
-
-      dt_dng_illuminant_t illu[3] = { DT_LS_Unknown, DT_LS_Unknown, DT_LS_Unknown };
-
-      // make sure for later testing fallback later via
-      // `find_illuminant_xy_from_as_shot_coeffs` if there is no valid illuminant
-      dt_mark_colormatrix_invalid(&img->d65_color_matrix[0]);
-
-#if EXIV2_TEST_VERSION(0,27,4)
-      Exiv2::ExifData::const_iterator ab_pos =
-        exifData.findKey(Exiv2::ExifKey("Exif.Image.AnalogBalance"));
-      if(ab_pos != exifData.end() && ab_pos->count() == 3)
-      {
-        AB[0] = ab_pos->toFloat(0);
-        AB[4] = ab_pos->toFloat(1);
-        AB[8] = ab_pos->toFloat(2);
-        has_AB = TRUE;
-      }
-#endif
-
-      if(FIND_EXIF_TAG("Exif.Image.CalibrationIlluminant1"))
-        illu[0] = MIN(DT_LS_Other, (dt_dng_illuminant_t) pos->toLong());
-
-      if(FIND_EXIF_TAG("Exif.Image.CalibrationIlluminant2"))
-        illu[1] = MIN(DT_LS_Other, (dt_dng_illuminant_t) pos->toLong());
-
-#if EXIV2_TEST_VERSION(0,27,4)
-      if(FIND_EXIF_TAG("Exif.Image.CalibrationIlluminant3"))
-        illu[2] = MIN(DT_LS_Other, (dt_dng_illuminant_t) pos->toLong());
-#endif
-
-      Exiv2::ExifData::const_iterator cm1_pos =
-        exifData.findKey(Exiv2::ExifKey("Exif.Image.ColorMatrix1"));
-      if(cm1_pos != exifData.end() && cm1_pos->count() == 9)
-      {
-        for(int i = 0; i < 9; i++) CM[0][i] = cm1_pos->toFloat(i);
-        has_CM[0] = TRUE;
-
-        Exiv2::ExifData::const_iterator cc1_pos =
-          exifData.findKey(Exiv2::ExifKey("Exif.Image.CameraCalibration1"));
-        if(cc1_pos != exifData.end() && cc1_pos->count() == 9)
-        {
-          for(int i = 0; i < 9; i++) CC[0][i] = cc1_pos->toFloat(i);
-          has_CC[0] = TRUE;
-        }
-      }
-
-      Exiv2::ExifData::const_iterator cm2_pos =
-        exifData.findKey(Exiv2::ExifKey("Exif.Image.ColorMatrix2"));
-      if(cm2_pos != exifData.end() && cm2_pos->count() == 9)
-      {
-        for(int i = 0; i < 9; i++) CM[1][i] = cm2_pos->toFloat(i);
-        has_CM[1] = TRUE;
-
-        Exiv2::ExifData::const_iterator cc2_pos =
-          exifData.findKey(Exiv2::ExifKey("Exif.Image.CameraCalibration2"));
-        if(cc2_pos != exifData.end() && cc2_pos->count() == 9)
-        {
-          for(int i = 0; i < 9; i++) CC[1][i] = cc2_pos->toFloat(i);
-          has_CC[1] = TRUE;
-        }
-      }
-
-#if EXIV2_TEST_VERSION(0,27,4)
-      Exiv2::ExifData::const_iterator cm3_pos =
-        exifData.findKey(Exiv2::ExifKey("Exif.Image.ColorMatrix3"));
-      if(cm3_pos != exifData.end() && cm3_pos->count() == 9)
-      {
-        for(int i = 0; i < 9; i++) CM[2][i] = cm3_pos->toFloat(i);
-        has_CM[2] = TRUE;
-
-        Exiv2::ExifData::const_iterator cc3_pos =
-          exifData.findKey(Exiv2::ExifKey("Exif.Image.CameraCalibration3"));
-        if(cc3_pos != exifData.end() && cc3_pos->count() == 9)
-        {
-          for(int i = 0; i < 9; i++) CC[2][i] = cc3_pos->toFloat(i);
-          has_CC[2] = TRUE;
-        }
-      }
-#endif
-
-      dt_print(DT_DEBUG_IMAGEIO, "[exif] check dng exif data in `%s`", img->filename);
-      if(has_AB)
-        dt_print(DT_DEBUG_IMAGEIO, "has AnalogBalance %.4f %.4f %.4f", AB[0], AB[4], AB[8]);
-
-      for(int k = 0; k < 3; k++)
-      {
-        const gboolean anymat = has_CM[k] || has_CC[k];
-
-        // Currently dt does not support DT_LS_Other so we log this
-        if(illu[k] == DT_LS_Other)
-        {
-          illu[k] = DT_LS_D65;
-          dt_print(DT_DEBUG_IMAGEIO, "undefined CalibrationIlluminant%i falling back to D65", k+1);
-        }
-
-        if(illu[k] != DT_LS_Unknown)
-          dt_print(DT_DEBUG_IMAGEIO, "has CalibrationIlluminant%i = %s", k+1, _illu_to_str(illu[k]));
-        else if(anymat)
-          dt_print(DT_DEBUG_IMAGEIO, "undefined CalibrationIlluminant%i", k+1);
-
-        if(has_CM[k]) _print_matrix_data("has ColorMatrix", k+1, CM[k]);
-        if(has_CC[k]) _print_matrix_data("has CameraCalibration", k+1, CC[k]);
-      }
-
-      // Find the best illuminant
-      // Prepare checks for required interpolation
-      // FIXME interpolate the matrixes
-      int sel_illu = -1;
-
-      int sel_temp = 0;
-      int min_temp = 100000;
-      const int D65temp = _illu_to_temp(DT_LS_D65);
-      int delta_min = D65temp;
-
-      // Which illuminant will be used for the color matrix?
-      // We first try to find D65 or take the next higher.
-      for(int i = 0; i < 3; ++i)
-      {
-        if(illu[i] != DT_LS_Unknown)
-        {
-          const int temp_cur = _illu_to_temp(illu[i]);
-          min_temp = MIN(min_temp, temp_cur);
-          const int delta_cur = abs(temp_cur - D65temp);
-          if(temp_cur > sel_temp && delta_cur <= delta_min)
-          {
-            sel_illu = i;
-            sel_temp = temp_cur;
-            delta_min = delta_cur;
-          }
-        }
-      }
-
-      // If there is none defined we'll use the first valid color matrix assuming it's D65 (keep dt < 3.8 behavior).
-      if(sel_illu == -1)
-      {
-        for(int i = 0; i < 3; i++)
-        {
-          if(illu[i] == DT_LS_Unknown && has_CM[i])
-          {
-            sel_illu = i;
-            sel_temp = D65temp;
-            dt_print(DT_DEBUG_IMAGEIO, "[exif] Unknown Illuminant fallback to D65");
-            illu[i] = DT_LS_D65;
-            break;
-          }
-        }
-      }
-
-      if(sel_illu > -1 && sel_illu < 3)
-      {
-        const dt_dng_illuminant_t illuminant = illu[sel_illu];
-
-        dt_print(DT_DEBUG_IMAGEIO,
-          "closest illuminant is %s: from [1] %s, [2] %s%s%s",
-                  _illu_to_str(illuminant),
-                  _illu_to_str(illu[0]), _illu_to_str(illu[1]),
-                  illu[2] ? ", [3] " : "", illu[2] ? _illu_to_str(illu[2]) : "" );
-
-        float DT_ALIGNED_ARRAY cameratoXYZ[9];
-        float DT_ALIGNED_ARRAY ABxCC[9];
-
-        mat3mul(ABxCC, AB, CC[sel_illu]);
-        mat3mul(cameratoXYZ, ABxCC, CM[sel_illu]);
-
-        mat3mul(img->d65_color_matrix, illuminant_data[illuminant].CA, cameratoXYZ);
-        _print_matrix_data("img d65_color_matrix", 0, img->d65_color_matrix);
-      }
-    }
+    _check_dng_colormatrix(exifData, img);
 
     gboolean is_monochrome = FALSE;
     gboolean is_hdr = dt_image_is_hdr(img);
@@ -3346,9 +3351,9 @@ gboolean dt_exif_read(dt_image_t *img,
   }
   // At least set 'datetime taken' to something useful in case there is
   // no Exif data in this file (pfm, png, ...)
-  struct stat statbuf;
+  GStatBuf statbuf;
 
-  if(!stat(path, &statbuf))
+  if(!g_stat(path, &statbuf))
   {
     dt_datetime_unix_to_img(img, &statbuf.st_mtime);
   }

@@ -711,21 +711,25 @@ static dt_imageio_retval_t _open_libraw(dt_image_t *img,
   // loader does (CalibrationIlluminant 21, ColorMatrix1 or 2).
   if(_matrix_is_empty(img->adobe_XYZ_to_CAM))
   {
-    for(int n = 0; n < 2; n++)
+    for(int pass = 0; pass < 2 && _matrix_is_empty(img->adobe_XYZ_to_CAM); pass++)
     {
-      const libraw_dng_color_t *dng = &raw->rawdata.color.dng_color[n];
-      if(dng->illuminant != 21) // D65
-        continue;
-      float candidate[4][3] = { { 0.0f } };
-      for(int k = 0; k < 4; k++)
-        for(int i = 0; i < 3; i++)
-          candidate[k][i] = dng->colormatrix[k][i];
-      if(_matrix_is_empty(candidate))
-        continue;
-      for(int k = 0; k < 4; k++)
-        for(int i = 0; i < 3; i++)
-          img->adobe_XYZ_to_CAM[k][i] = candidate[k][i];
-      break;
+      for(int n = 0; n < 2; n++)
+      {
+        const libraw_dng_color_t *dng = &raw->rawdata.color.dng_color[n];
+        /* Pass 0: prefer D65 (21); Pass 1: fallback to first valid ColorMatrix (e.g. Epson scanner DNGs with illuminant 0) */
+        if(pass == 0 && dng->illuminant != 21)
+          continue;
+        float candidate[4][3] = { { 0.0f } };
+        for(int k = 0; k < 4; k++)
+          for(int i = 0; i < 3; i++)
+            candidate[k][i] = dng->colormatrix[k][i];
+        if(_matrix_is_empty(candidate))
+          continue;
+        for(int k = 0; k < 4; k++)
+          for(int i = 0; i < 3; i++)
+            img->adobe_XYZ_to_CAM[k][i] = candidate[k][i];
+        break;
+      }
     }
   }
 

@@ -25,7 +25,7 @@ jobs:
       BUILD_DIR: ${{ github.workspace }}/src/build
       INSTALL_PREFIX: ${{ github.workspace }}/src/build/macosx
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           path: src
           fetch-depth: 0
@@ -63,7 +63,7 @@ jobs:
 
       - name: Restore MacPorts /opt/local cache (arm64 macOS 13.0)
         id: mp-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: /tmp/macports-opt-local.tar
           key: macports-dt58-v2-arm64-13.0-${{ env.MACPORTS_VERSION }}
@@ -137,7 +137,7 @@ jobs:
 
       - name: Save MacPorts /opt/local cache (arm64 macOS 13.0)
         if: steps.mp-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: /tmp/macports-opt-local.tar
           key: macports-dt58-v2-arm64-13.0-${{ env.MACPORTS_VERSION }}
@@ -193,9 +193,9 @@ jobs:
             bash "${SRC_DIR}/packaging/macosx/package_macports_dmg.sh"
 
       - name: Upload Apple Silicon 13+ DMG
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: darktable-boliking-1.0.1-macos13-arm64
+          name: darktable-boliking-1.0.2-macos13-arm64
           path: ${{ env.INSTALL_PREFIX }}/*.dmg
           retention-days: 14
 
@@ -214,7 +214,7 @@ jobs:
       BUILD_DIR: ${{ github.workspace }}/src/build
       INSTALL_PREFIX: ${{ github.workspace }}/src/build/macosx
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           path: src
           fetch-depth: 0
@@ -252,7 +252,7 @@ jobs:
 
       - name: Restore MacPorts /opt/local cache (x86_64 macOS 10.15)
         id: mp-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: /tmp/macports-opt-local.tar
           key: macports-dt58-v2-x86_64-10.15-${{ env.MACPORTS_VERSION }}
@@ -326,7 +326,7 @@ jobs:
 
       - name: Save MacPorts /opt/local cache (x86_64 macOS 10.15)
         if: steps.mp-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: /tmp/macports-opt-local.tar
           key: macports-dt58-v2-x86_64-10.15-${{ env.MACPORTS_VERSION }}
@@ -382,9 +382,9 @@ jobs:
             bash "${SRC_DIR}/packaging/macosx/package_macports_dmg.sh"
 
       - name: Upload Intel 10.15+ DMG
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: darktable-boliking-1.0.1-macos10.15-intel
+          name: darktable-boliking-1.0.2-macos10.15-intel
           path: ${{ env.INSTALL_PREFIX }}/*.dmg
           retention-days: 14
 
@@ -453,7 +453,7 @@ jobs:
           update: true
       - run: git config --global core.autocrlf input
         shell: bash
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           path: src
           fetch-depth: 0
@@ -506,7 +506,7 @@ jobs:
           $ins = "${{ env.INSTALL_PREFIX }}"
           $bld = "${{ env.BUILD_DIR }}"
           $src = "${{ env.SRC_DIR }}"
-          $ver = if (Test-Path "$src\BOLIKING_VERSION") { (Get-Content "$src\BOLIKING_VERSION" -TotalCount 1 -Encoding UTF8).Trim() } else { "darktable-boliking-1.0.1" }
+          $ver = if (Test-Path "$src\BOLIKING_VERSION") { (Get-Content "$src\BOLIKING_VERSION" -TotalCount 1 -Encoding UTF8).Trim() } else { "darktable-boliking-1.0.2" }
           Compress-Archive -Path "$ins\*" -DestinationPath "$bld\$ver-slang-vulkan-windows-x64-portable.zip" -Force
           if (Test-Path "$bld\darktable.iss") {
             choco install innosetup --no-progress -y
@@ -519,9 +519,9 @@ jobs:
             Pop-Location
           }
       - name: Upload Windows Installer & Portable ZIP
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: darktable-boliking-1.0.1-windows-x64
+          name: darktable-boliking-1.0.2-windows-x64
           path: |
             ${{ env.BUILD_DIR }}/*.exe
             ${{ env.BUILD_DIR }}/*-portable.zip
