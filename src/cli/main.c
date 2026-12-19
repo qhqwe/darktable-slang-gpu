@@ -274,7 +274,7 @@ int main(int argc, char *arg[])
       }
       else if(!strcmp(arg[k], "--version") || !strcmp(arg[k], "-v"))
       {
-          printf("darktable %s\nCopyright (C) 2012-%s Johannes Hanika and other contributors.\n\n",darktable_package_version, darktable_last_commit_year);
+          printf("%s\nCopyright (C) 2012-%s Johannes Hanika and other contributors.\n\n",darktable_package_string, darktable_last_commit_year);
           printf("See %s for detailed documentation.\n", PACKAGE_DOCS);
           printf("See %s to report bugs.\n",PACKAGE_BUGREPORT);
           exit(0);

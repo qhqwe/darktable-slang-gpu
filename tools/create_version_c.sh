@@ -29,10 +29,14 @@ MAJOR_VERSION=0
 MINOR_VERSION=0
 PATCH_VERSION=0
 N_COMMITS=0
-if echo "$NEW_VERSION" | grep -q "^[0-9]\+\.[0-9]\+\.[0-9]\+"; then
-  MAJOR_VERSION=$(echo "$NEW_VERSION" | sed "s/^\([0-9]\+\)\.\([0-9]\+\)\.\([0-9]\+\).*/\1/")
-  MINOR_VERSION=$(echo "$NEW_VERSION" | sed "s/^\([0-9]\+\)\.\([0-9]\+\)\.\([0-9]\+\).*/\2/")
-  PATCH_VERSION=$(echo "$NEW_VERSION" | sed "s/^\([0-9]\+\)\.\([0-9]\+\)\.\([0-9]\+\).*/\3/")
+SEMVER_MATCH=$(echo "$NEW_VERSION" | sed -n 's/.*[^0-9]\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p')
+if [ -z "$SEMVER_MATCH" ]; then
+  SEMVER_MATCH=$(echo "$NEW_VERSION" | sed -n 's/^\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p')
+fi
+if [ -n "$SEMVER_MATCH" ]; then
+  MAJOR_VERSION=$(echo "$SEMVER_MATCH" | cut -d. -f1)
+  MINOR_VERSION=$(echo "$SEMVER_MATCH" | cut -d. -f2)
+  PATCH_VERSION=$(echo "$SEMVER_MATCH" | cut -d. -f3)
 fi
 if echo "$NEW_VERSION" | grep -q "^[0-9]\+\.[0-9]\+\.[0-9]\++[0-9]\+"; then
   N_COMMITS=$(echo "$NEW_VERSION" | sed "s/^\([0-9]\+\)\.\([0-9]\+\)\.\([0-9]\+\)+\([0-9]\+\).*/\4/")
@@ -42,6 +46,14 @@ LAST_COMMIT_YEAR=$("${DT_SRC_DIR}/tools/get_last_commit_year.sh")
 
 if [ $VERSION_C_NEEDS_UPDATE -eq 1 ]; then
 # when changing format, you must also update tools/get_git_version_string.sh !!!
+  case "$NEW_VERSION" in
+    darktable-*|darktable\ *)
+      PKG_STR_EXPR="\"${NEW_VERSION}\""
+      ;;
+    *)
+      PKG_STR_EXPR="PACKAGE_NAME \" ${NEW_VERSION}\""
+      ;;
+  esac
   {
     echo "#ifndef RC_BUILD"
     echo "  #ifdef HAVE_CONFIG_H"
@@ -49,7 +61,7 @@ if [ $VERSION_C_NEEDS_UPDATE -eq 1 ]; then
     echo "  #endif"
 
     echo "  const char darktable_package_version[] = \"${NEW_VERSION}\";"
-    echo "  const char darktable_package_string[] = PACKAGE_NAME \" ${NEW_VERSION}\";"
+    echo "  const char darktable_package_string[] = ${PKG_STR_EXPR};"
     echo "  const char darktable_last_commit_year[] = \"${LAST_COMMIT_YEAR}\";"
     echo "#else"
     echo "  #define DT_MAJOR ${MAJOR_VERSION}"

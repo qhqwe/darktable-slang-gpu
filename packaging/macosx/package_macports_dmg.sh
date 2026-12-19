@@ -28,12 +28,17 @@ echo "  ARCH=${ARCH}"
 # Extract darktable version info
 if [[ -f "${BUILD_DIR}/bin/version_gen.c" ]]; then
   DT_VERSION_FULL="$(grep darktable_package_version "${BUILD_DIR}/bin/version_gen.c" | cut -d'"' -f2)"
+elif [[ -f "${SRC_DIR}/BOLIKING_VERSION" ]]; then
+  DT_VERSION_FULL="$(head -n 1 "${SRC_DIR}/BOLIKING_VERSION" | tr -d '\r\n')"
 else
   DT_VERSION_FULL="$(git -C "${SRC_DIR}" describe --tags --match 'release-*' | sed 's/^release-//;s/-/+/;s/-/~/;s/rc/~rc/')"
 fi
-DT_VERSION="$(echo "${DT_VERSION_FULL}" | cut -d'+' -f1)"
-DT_COMMIT="$(echo "${DT_VERSION_FULL}" | cut -d'+' -f2 | cut -d'~' -f1)"
-if [[ "${DT_VERSION}" == "${DT_COMMIT}" ]]; then
+DT_VERSION="$(echo "${DT_VERSION_FULL}" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)"
+if [[ -z "${DT_VERSION}" ]]; then
+  DT_VERSION="1.0.0"
+fi
+DT_COMMIT="$(echo "${DT_VERSION_FULL}" | sed -n 's/.*+\([0-9][0-9]*\).*/\1/p')"
+if [[ -z "${DT_COMMIT}" ]]; then
   DT_COMMIT="0"
 fi
 echo "  VERSION=${DT_VERSION_FULL} (short=${DT_VERSION}, commits=${DT_COMMIT})"
@@ -379,7 +384,11 @@ echo "=== Smoke testing bundled darktable-cli ==="
 
 # Create /Applications symlink and build compressed UDZO DMG (headless-safe, no Finder AppleScript)
 ln -sf /Applications "${PKG_ROOT}/Applications"
-DMG_NAME="darktable-${DT_VERSION_FULL}-slang-metal-macos${MIN_MACOS}-${ARCH}.dmg"
+if [[ "${DT_VERSION_FULL}" == darktable-* ]]; then
+  DMG_NAME="${DT_VERSION_FULL}-slang-metal-macos${MIN_MACOS}-${ARCH}.dmg"
+else
+  DMG_NAME="darktable-${DT_VERSION_FULL}-slang-metal-macos${MIN_MACOS}-${ARCH}.dmg"
+fi
 DMG_PATH="${INSTALL_PREFIX}/${DMG_NAME}"
 rm -f "${DMG_PATH}"
 

@@ -1718,7 +1718,7 @@ static void _preferences_slang_gpu(GtkGrid *grid,
   /* Row 3: Accelerated film workflow modules */
   GtkWidget *mod_key = gtk_label_new(_("accelerated modules"));
   gtk_label_set_xalign(GTK_LABEL(mod_key), .0);
-  GtkWidget *mod_val = gtk_label_new("negadoctor, 3D LUT ICC (colorin/colorout), cacorrectrgb, diffuse, sharpen, colorbalancergb, rgbcurve, exposure, rawprepare, crop/flip/ashift");
+  GtkWidget *mod_val = gtk_label_new(_("negadoctor, 3D LUT ICC (colorin/colorout), cacorrectrgb, diffuse, sharpen, colorbalancergb, rgbcurve, exposure, rawprepare, crop/flip/ashift"));
   gtk_label_set_xalign(GTK_LABEL(mod_val), .0);
   gtk_label_set_line_wrap(GTK_LABEL(mod_val), TRUE);
   gtk_grid_attach(grid, mod_key, 0, *line, 1, 1);

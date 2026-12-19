@@ -193,7 +193,7 @@ jobs:
       - name: Upload Apple Silicon 13+ DMG
         uses: actions/upload-artifact@v4
         with:
-          name: darktable-slang-metal-macos13-arm64
+          name: darktable-boliking-1.0.0-macos13-arm64
           path: ${{ env.INSTALL_PREFIX }}/*.dmg
           retention-days: 14
 
@@ -380,7 +380,7 @@ jobs:
       - name: Upload Intel 10.15+ DMG
         uses: actions/upload-artifact@v4
         with:
-          name: darktable-slang-metal-macos10.15-x86_64
+          name: darktable-boliking-1.0.0-macos10.15-intel
           path: ${{ env.INSTALL_PREFIX }}/*.dmg
           retention-days: 14
 
@@ -501,7 +501,9 @@ jobs:
         run: |
           $ins = "${{ env.INSTALL_PREFIX }}"
           $bld = "${{ env.BUILD_DIR }}"
-          Compress-Archive -Path "$ins\*" -DestinationPath "$bld\darktable-slang-vulkan-windows-x64-portable.zip" -Force
+          $src = "${{ env.SRC_DIR }}"
+          $ver = if (Test-Path "$src\BOLIKING_VERSION") { (Get-Content "$src\BOLIKING_VERSION" -TotalCount 1 -Encoding UTF8).Trim() } else { "darktable-boliking-1.0.0" }
+          Compress-Archive -Path "$ins\*" -DestinationPath "$bld\$ver-slang-vulkan-windows-x64-portable.zip" -Force
           if (Test-Path "$bld\darktable.iss") {
             choco install innosetup --no-progress -y
             Copy-Item "$bld\darktable.iss" "$ins\"
@@ -515,7 +517,7 @@ jobs:
       - name: Upload Windows Installer & Portable ZIP
         uses: actions/upload-artifact@v4
         with:
-          name: darktable-slang-vulkan-windows-x64
+          name: darktable-boliking-1.0.0-windows-x64
           path: |
             ${{ env.BUILD_DIR }}/*.exe
             ${{ env.BUILD_DIR }}/*-portable.zip
