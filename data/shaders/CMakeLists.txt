@@ -90,16 +90,27 @@ if(SLANGC_EXECUTABLE)
       # on macOS 10.15 Catalina (Metal 2.2) as well as all newer macOS versions.
       add_custom_command(
         OUTPUT "${out_base}.metal"
-        COMMAND sh -c "\"${SLANGC_EXECUTABLE}\" \"${src_file}\" -I \"${CMAKE_CURRENT_SOURCE_DIR}\" -target metal -entry \"${entry_name}\" -stage compute -o \"${out_base}.metal\" && sed -i '' 's/\\[\\[kernel\\]\\]/kernel/g' \"${out_base}.metal\""
+        COMMAND "${SLANGC_EXECUTABLE}" "${src_file}"
+                -I "${CMAKE_CURRENT_SOURCE_DIR}"
+                -target metal -entry "${entry_name}" -stage compute
+                -o "${out_base}.metal"
+        COMMAND /usr/bin/sed -i.bak "s/\\[\\[kernel\\]\\]/kernel/g" "${out_base}.metal"
+        COMMAND "${CMAKE_COMMAND}" -E rm -f "${out_base}.metal.bak"
         DEPENDS "${src_file}" "${CMAKE_CURRENT_SOURCE_DIR}/common.slang"
         COMMENT "Slang -> Metal: ${shader_name}::${entry_name}"
+        VERBATIM
       )
       list(APPEND DT_COMPILED_SHADERS "${out_base}.metal")
 
       if(DT_HAS_OFFLINE_METAL)
         add_custom_command(
           OUTPUT "${out_base}.metallib"
-          COMMAND sh -c "xcrun -sdk macosx metal -mmacosx-version-min=${DT_METAL_MIN_OS} -fno-fast-math -c '${out_base}.metal' -o '${out_base}.air' && xcrun -sdk macosx metallib '${out_base}.air' -o '${out_base}.metallib' && rm -f '${out_base}.air'"
+          COMMAND "${XCRUN_EXECUTABLE}" -sdk macosx metal
+                  "-mmacosx-version-min=${DT_METAL_MIN_OS}" -fno-fast-math
+                  -c "${out_base}.metal" -o "${out_base}.air"
+          COMMAND "${XCRUN_EXECUTABLE}" -sdk macosx metallib
+                  "${out_base}.air" -o "${out_base}.metallib"
+          COMMAND "${CMAKE_COMMAND}" -E rm -f "${out_base}.air"
           DEPENDS "${out_base}.metal"
           COMMENT "Metal -> metallib (macOS ${DT_METAL_MIN_OS}+): ${shader_name}::${entry_name}"
         )

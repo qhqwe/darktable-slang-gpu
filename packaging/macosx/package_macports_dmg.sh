@@ -294,38 +294,39 @@ for root, _, files in os.walk(app_dir):
 for p in all_machos:
     os.chmod(p, os.stat(p).st_mode | stat.S_IWUSR)
     cmds = []
+    is_exec = os.path.dirname(p) == exec_dir
 
-    # Fix library ID for dylibs/so
+    # Use @rpath/<basename> (shorter than /opt/local/lib/<basename>!) so Mach-O
+    # headers NEVER overflow even on Rust-linked dylibs like librsvg-2.2.dylib.
     if p.endswith(".dylib") or p.endswith(".so"):
-        rel = os.path.relpath(p, res_dir)
-        new_id = f"@executable_path/../Resources/{rel}"
+        new_id = f"@rpath/{os.path.basename(p)}"
         cmds.extend(["-id", new_id])
 
-    # Fix libdarktable rpath on top-level executables
     rpaths = otool_rpaths(p)
     if "@loader_path/../lib/darktable" in rpaths:
-        cmds.extend(["-rpath", "@loader_path/../lib/darktable", "@loader_path/../Resources/lib/darktable"])
+        cmds.extend(["-rpath", "@loader_path/../lib/darktable", "@executable_path/../Resources/lib/darktable"])
     for rp in rpaths:
         if rp.startswith(prefix):
             cmds.extend(["-delete_rpath", rp])
+    if is_exec:
+        if "@executable_path/../Resources/lib" not in rpaths:
+            cmds.extend(["-add_rpath", "@executable_path/../Resources/lib"])
+        if "@executable_path/../Resources/lib/darktable" not in rpaths and "@loader_path/../lib/darktable" not in rpaths:
+            cmds.extend(["-add_rpath", "@executable_path/../Resources/lib/darktable"])
 
-    # Rewrite dependencies
+    # Rewrite dependencies to @rpath/<basename>
     for dep in otool_deps(p):
         if dep.startswith(prefix + "/"):
             base = os.path.basename(dep)
             if os.path.exists(os.path.join(lib_dir, base)):
-                cmds.extend(["-change", dep, f"@executable_path/../Resources/lib/{base}"])
-        elif dep.startswith("@rpath/"):
-            base = dep[len("@rpath/"):]
-            if base != "libdarktable.dylib" and os.path.exists(os.path.join(lib_dir, base)):
-                cmds.extend(["-change", dep, f"@executable_path/../Resources/lib/{base}"])
+                cmds.extend(["-change", dep, f"@rpath/{base}"])
         elif dep.startswith("@loader_path/") and "/opt/" in dep:
             base = os.path.basename(dep)
             if os.path.exists(os.path.join(lib_dir, base)):
-                cmds.extend(["-change", dep, f"@executable_path/../Resources/lib/{base}"])
+                cmds.extend(["-change", dep, f"@rpath/{base}"])
 
     if cmds:
-        subprocess.run(["/usr/bin/install_name_tool"] + cmds + [p], check=False)
+        subprocess.run(["/usr/bin/install_name_tool"] + cmds + [p], check=True)
 
 # 4. Audit ZERO remaining absolute PREFIX references and check minos versions!
 leaks = []
@@ -362,11 +363,11 @@ if minos_exceeded:
 print("SUCCESS: 0 leaked host paths, ALL bundled binaries/dylibs satisfy minos <= " + sys.argv[3])
 PYEOF
 
-# Ad-hoc sign all bundled Mach-O libraries, executables, and the app bundle (mandatory on Apple Silicon)
+# Ad-hoc sign all bundled Mach-O libraries, helper executables, and finally the app bundle (mandatory on Apple Silicon)
 echo "=== Ad-hoc signing darktable.app ==="
 find "${RES_DIR}/lib" -type f \( -name '*.dylib' -o -name '*.so' \) -exec codesign --force --sign - {} \;
 for exe in "${EXEC_DIR}"/*; do
-  if [[ -f "${exe}" ]]; then
+  if [[ -f "${exe}" && "$(basename "${exe}")" != "darktable" ]]; then
     codesign --force --sign - "${exe}"
   fi
 done
