@@ -36,7 +36,11 @@ jobs:
           cd "${SRC_DIR}"
           git submodule init
           git config submodule.src/tests/integration.update none
-          git submodule update --depth 1
+          for attempt in 1 2 3; do
+            git submodule update --depth 1 && break
+            echo "Submodule update failed (attempt ${attempt}), retrying..."
+            sleep 5
+          done
           # Allow macOS 10.15+ deployment target & Xcode 16.4+/26.3+ in rawspeed
           /usr/bin/sed -i '' 's/VERSION_LESS 15\.0/VERSION_LESS 10.15/g' src/external/rawspeed/cmake/compiler-versions.cmake
           /usr/bin/sed -i '' 's/17\.0\.0\.17000604/17.0.0.17000013/g' src/external/rawspeed/cmake/compiler-versions.cmake
@@ -61,8 +65,15 @@ jobs:
         id: mp-cache
         uses: actions/cache/restore@v4
         with:
-          path: /opt/local
-          key: macports-dt58-v1-arm64-13.0-${{ env.MACPORTS_VERSION }}
+          path: /tmp/macports-opt-local.tar
+          key: macports-dt58-v2-arm64-13.0-${{ env.MACPORTS_VERSION }}
+
+      - name: Extract cached MacPorts /opt/local (arm64 macOS 13.0)
+        if: steps.mp-cache.outputs.cache-hit == 'true'
+        run: |
+          sudo tar -xf /tmp/macports-opt-local.tar -C /
+          rm -f /tmp/macports-opt-local.tar
+          ls -la /opt/local/bin/port
 
       - name: Install MacPorts & build macOS 13.0+ dependencies (arm64)
         if: steps.mp-cache.outputs.cache-hit != 'true'
@@ -99,7 +110,7 @@ jobs:
             iso-codes shared-mime-info
 
           # Phase 4: Audit runtime .dylib/.so closure and rebuild any Phase-1 overlapping base libs for 13.0
-          for pass in 1 2; do
+          for pass in 1 2 3; do
             echo "=== minos audit pass ${pass} (target <= ${MACOSX_DEPLOYMENT_TARGET}) ==="
             PORTS_TO_REBUILD="$(/usr/bin/python3 "${SRC_DIR}/packaging/macosx/audit_macports_minos.py" "${MACOSX_DEPLOYMENT_TARGET}" /opt/local)"
             if [[ -z "${PORTS_TO_REBUILD}" ]]; then
@@ -114,12 +125,26 @@ jobs:
           sudo port -q clean --all installed || true
           sudo touch "/opt/local/.dt_macports_ready_${MACOSX_DEPLOYMENT_TARGET}"
 
+          # Pack /opt/local cleanly as a single root-created tarball for reliable GitHub cache saving
+          sudo tar \
+            --exclude='opt/local/var/macports/build' \
+            --exclude='opt/local/var/macports/distfiles' \
+            --exclude='opt/local/var/macports/logs' \
+            --exclude='opt/local/var/macports/home' \
+            -cf /tmp/macports-opt-local.tar -C / opt/local
+          sudo chmod 644 /tmp/macports-opt-local.tar
+          ls -lh /tmp/macports-opt-local.tar
+
       - name: Save MacPorts /opt/local cache (arm64 macOS 13.0)
         if: steps.mp-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          path: /opt/local
-          key: macports-dt58-v1-arm64-13.0-${{ env.MACPORTS_VERSION }}
+          path: /tmp/macports-opt-local.tar
+          key: macports-dt58-v2-arm64-13.0-${{ env.MACPORTS_VERSION }}
+
+      - name: Cleanup cache tarball (arm64)
+        if: steps.mp-cache.outputs.cache-hit != 'true'
+        run: rm -f /tmp/macports-opt-local.tar
 
       - name: Configure, Build & Install darktable (Metal + Slang, macOS 13.0+ arm64)
         run: |
@@ -198,7 +223,11 @@ jobs:
           cd "${SRC_DIR}"
           git submodule init
           git config submodule.src/tests/integration.update none
-          git submodule update --depth 1
+          for attempt in 1 2 3; do
+            git submodule update --depth 1 && break
+            echo "Submodule update failed (attempt ${attempt}), retrying..."
+            sleep 5
+          done
           # Allow macOS 10.15+ deployment target & Xcode 16.4+/26.3+ in rawspeed
           /usr/bin/sed -i '' 's/VERSION_LESS 15\.0/VERSION_LESS 10.15/g' src/external/rawspeed/cmake/compiler-versions.cmake
           /usr/bin/sed -i '' 's/17\.0\.0\.17000604/17.0.0.17000013/g' src/external/rawspeed/cmake/compiler-versions.cmake
@@ -223,8 +252,15 @@ jobs:
         id: mp-cache
         uses: actions/cache/restore@v4
         with:
-          path: /opt/local
-          key: macports-dt58-v1-x86_64-10.15-${{ env.MACPORTS_VERSION }}
+          path: /tmp/macports-opt-local.tar
+          key: macports-dt58-v2-x86_64-10.15-${{ env.MACPORTS_VERSION }}
+
+      - name: Extract cached MacPorts /opt/local (x86_64 macOS 10.15)
+        if: steps.mp-cache.outputs.cache-hit == 'true'
+        run: |
+          sudo tar -xf /tmp/macports-opt-local.tar -C /
+          rm -f /tmp/macports-opt-local.tar
+          ls -la /opt/local/bin/port
 
       - name: Install MacPorts & build macOS 10.15+ dependencies (x86_64)
         if: steps.mp-cache.outputs.cache-hit != 'true'
@@ -261,7 +297,7 @@ jobs:
             iso-codes shared-mime-info
 
           # Phase 4: Audit runtime .dylib/.so closure and rebuild any Phase-1 overlapping base libs for 10.15
-          for pass in 1 2; do
+          for pass in 1 2 3; do
             echo "=== minos audit pass ${pass} (target <= ${MACOSX_DEPLOYMENT_TARGET}) ==="
             PORTS_TO_REBUILD="$(/usr/bin/python3 "${SRC_DIR}/packaging/macosx/audit_macports_minos.py" "${MACOSX_DEPLOYMENT_TARGET}" /opt/local)"
             if [[ -z "${PORTS_TO_REBUILD}" ]]; then
@@ -276,12 +312,26 @@ jobs:
           sudo port -q clean --all installed || true
           sudo touch "/opt/local/.dt_macports_ready_${MACOSX_DEPLOYMENT_TARGET}"
 
+          # Pack /opt/local cleanly as a single root-created tarball for reliable GitHub cache saving
+          sudo tar \
+            --exclude='opt/local/var/macports/build' \
+            --exclude='opt/local/var/macports/distfiles' \
+            --exclude='opt/local/var/macports/logs' \
+            --exclude='opt/local/var/macports/home' \
+            -cf /tmp/macports-opt-local.tar -C / opt/local
+          sudo chmod 644 /tmp/macports-opt-local.tar
+          ls -lh /tmp/macports-opt-local.tar
+
       - name: Save MacPorts /opt/local cache (x86_64 macOS 10.15)
         if: steps.mp-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          path: /opt/local
-          key: macports-dt58-v1-x86_64-10.15-${{ env.MACPORTS_VERSION }}
+          path: /tmp/macports-opt-local.tar
+          key: macports-dt58-v2-x86_64-10.15-${{ env.MACPORTS_VERSION }}
+
+      - name: Cleanup cache tarball (x86_64)
+        if: steps.mp-cache.outputs.cache-hit != 'true'
+        run: rm -f /tmp/macports-opt-local.tar
 
       - name: Configure, Build & Install darktable (Metal + Slang, macOS 10.15+ x86_64)
         run: |
@@ -409,7 +459,11 @@ jobs:
           cd "$(cygpath "${SRC_DIR}")"
           git submodule init
           git config submodule.src/tests/integration.update none
-          git submodule update --depth 1
+          for attempt in 1 2 3; do
+            git submodule update --depth 1 && break
+            echo "Submodule update failed (attempt ${attempt}), retrying..."
+            sleep 5
+          done
       - name: Fetch Khronos Slang (Windows x86_64)
         run: |
           SRC_U="$(cygpath "${SRC_DIR}")"

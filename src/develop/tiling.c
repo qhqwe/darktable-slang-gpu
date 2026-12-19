@@ -89,10 +89,12 @@ static inline int _maximum_number_tiles()
     - for cl_roi mode there will be many skipped tiles after area refinement
     - this is just a last safety belt, checks for overtiling can't be done here.
 */
+#ifdef HAVE_OPENCL
 static inline int _maximum_number_tiles_cl(const int devid, const gboolean ptp_mode)
 {
   return 5000;
 }
+#endif
 
 static inline void _print_roi(const dt_iop_roi_t *roi, const char *label)
 {

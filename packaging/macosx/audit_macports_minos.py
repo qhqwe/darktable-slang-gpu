@@ -116,19 +116,30 @@ def main():
     for p, mv in bad_libs:
         sys.stderr.write(f"  [audit] exceeds {target_str}: {p} (minos={mv})\n")
         try:
+            # Do NOT pass -q: quiet mode strips "is provided by:" in MacPorts.
             out = subprocess.check_output(
-                [f"{prefix}/bin/port", "-q", "provides", p],
+                [f"{prefix}/bin/port", "provides", p],
                 text=True,
                 stderr=subprocess.DEVNULL,
             )
+            matched = False
             for line in out.splitlines():
                 if "is provided by:" in line:
                     ports.add(line.split("is provided by:")[-1].strip())
+                    matched = True
+            if not matched:
+                for line in out.splitlines():
+                    tok = line.strip()
+                    if tok and " " not in tok:
+                        ports.add(tok)
         except Exception as e:
             sys.stderr.write(f"  [audit] port provides failed for {p}: {e}\n")
 
     # Never rebuild massive build-only compilers/interpreters
     ports -= {"rust", "cargo", "cmake", "python311", "python312", "python313", "python314", "perl5.34", "perl5.36"}
+    if bad_libs and not ports:
+        sys.stderr.write(f"ERROR: Found {len(bad_libs)} dylibs exceeding {target_str} but failed to resolve owning ports!\n")
+        sys.exit(1)
     print(" ".join(sorted(ports)))
 
 
