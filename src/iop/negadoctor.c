@@ -17,6 +17,7 @@
 */
 
 #include "bauhaus/bauhaus.h"
+#include "common/color_picker.h"
 #include "common/darktable.h"
 #include "common/opencl.h"
 #ifdef HAVE_DT_GPU
@@ -56,7 +57,16 @@
  *  - https://lists.gnu.org/archive/html/openexr-devel/2005-03/msg00009.html
  **/
 
- #define THRESHOLD 2.3283064365386963e-10f // -32 EV
+#define THRESHOLD 2.3283064365386963e-10f // -32 EV
+/* Gentle black-point toe clip (~0.027 dB) when sampling unexposed film base for Dmin,
+   removing milky lifted blacks while preserving exact RGB orange-mask color ratios. */
+#define DT_NEGADOCTOR_DMIN_CLIP_FACTOR 0.94f
+/* Robust percentile histogram constants for dust- and border-immune Dmax / offset picking */
+#define DT_NEGADOCTOR_HIST_BINS 4096
+#define DT_NEGADOCTOR_HIST_MIN  2.0e-4f
+#define DT_NEGADOCTOR_HIST_MAX  4.0f
+#define DT_NEGADOCTOR_LOW_PCT   0.005
+#define DT_NEGADOCTOR_HIGH_PCT  0.995
 
 
 DT_MODULE_INTROSPECTION(2, dt_iop_negadoctor_params_t)
@@ -120,6 +130,10 @@ typedef struct dt_iop_negadoctor_gui_data_t
   GtkWidget *Dmin_picker, *Dmin_sampler;
   GtkWidget *WB_high_picker, *WB_high_sampler;
   GtkWidget *WB_low_picker, *WB_low_sampler;
+  /* Robust percentile stats computed from the active picker box on the preview pipe */
+  float robust_min[4];
+  float robust_max[4];
+  gboolean has_robust_stats;
 } dt_iop_negadoctor_gui_data_t;
 
 
@@ -326,6 +340,112 @@ static inline void _process_pixel(const dt_aligned_pixel_t pix_in,
     }
 }
 
+/* Compute dust- and border-immune percentile min/max inside the active picker box
+   on the preview pipe (ignoring opaque dust/holder edges <= DT_NEGADOCTOR_HIST_MIN
+   and extreme 0.5% pure-white/black outlier pixels). */
+static void _negadoctor_sample_robust_picker(dt_iop_module_t *const self,
+                                             dt_dev_pixelpipe_iop_t *const piece,
+                                             const float *const in,
+                                             const dt_iop_roi_t *const roi_in)
+{
+  dt_iop_negadoctor_gui_data_t *const g = self->gui_data;
+  if(!g || !self->dev || !self->dev->gui_attached
+     || piece->pipe != self->dev->preview_pipe
+     || self->request_color_pick == DT_REQUEST_COLORPICK_OFF
+     || !darktable.lib->proxy.colorpicker.primary_sample)
+    return;
+
+  int box[4] = { 0 };
+  if(dt_color_picker_box(self, roi_in,
+                         darktable.lib->proxy.colorpicker.primary_sample,
+                         PIXELPIPE_PICKER_INPUT, box))
+  {
+    g->has_robust_stats = FALSE;
+    return;
+  }
+
+  const int x0 = CLAMP(box[0], 0, roi_in->width);
+  const int y0 = CLAMP(box[1], 0, roi_in->height);
+  const int x1 = CLAMP(box[2], 0, roi_in->width);
+  const int y1 = CLAMP(box[3], 0, roi_in->height);
+  if(x1 <= x0 || y1 <= y0)
+  {
+    g->has_robust_stats = FALSE;
+    return;
+  }
+
+  uint32_t *hist = (uint32_t *)calloc(3 * DT_NEGADOCTOR_HIST_BINS, sizeof(uint32_t));
+  if(!hist)
+  {
+    g->has_robust_stats = FALSE;
+    return;
+  }
+
+  const float log_min = log10f(DT_NEGADOCTOR_HIST_MIN);
+  const float log_max = log10f(DT_NEGADOCTOR_HIST_MAX);
+  const float inv_span = (float)(DT_NEGADOCTOR_HIST_BINS - 1) / (log_max - log_min);
+  size_t valid_count[3] = { 0, 0, 0 };
+
+  for(int y = y0; y < y1; y++)
+  {
+    const float *row = in + ((size_t)y * roi_in->width + x0) * 4;
+    for(int x = x0; x < x1; x++, row += 4)
+    {
+      for(int c = 0; c < 3; c++)
+      {
+        const float v = row[c];
+        if(!(v > DT_NEGADOCTOR_HIST_MIN) || !isfinite(v))
+          continue;
+        float lv = (v >= DT_NEGADOCTOR_HIST_MAX) ? log_max : log10f(v);
+        int bin = (int)((lv - log_min) * inv_span + 0.5f);
+        bin = CLAMP(bin, 0, DT_NEGADOCTOR_HIST_BINS - 1);
+        hist[c * DT_NEGADOCTOR_HIST_BINS + bin]++;
+        valid_count[c]++;
+      }
+    }
+  }
+
+  gboolean ok = TRUE;
+  const float bin_step = (log_max - log_min) / (float)(DT_NEGADOCTOR_HIST_BINS - 1);
+  for(int c = 0; c < 3; c++)
+  {
+    if(valid_count[c] == 0)
+    {
+      ok = FALSE;
+      break;
+    }
+    const size_t target_low  = (size_t)((double)valid_count[c] * DT_NEGADOCTOR_LOW_PCT);
+    const size_t target_high = (size_t)((double)valid_count[c] * DT_NEGADOCTOR_HIGH_PCT);
+    const uint32_t *ch = hist + c * DT_NEGADOCTOR_HIST_BINS;
+
+    size_t acc = 0;
+    int low_bin = 0;
+    int high_bin = DT_NEGADOCTOR_HIST_BINS - 1;
+    gboolean found_low = FALSE;
+    for(int b = 0; b < DT_NEGADOCTOR_HIST_BINS; b++)
+    {
+      acc += ch[b];
+      if(!found_low && acc > target_low)
+      {
+        low_bin = b;
+        found_low = TRUE;
+      }
+      if(acc > target_high)
+      {
+        high_bin = b;
+        break;
+      }
+    }
+    g->robust_min[c] = powf(10.0f, log_min + (float)low_bin * bin_step);
+    g->robust_max[c] = powf(10.0f, log_min + (float)high_bin * bin_step);
+  }
+  g->robust_min[3] = 0.0f;
+  g->robust_max[3] = 1.0f;
+  g->has_robust_stats = ok;
+
+  free(hist);
+}
+
 void process(dt_iop_module_t *const self, dt_dev_pixelpipe_iop_t *const piece,
              const void *const restrict ivoid, void *const restrict ovoid,
              const dt_iop_roi_t *const restrict roi_in, const dt_iop_roi_t *const restrict roi_out)
@@ -335,6 +455,8 @@ void process(dt_iop_module_t *const self, dt_dev_pixelpipe_iop_t *const piece,
 
   const float *const restrict in = (float *)ivoid;
   float *const restrict out = (float *)ovoid;
+
+  _negadoctor_sample_robust_picker(self, piece, in, roi_in);
 
   dt_aligned_pixel_t gamma;
   dt_aligned_pixel_t black;
@@ -412,7 +534,7 @@ int process_gpu(dt_iop_module_t *const self,
                 const dt_iop_roi_t *const roi_in,
                 const dt_iop_roi_t *const roi_out)
 {
-  (void)self;
+  _negadoctor_sample_robust_picker(self, piece, (const float *)i, roi_in);
   const dt_iop_negadoctor_data_t *const d = piece->data;
   const size_t row_bytes = (size_t)roi_in->width * 4 * sizeof(float);
   dt_gpu_tile_config_t cfg = { 0 };
@@ -565,6 +687,7 @@ static void Dmin_picker_callback(GtkColorButton *widget, dt_iop_module_t *self)
   dt_iop_negadoctor_params_t *p = self->params;
 
   dt_iop_color_picker_reset(self, TRUE);
+  g->has_robust_stats = FALSE;
 
   GdkRGBA c;
   gtk_color_chooser_get_rgba(GTK_COLOR_CHOOSER(widget), &c);
@@ -580,6 +703,7 @@ static void Dmin_picker_callback(GtkColorButton *widget, dt_iop_module_t *self)
 
   Dmin_picker_update(self);
   dt_iop_color_picker_reset(self, TRUE);
+  g->has_robust_stats = FALSE;
   dt_dev_add_history_item(darktable.develop, self, TRUE);
 }
 
@@ -610,6 +734,7 @@ static void WB_low_picker_callback(GtkColorButton *widget, dt_iop_module_t *self
   dt_iop_negadoctor_params_t *p = self->params;
 
   dt_iop_color_picker_reset(self, TRUE);
+  g->has_robust_stats = FALSE;
 
   GdkRGBA c;
   gtk_color_chooser_get_rgba(GTK_COLOR_CHOOSER(widget), &c);
@@ -628,6 +753,7 @@ static void WB_low_picker_callback(GtkColorButton *widget, dt_iop_module_t *self
 
   WB_low_picker_update(self);
   dt_iop_color_picker_reset(self, TRUE);
+  g->has_robust_stats = FALSE;
   dt_dev_add_history_item(darktable.develop, self, TRUE);
 }
 
@@ -659,6 +785,7 @@ static void WB_high_picker_callback(GtkColorButton *widget, dt_iop_module_t *sel
   dt_iop_negadoctor_params_t *p = self->params;
 
   dt_iop_color_picker_reset(self, TRUE);
+  g->has_robust_stats = FALSE;
 
   GdkRGBA c;
   gtk_color_chooser_get_rgba(GTK_COLOR_CHOOSER(widget), &c);
@@ -676,6 +803,7 @@ static void WB_high_picker_callback(GtkColorButton *widget, dt_iop_module_t *sel
 
   WB_high_picker_update(self);
   dt_iop_color_picker_reset(self, TRUE);
+  g->has_robust_stats = FALSE;
   dt_dev_add_history_item(darktable.develop, self, TRUE);
 }
 
@@ -689,7 +817,11 @@ static void apply_auto_Dmin(dt_iop_module_t *self)
   dt_iop_negadoctor_gui_data_t *g = self->gui_data;
   dt_iop_negadoctor_params_t *p = self->params;
 
-  for(int k = 0; k < 4; k++) p->Dmin[k] = self->picked_color[k];
+  /* Apply a gentle black-toe clip (~6%, preserving exact RGB orange-mask ratios)
+     so sampling the unexposed film base yields clean, natural blacks instead of milky shadows. */
+  for(int k = 0; k < 3; k++)
+    p->Dmin[k] = CLAMP(self->picked_color[k] * DT_NEGADOCTOR_DMIN_CLIP_FACTOR, 0.00001f, 1.5f);
+  p->Dmin[3] = self->picked_color[3];
 
   DT_ENTER_GUI_UPDATE();
   dt_bauhaus_slider_set(g->Dmin_R, p->Dmin[0]);
@@ -712,11 +844,12 @@ static void apply_auto_Dmax(dt_iop_module_t *self)
   dt_aligned_pixel_t RGB;
   for(int c = 0; c < 3; c++)
   {
-    RGB[c] = log10f(p->Dmin[c] / fmaxf(self->picked_color_min[c], THRESHOLD));
+    const float min_val = g->has_robust_stats ? g->robust_min[c] : self->picked_color_min[c];
+    RGB[c] = log10f(p->Dmin[c] / fmaxf(min_val, THRESHOLD));
   }
 
   // Take the max(RGB) for safety. Big values unclip whites
-  p->D_max = v_maxf(RGB);
+  p->D_max = CLAMP(v_maxf(RGB), 0.1f, 6.0f);
 
   DT_ENTER_GUI_UPDATE();
   dt_bauhaus_slider_set(g->D_max, p->D_max);
@@ -735,10 +868,13 @@ static void apply_auto_offset(dt_iop_module_t *self)
 
   dt_aligned_pixel_t RGB;
   for(int c = 0; c < 3; c++)
-    RGB[c] = log10f(p->Dmin[c] / fmaxf(self->picked_color_max[c], THRESHOLD)) / p->D_max;
+  {
+    const float max_val = g->has_robust_stats ? g->robust_max[c] : self->picked_color_max[c];
+    RGB[c] = log10f(p->Dmin[c] / fmaxf(max_val, THRESHOLD)) / p->D_max;
+  }
 
   // Take the min(RGB) for safety. Negative values unclip blacks
-  p->offset = v_minf(RGB);
+  p->offset = CLAMP(v_minf(RGB), -1.0f, 1.0f);
 
   DT_ENTER_GUI_UPDATE();
   dt_bauhaus_slider_set(g->offset, p->offset);
@@ -813,7 +949,8 @@ static void apply_auto_black(dt_iop_module_t *self)
   dt_aligned_pixel_t RGB;
   for(int c = 0; c < 3; c++)
   {
-    RGB[c] = -log10f(p->Dmin[c] / fmaxf(self->picked_color_max[c], THRESHOLD));
+    const float max_val = g->has_robust_stats ? g->robust_max[c] : self->picked_color_max[c];
+    RGB[c] = -log10f(p->Dmin[c] / fmaxf(max_val, THRESHOLD));
     RGB[c] *= p->wb_high[c] / p->D_max;
     RGB[c] += p->wb_low[c] * p->offset * p->wb_high[c];
     RGB[c] = 0.1f - (1.0f - fast_exp10f(RGB[c])); // actually, remap between -3.32 EV and infinity for safety because gamma comes later
@@ -839,7 +976,8 @@ static void apply_auto_exposure(dt_iop_module_t *self)
   dt_aligned_pixel_t RGB;
   for(int c = 0; c < 3; c++)
   {
-    RGB[c] = -log10f(p->Dmin[c] / fmaxf(self->picked_color_min[c], THRESHOLD));
+    const float min_val = g->has_robust_stats ? g->robust_min[c] : self->picked_color_min[c];
+    RGB[c] = -log10f(p->Dmin[c] / fmaxf(min_val, THRESHOLD));
     RGB[c] *= p->wb_high[c] / p->D_max;
     RGB[c] += p->wb_low[c] * p->offset;
     RGB[c] = 0.96f / (1.0f - fast_exp10f(RGB[c]) + p->black); // actually, remap in [0; 0.96] for safety
@@ -1109,6 +1247,7 @@ void gui_update(dt_iop_module_t *const self)
   const dt_iop_negadoctor_params_t *const p = self->params;
 
   dt_iop_color_picker_reset(self, TRUE);
+  g->has_robust_stats = FALSE;
 
 
   dt_bauhaus_slider_set(g->exposure, log2f(p->exposure));     // warning: GUI is in EV
@@ -1120,7 +1259,9 @@ void gui_update(dt_iop_module_t *const self)
 
 void gui_reset(dt_iop_module_t *self)
 {
+  dt_iop_negadoctor_gui_data_t *const g = self->gui_data;
   dt_iop_color_picker_reset(self, TRUE);
+  if(g) g->has_robust_stats = FALSE;
 }
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
