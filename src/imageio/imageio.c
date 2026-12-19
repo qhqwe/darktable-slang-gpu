@@ -197,6 +197,10 @@ typedef struct {
   const char   *searchstring;	   // sub-signature which might be anywhere in first 512 bytes of file
 } dt_magic_bytes_t;
 
+static dt_imageio_retval_t _dt_open_uncompressed_rgbi_dng(dt_image_t *img,
+                                                          const char *filename,
+                                                          dt_mipmap_buffer_t *mbuf);
+
 // RawSpeed first. If it can't decode the file, LibRaw gets a chance for
 // the formats it supports and RawSpeed doesn't (see the fallback table
 // in imageio_libraw.c), e.g. Nikon HE/HE*, Sony ARW 6, Fujifilm lossy.
@@ -216,6 +220,13 @@ static dt_imageio_retval_t _open_rawspeed(dt_image_t *img,
       return lr_ret;
   }
 #endif
+  if(ret == DT_IMAGEIO_UNSUPPORTED_FEATURE || ret == DT_IMAGEIO_LOAD_FAILED)
+  {
+    const dt_imageio_retval_t rgbi_ret =
+      _dt_open_uncompressed_rgbi_dng(img, filename, mbuf);
+    if(rgbi_ret == DT_IMAGEIO_OK || rgbi_ret == DT_IMAGEIO_CACHE_FULL)
+      return rgbi_ret;
+  }
   return ret;
 }
 
@@ -1310,15 +1321,15 @@ static gboolean _dt_parse_tiff_ifd(FILE *fp,
         }
         break;
       case 50721: /* ColorMatrix1 */
-        if(typ == 10 && cnt64 == 9)
+        if(typ == 10 && cnt64 >= 9)
           out->has_cm1 = _dt_read_srat9(fp, val64, big_endian, out->cm1);
         break;
       case 50722: /* ColorMatrix2 */
-        if(typ == 10 && cnt64 == 9)
+        if(typ == 10 && cnt64 >= 9)
           out->has_cm2 = _dt_read_srat9(fp, val64, big_endian, out->cm2);
         break;
       case 50728: /* AsShotNeutral */
-        if(typ == 5 && cnt64 == 3)
+        if(typ == 5 && cnt64 >= 3)
         {
           uint8_t wbuf[24];
           if(_DT_FSEEK64(fp, val64) == 0 && fread(wbuf, 1, 24, fp) == 24)
@@ -1697,6 +1708,283 @@ static float *_dt_try_load_fast_rgb_thumb_proxy(dt_image_t *img,
            best.width, best.height, pw, ph, *out_iscale, best.bps,
            best.photometric == 34892 ? "LinearDNG" : "TIFF", img->filename);
   return proxy;
+}
+
+/* Native fallback loader for 64-bit RGBI (4-channel 16-bit/8-bit RGB + Infrared) uncompressed
+   Linear DNG scans (e.g. VueScan 64-bit RGBI output from Epson V700/V800/V850, Nikon Coolscan),
+   which RawSpeed rejects with "Unsupported number of components per pixel: 4". */
+static dt_imageio_retval_t _dt_open_uncompressed_rgbi_dng(dt_image_t *img,
+                                                          const char *filename,
+                                                          dt_mipmap_buffer_t *mbuf)
+{
+  if(!img || !filename || !filename[0]) return DT_IMAGEIO_UNSUPPORTED_FORMAT;
+
+  FILE *fp = g_fopen(filename, "rb");
+  if(!fp) return DT_IMAGEIO_IOERROR;
+
+  uint8_t hdr[16];
+  if(fread(hdr, 1, 8, fp) != 8)
+  {
+    fclose(fp);
+    return DT_IMAGEIO_UNSUPPORTED_FORMAT;
+  }
+
+  gboolean big_endian = FALSE;
+  if(hdr[0] == 'I' && hdr[1] == 'I') big_endian = FALSE;
+  else if(hdr[0] == 'M' && hdr[1] == 'M') big_endian = TRUE;
+  else
+  {
+    fclose(fp);
+    return DT_IMAGEIO_UNSUPPORTED_FORMAT;
+  }
+
+  const uint16_t magic = _dt_rd16(hdr + 2, big_endian);
+  gboolean bigtiff = FALSE;
+  uint64_t root_off = 0;
+  if(magic == 42)
+  {
+    root_off = _dt_rd32(hdr + 4, big_endian);
+  }
+  else if(magic == 43)
+  {
+    bigtiff = TRUE;
+    if(fread(hdr + 8, 1, 8, fp) != 8
+       || _dt_rd16(hdr + 4, big_endian) != 8
+       || _dt_rd16(hdr + 6, big_endian) != 0)
+    {
+      fclose(fp);
+      return DT_IMAGEIO_UNSUPPORTED_FORMAT;
+    }
+    root_off = _dt_rd64(hdr + 8, big_endian);
+  }
+  else
+  {
+    fclose(fp);
+    return DT_IMAGEIO_UNSUPPORTED_FORMAT;
+  }
+
+  _dt_fast_tiff_ifd_t root_ifd;
+  uint64_t subifds[8] = { 0 };
+  int num_subifds = 0;
+  if(!_dt_parse_tiff_ifd(fp, root_off, big_endian, bigtiff, &root_ifd, subifds, &num_subifds, 8))
+  {
+    fclose(fp);
+    return DT_IMAGEIO_UNSUPPORTED_FORMAT;
+  }
+
+  _dt_fast_tiff_ifd_t best;
+  memset(&best, 0, sizeof(best));
+  gboolean found = FALSE;
+
+  if(root_ifd.tile_width == 0 && root_ifd.compression == 1 && root_ifd.planar == 1
+     && root_ifd.spp == 4 && (root_ifd.bps == 16 || root_ifd.bps == 8)
+     && (root_ifd.photometric == 34892 || root_ifd.photometric == 2)
+     && root_ifd.strip_count > 0 && root_ifd.rows_per_strip > 0
+     && root_ifd.width > 0 && root_ifd.height > 0)
+  {
+    best = root_ifd;
+    found = TRUE;
+  }
+  for(int s = 0; s < num_subifds; s++)
+  {
+    _dt_fast_tiff_ifd_t cand;
+    if(_dt_parse_tiff_ifd(fp, subifds[s], big_endian, bigtiff, &cand, NULL, NULL, 0)
+       && cand.tile_width == 0 && cand.compression == 1 && cand.planar == 1
+       && cand.spp == 4 && (cand.bps == 16 || cand.bps == 8)
+       && (cand.photometric == 34892 || cand.photometric == 2)
+       && cand.strip_count > 0 && cand.rows_per_strip > 0
+       && cand.width > 0 && cand.height > 0)
+    {
+      if(!found || (uint64_t)cand.width * cand.height > (uint64_t)best.width * best.height)
+      {
+        best = cand;
+        found = TRUE;
+      }
+    }
+  }
+
+  if(!found)
+  {
+    fclose(fp);
+    return DT_IMAGEIO_UNSUPPORTED_FORMAT;
+  }
+
+  img->width = (int32_t)best.width;
+  img->height = (int32_t)best.height;
+  img->crop_x = img->crop_y = img->crop_right = img->crop_bottom = 0;
+  img->p_width = img->width;
+  img->p_height = img->height;
+  img->buf_dsc.channels = 4;
+  img->buf_dsc.datatype = TYPE_FLOAT;
+  img->buf_dsc.cst = IOP_CS_RGB;
+  img->buf_dsc.filters = 0u;
+  img->flags &= ~(DT_IMAGE_LDR | DT_IMAGE_RAW);
+  img->flags |= DT_IMAGE_S_RAW;
+  img->loader = LOADER_RAWSPEED;
+  img->raw_black_level = best.has_black ? best.black_level[0] : 0;
+  for(int k = 0; k < 4; k++)
+  {
+    img->raw_black_level_separate[k] = best.has_black ? best.black_level[k] : 0;
+    img->buf_dsc.processed_maximum[k] = 1.0f;
+  }
+  img->raw_white_point = best.has_white ? best.white_level : ((best.bps == 16) ? 65535 : 255);
+
+  const _dt_fast_tiff_ifd_t *m_src = &root_ifd;
+  const float *cm = NULL;
+  if(m_src->illum1 == 21 && m_src->has_cm1) cm = m_src->cm1;
+  else if(m_src->illum2 == 21 && m_src->has_cm2) cm = m_src->cm2;
+  else if(best.illum1 == 21 && best.has_cm1) cm = best.cm1;
+  else if(best.illum2 == 21 && best.has_cm2) cm = best.cm2;
+  else if(m_src->has_cm1) cm = m_src->cm1;
+  else if(best.has_cm1) cm = best.cm1;
+  else if(m_src->has_cm2) cm = m_src->cm2;
+  else if(best.has_cm2) cm = best.cm2;
+  if(cm)
+  {
+    for(int k = 0; k < 3; k++)
+      for(int i = 0; i < 3; i++)
+        img->adobe_XYZ_to_CAM[k][i] = cm[k * 3 + i];
+    for(int i = 0; i < 3; i++)
+      img->adobe_XYZ_to_CAM[3][i] = 0.0f;
+    if(!dt_is_valid_colormatrix(img->d65_color_matrix[0]))
+    {
+      for(int j = 0; j < 9; j++)
+        img->d65_color_matrix[j] = cm[j];
+    }
+  }
+  if(m_src->has_wb || best.has_wb)
+  {
+    const double *wb = m_src->has_wb ? m_src->wb : best.wb;
+    for(int k = 0; k < 4; k++) img->wb_coeffs[k] = wb[k];
+  }
+
+  dt_exif_img_check_additional_tags(img, filename);
+
+  if(!mbuf)
+  {
+    fclose(fp);
+    return DT_IMAGEIO_OK;
+  }
+
+  uint64_t *strips = malloc((size_t)best.strip_count * sizeof(uint64_t));
+  if(!strips)
+  {
+    fclose(fp);
+    return DT_IMAGEIO_CACHE_FULL;
+  }
+  if(best.strip_count == 1)
+  {
+    strips[0] = best.strip_offsets_inline;
+  }
+  else
+  {
+    size_t elem_sz = 0;
+    if(best.strip_offsets_type == 3) elem_sz = 2;
+    else if(best.strip_offsets_type == 4) elem_sz = 4;
+    else if(best.strip_offsets_type == 16 && bigtiff) elem_sz = 8;
+    const size_t tbl_bytes = (size_t)best.strip_count * elem_sz;
+    uint8_t *tbl = elem_sz ? malloc(tbl_bytes) : NULL;
+    if(!tbl || _DT_FSEEK64(fp, best.strip_offsets_pos) != 0 || fread(tbl, 1, tbl_bytes, fp) != tbl_bytes)
+    {
+      free(tbl);
+      free(strips);
+      fclose(fp);
+      return DT_IMAGEIO_IOERROR;
+    }
+    for(uint32_t i = 0; i < best.strip_count; i++)
+    {
+      if(elem_sz == 2) strips[i] = _dt_rd16(tbl + (size_t)i * 2, big_endian);
+      else if(elem_sz == 4) strips[i] = _dt_rd32(tbl + (size_t)i * 4, big_endian);
+      else strips[i] = _dt_rd64(tbl + (size_t)i * 8, big_endian);
+    }
+    free(tbl);
+  }
+
+  float *out = (float *)dt_mipmap_cache_alloc(mbuf, img);
+  if(!out)
+  {
+    free(strips);
+    fclose(fp);
+    return DT_IMAGEIO_CACHE_FULL;
+  }
+
+  const size_t bytes_per_sample = best.bps / 8;
+  const size_t src_row_bytes = (size_t)best.width * 4 * bytes_per_sample;
+  uint8_t *row_buf = malloc(src_row_bytes);
+  if(!row_buf)
+  {
+    free(strips);
+    fclose(fp);
+    return DT_IMAGEIO_CACHE_FULL;
+  }
+
+  const float inv_max = (best.bps == 16) ? (1.0f / 65535.0f) : (1.0f / 255.0f);
+  gboolean ok = TRUE;
+  for(uint32_t y = 0; y < best.height; y++)
+  {
+    const uint32_t strip_idx = y / best.rows_per_strip;
+    if(strip_idx >= best.strip_count)
+    {
+      ok = FALSE;
+      break;
+    }
+    const uint64_t file_off = strips[strip_idx]
+                            + (uint64_t)(y % best.rows_per_strip) * (uint64_t)src_row_bytes;
+    if(_DT_FSEEK64(fp, file_off) != 0 || fread(row_buf, 1, src_row_bytes, fp) != src_row_bytes)
+    {
+      ok = FALSE;
+      break;
+    }
+
+    float *dst = out + (size_t)4 * y * best.width;
+    if(best.bps == 16)
+    {
+      if(!big_endian)
+      {
+        const uint16_t *sp = (const uint16_t *)row_buf;
+        for(uint32_t x = 0; x < best.width; x++, sp += 4, dst += 4)
+        {
+          dst[0] = (float)sp[0] * inv_max;
+          dst[1] = (float)sp[1] * inv_max;
+          dst[2] = (float)sp[2] * inv_max;
+          dst[3] = 0.0f;
+        }
+      }
+      else
+      {
+        const uint8_t *sp = row_buf;
+        for(uint32_t x = 0; x < best.width; x++, sp += 8, dst += 4)
+        {
+          dst[0] = (float)_dt_rd16(sp, TRUE) * inv_max;
+          dst[1] = (float)_dt_rd16(sp + 2, TRUE) * inv_max;
+          dst[2] = (float)_dt_rd16(sp + 4, TRUE) * inv_max;
+          dst[3] = 0.0f;
+        }
+      }
+    }
+    else
+    {
+      const uint8_t *sp = row_buf;
+      for(uint32_t x = 0; x < best.width; x++, sp += 4, dst += 4)
+      {
+        dst[0] = (float)sp[0] * inv_max;
+        dst[1] = (float)sp[1] * inv_max;
+        dst[2] = (float)sp[2] * inv_max;
+        dst[3] = 0.0f;
+      }
+    }
+  }
+
+  free(row_buf);
+  free(strips);
+  fclose(fp);
+
+  if(!ok) return DT_IMAGEIO_IOERROR;
+
+  dt_print(DT_DEBUG_IMAGEIO,
+           "[rgbi_dng] loaded %ux%u %u-bit 4-ch RGBI Linear DNG `%s'",
+           best.width, best.height, best.bps, img->filename);
+  return DT_IMAGEIO_OK;
 }
 
 G_LOCK_DEFINE_STATIC(thumb_export_serial);

@@ -2163,14 +2163,14 @@ static void _check_dng_colormatrix(Exiv2::ExifData &exifData, dt_image_t *img)
 
   Exiv2::ExifData::const_iterator cm1_pos =
     exifData.findKey(Exiv2::ExifKey("Exif.Image.ColorMatrix1"));
-  if(cm1_pos != exifData.end() && cm1_pos->count() == 9)
+  if(cm1_pos != exifData.end() && cm1_pos->count() >= 9)
   {
     for(int i = 0; i < 9; i++) CM[0][i] = cm1_pos->toFloat(i);
     has_CM[0] = TRUE;
 
     Exiv2::ExifData::const_iterator cc1_pos =
       exifData.findKey(Exiv2::ExifKey("Exif.Image.CameraCalibration1"));
-    if(cc1_pos != exifData.end() && cc1_pos->count() == 9)
+    if(cc1_pos != exifData.end() && cc1_pos->count() >= 9)
     {
       for(int i = 0; i < 9; i++) CC[0][i] = cc1_pos->toFloat(i);
       has_CC[0] = TRUE;
@@ -2179,14 +2179,14 @@ static void _check_dng_colormatrix(Exiv2::ExifData &exifData, dt_image_t *img)
 
   Exiv2::ExifData::const_iterator cm2_pos =
     exifData.findKey(Exiv2::ExifKey("Exif.Image.ColorMatrix2"));
-  if(cm2_pos != exifData.end() && cm2_pos->count() == 9)
+  if(cm2_pos != exifData.end() && cm2_pos->count() >= 9)
   {
     for(int i = 0; i < 9; i++) CM[1][i] = cm2_pos->toFloat(i);
     has_CM[1] = TRUE;
 
     Exiv2::ExifData::const_iterator cc2_pos =
       exifData.findKey(Exiv2::ExifKey("Exif.Image.CameraCalibration2"));
-    if(cc2_pos != exifData.end() && cc2_pos->count() == 9)
+    if(cc2_pos != exifData.end() && cc2_pos->count() >= 9)
     {
       for(int i = 0; i < 9; i++) CC[1][i] = cc2_pos->toFloat(i);
       has_CC[1] = TRUE;
@@ -2196,14 +2196,14 @@ static void _check_dng_colormatrix(Exiv2::ExifData &exifData, dt_image_t *img)
 #if EXIV2_TEST_VERSION(0,27,4)
   Exiv2::ExifData::const_iterator cm3_pos =
     exifData.findKey(Exiv2::ExifKey("Exif.Image.ColorMatrix3"));
-  if(cm3_pos != exifData.end() && cm3_pos->count() == 9)
+  if(cm3_pos != exifData.end() && cm3_pos->count() >= 9)
   {
     for(int i = 0; i < 9; i++) CM[2][i] = cm3_pos->toFloat(i);
     has_CM[2] = TRUE;
 
     Exiv2::ExifData::const_iterator cc3_pos =
       exifData.findKey(Exiv2::ExifKey("Exif.Image.CameraCalibration3"));
-    if(cc3_pos != exifData.end() && cc3_pos->count() == 9)
+    if(cc3_pos != exifData.end() && cc3_pos->count() >= 9)
     {
       for(int i = 0; i < 9; i++) CC[2][i] = cc3_pos->toFloat(i);
       has_CC[2] = TRUE;
