@@ -1172,6 +1172,35 @@ void dt_dev_load_image(dt_develop_t *dev,
   dt_unlock_image(imgid);
 }
 
+void dt_dev_load_image_proxy(dt_develop_t *dev,
+                             const dt_imgid_t imgid,
+                             const dt_image_t *proxy_img)
+{
+  dt_lock_image(imgid);
+
+  dev->image_storage = *proxy_img;
+  dev->requested_id = dev->image_storage.id;
+
+  if(dev->full.pipe)
+  {
+    dev->full.pipe->processed_width = 0;
+    dev->full.pipe->processed_height = 0;
+    dev->full.pipe->loading = dev->preview_pipe->loading = dev->preview2.pipe->loading = TRUE;
+    dev->full.pipe->status = dev->preview_pipe->status = dev->preview2.pipe->status = DT_DEV_PIXELPIPE_DIRTY;
+  }
+  dev->first_load = TRUE;
+
+  dt_pthread_mutex_lock(&darktable.dev_threadsafe);
+  dev->iop = dt_iop_load_modules(dev);
+
+  dt_dev_read_history_ext(dev, dev->image_storage.id, FALSE);
+  dt_pthread_mutex_unlock(&darktable.dev_threadsafe);
+
+  dev->first_load = FALSE;
+
+  dt_unlock_image(imgid);
+}
+
 void dt_dev_configure(dt_dev_viewport_t *port)
 {
   int32_t tb = 0;

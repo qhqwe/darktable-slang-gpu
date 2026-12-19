@@ -72,7 +72,7 @@ jobs:
         if: steps.mp-cache.outputs.cache-hit == 'true'
         run: |
           sudo tar -xf /tmp/macports-opt-local.tar -C /
-          rm -f /tmp/macports-opt-local.tar
+          sudo rm -f /tmp/macports-opt-local.tar
           ls -la /opt/local/bin/port
 
       - name: Install MacPorts & build macOS 13.0+ dependencies (arm64)
@@ -144,7 +144,7 @@ jobs:
 
       - name: Cleanup cache tarball (arm64)
         if: steps.mp-cache.outputs.cache-hit != 'true'
-        run: rm -f /tmp/macports-opt-local.tar
+        run: sudo rm -f /tmp/macports-opt-local.tar
 
       - name: Configure, Build & Install darktable (Metal + Slang, macOS 13.0+ arm64)
         run: |
@@ -259,7 +259,7 @@ jobs:
         if: steps.mp-cache.outputs.cache-hit == 'true'
         run: |
           sudo tar -xf /tmp/macports-opt-local.tar -C /
-          rm -f /tmp/macports-opt-local.tar
+          sudo rm -f /tmp/macports-opt-local.tar
           ls -la /opt/local/bin/port
 
       - name: Install MacPorts & build macOS 10.15+ dependencies (x86_64)
@@ -331,7 +331,7 @@ jobs:
 
       - name: Cleanup cache tarball (x86_64)
         if: steps.mp-cache.outputs.cache-hit != 'true'
-        run: rm -f /tmp/macports-opt-local.tar
+        run: sudo rm -f /tmp/macports-opt-local.tar
 
       - name: Configure, Build & Install darktable (Metal + Slang, macOS 10.15+ x86_64)
         run: |

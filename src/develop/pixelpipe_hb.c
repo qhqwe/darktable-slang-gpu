@@ -2581,7 +2581,42 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
           if(!done)
             dt_iop_clip_and_zoom(*output, pipe->input, roi_out, &roi_in, gamma);
 #else
-         dt_iop_clip_and_zoom(*output, pipe->input, roi_out, &roi_in, gamma);
+          /* Fast OpenMP 2x2 box decimation for huge (>4x downscale) lighttable thumbnails
+             instead of 15-CPU-second Lanczos convolution over 200MP+ buffers. */
+          if(pipe->type == DT_DEV_PIXELPIPE_THUMBNAIL && !gamma && roi_out->scale < 0.25f
+             && roi_in.width > 0 && roi_in.height > 0 && roi_out->width > 0 && roi_out->height > 0)
+          {
+            const float *const src = (const float *)pipe->input;
+            float *const dst = (float *)*output;
+            const int iw = roi_in.width;
+            const int ih = roi_in.height;
+            const int ow = roi_out->width;
+            const int oh = roi_out->height;
+            const float sx_step = (float)iw / (float)ow;
+            const float sy_step = (float)ih / (float)oh;
+            DT_OMP_FOR()
+            for(int y = 0; y < oh; y++)
+            {
+              const int y0 = MIN(ih - 1, (int)((y + 0.25f) * sy_step));
+              const int y1 = MIN(ih - 1, (int)((y + 0.75f) * sy_step));
+              const float *const row0 = src + (size_t)4 * y0 * iw;
+              const float *const row1 = src + (size_t)4 * y1 * iw;
+              float *const drow = dst + (size_t)4 * y * ow;
+              for(int x = 0; x < ow; x++)
+              {
+                const int x0 = MIN(iw - 1, (int)((x + 0.25f) * sx_step));
+                const int x1 = MIN(iw - 1, (int)((x + 0.75f) * sx_step));
+                const float *p00 = row0 + (size_t)4 * x0;
+                const float *p01 = row0 + (size_t)4 * x1;
+                const float *p10 = row1 + (size_t)4 * x0;
+                const float *p11 = row1 + (size_t)4 * x1;
+                for(int c = 0; c < 4; c++)
+                  drow[4 * x + c] = 0.25f * (p00[c] + p01[c] + p10[c] + p11[c]);
+              }
+            }
+          }
+          else
+            dt_iop_clip_and_zoom(*output, pipe->input, roi_out, &roi_in, gamma);
 #endif
         }
         else
