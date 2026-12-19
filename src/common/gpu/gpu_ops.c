@@ -820,10 +820,8 @@ dt_gpu_status_t dt_gpu_op_irdust(dt_gpu_ctx_t *ctx,
   st = dt_gpu_dispatch_2d(ctx, k_prep, w, h, 16, 16, &ubo, sizeof(ubo), b_prep, 2);
   if(st != DT_GPU_OK) goto cleanup;
 
-  /* 2. Multi-scale Gaussian blurs (tiny pre-denoise, medium Newton tracking, broad background) */
+  /* 2. Multi-scale Gaussian blurs (tiny pre-denoise, broad background) */
   st = dt_gpu_op_gaussian_blur_4c(ctx, feat, ir_tiny, ga, gb, params->sigma_tiny, cmin_any, cmax_any);
-  if(st != DT_GPU_OK) goto cleanup;
-  st = dt_gpu_op_gaussian_blur_4c(ctx, feat, bg_med, ga, gb, params->sigma_med, cmin_any, cmax_any);
   if(st != DT_GPU_OK) goto cleanup;
   st = dt_gpu_op_gaussian_blur_4c(ctx, feat, bg_broad, ga, gb, params->sigma_broad, cmin_any, cmax_any);
   if(st != DT_GPU_OK) goto cleanup;
@@ -848,14 +846,16 @@ dt_gpu_status_t dt_gpu_op_irdust(dt_gpu_ctx_t *ctx,
   st = dt_gpu_dispatch_2d(ctx, k_seed, w, h, 16, 16, &ubo, sizeof(ubo), b_seed, 3);
   if(st != DT_GPU_OK) goto cleanup;
 
-  /* 6. Connected 5x5 hysteresis propagation (2 ping-pong passes) */
+  /* 6. Connected 5x5 hysteresis propagation (4 ping-pong passes for long thin curved hairs) */
   const dt_gpu_binding_t b_h1[2] = { { 1, bg_med->buffer, 0 }, { 5, bg_broad->buffer, 0 } };
-  st = dt_gpu_dispatch_2d(ctx, k_hyst, w, h, 16, 16, &ubo, sizeof(ubo), b_h1, 2);
-  if(st != DT_GPU_OK) goto cleanup;
-
   const dt_gpu_binding_t b_h2[2] = { { 1, bg_broad->buffer, 0 }, { 5, bg_med->buffer, 0 } };
-  st = dt_gpu_dispatch_2d(ctx, k_hyst, w, h, 16, 16, &ubo, sizeof(ubo), b_h2, 2);
-  if(st != DT_GPU_OK) goto cleanup;
+  for(int hp = 0; hp < 2; hp++)
+  {
+    st = dt_gpu_dispatch_2d(ctx, k_hyst, w, h, 16, 16, &ubo, sizeof(ubo), b_h1, 2);
+    if(st != DT_GPU_OK) goto cleanup;
+    st = dt_gpu_dispatch_2d(ctx, k_hyst, w, h, 16, 16, &ubo, sizeof(ubo), b_h2, 2);
+    if(st != DT_GPU_OK) goto cleanup;
+  }
 
   /* 7. Separable soft morphological dilation (H then V) -> final mask in bg_med */
   ubo.dilate_axis = 0;

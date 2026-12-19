@@ -105,7 +105,14 @@ void irdust_prepare(uint3 tid : SV_DispatchThreadID)
   const float ir_shifted = sample_ir_bilinear(buf1, float(x) + p.shift_x, float(y) + p.shift_y, p.width, p.height);
 
   const float log_ir = log(max(ir_shifted, 1.0e-4f));
-  const float log_r  = log(max(pix.x, 1.0e-4f));
+  /* 5-tap cross PSF match on log(R) mirrors ~880nm IR optical/bilinear softening at sharp edges,
+     preventing 1-px crosstalk overshoot slits along high-contrast red edges */
+  const float lr_c = log(max(pix.x, 1.0e-4f));
+  const float lr_l = log(max(buf1[uint(y) * uint(p.width) + uint(max(x - 1, 0))].x, 1.0e-4f));
+  const float lr_r = log(max(buf1[uint(y) * uint(p.width) + uint(min(x + 1, p.width - 1))].x, 1.0e-4f));
+  const float lr_u = log(max(buf1[uint(max(y - 1, 0)) * uint(p.width) + uint(x)].x, 1.0e-4f));
+  const float lr_d = log(max(buf1[uint(min(y + 1, p.height - 1)) * uint(p.width) + uint(x)].x, 1.0e-4f));
+  const float log_r = 0.50f * lr_c + 0.125f * (lr_l + lr_r + lr_u + lr_d);
   const float log_ir_clean = log_ir - p.crosstalk_alpha * (log_r - p.log_r_ref);
   const float ir_vis = clamp(exp(log_ir_clean), 0.0f, 1.5f);
 
@@ -127,12 +134,12 @@ void irdust_newton_prep(uint3 tid : SV_DispatchThreadID)
   const float4 bg_med   = buf3[idx];
   const float4 bg_broad = buf4[idx];
 
-  /* Track medium-wavelength waves more closely as newton_weight increases */
-  const float l_bg = lerp(bg_broad.x, 0.55f * bg_broad.x + 0.45f * bg_med.x, 0.60f * p.newton_weight);
-  /* Coherent positive interference crest above broad background (Newton's rings oscillate +/- symmetrically) */
-  const float pos_crest = max(0.0f, ir_tiny.x - bg_broad.x);
-  /* Lightly denoised signal keeps 1-px dust sharp while suppressing random shot noise */
-  const float l_sig = 0.65f * feat.x + 0.35f * ir_tiny.x;
+  /* Use pure broad background so wide out-of-focus dust blobs never sink their own baseline */
+  const float l_bg = bg_broad.x;
+  /* Noise-deadzoned positive interference crest: ignores +/-1% scanner IR noise, catches Newton's rings */
+  const float pos_crest = max(0.0f, (ir_tiny.x - bg_broad.x) - 0.012f);
+  /* Keep 90% unblurred feat.x so 1-px thin curved hairs keep full optical-density dip */
+  const float l_sig = 0.90f * feat.x + 0.10f * ir_tiny.x;
   const float d_raw = max(0.0f, l_bg - l_sig);
 
   out1[idx] = float4(pos_crest, d_raw, feat.z, 0.0f);
@@ -151,7 +158,7 @@ void irdust_mask_seed(uint3 tid : SV_DispatchThreadID)
   const float4 nr_buf   = buf1[idx];
   const float4 ring_env = buf2[idx];
 
-  const float d_clean = max(0.0f, nr_buf.y - (3.6f * p.newton_weight) * ring_env.x);
+  const float d_clean = max(0.0f, nr_buf.y - (4.5f * p.newton_weight) * ring_env.x);
   const float m_core = smoothstep(p.thresh_high * 0.85f, p.thresh_high * 1.15f, d_clean);
   const float m_cand = smoothstep(p.thresh_low * 0.85f, max(p.thresh_high, p.thresh_low * 1.05f), d_clean);
 
@@ -445,7 +452,7 @@ void irdust_harmonic_smooth(uint3 tid : SV_DispatchThreadID)
   out1[idx] = float4(lerp(cur.xyz, sm, 0.65f * clipf(m)), cur.w);
 }
 
-/* 8. Final blend with synthesized film grain & clean w = 0.0 output */
+/* 8. Final blend with variance-preserving real film patch-grain transfer & clean w = 0.0 output */
 [shader("compute")]
 [numthreads(16, 16, 1)]
 void irdust_finalize(uint3 tid : SV_DispatchThreadID)
@@ -471,10 +478,74 @@ void irdust_finalize(uint3 tid : SV_DispatchThreadID)
   }
 
   float3 final_rep = rep.xyz;
-  if(p.grain_amount > 1.0e-3f && rep.w > 0.0f)
+  if(p.grain_amount > 1.0e-3f)
   {
-    float3 g = film_grain_3c(p.tile_x0 + x, p.tile_y0 + y);
-    final_rep = max(float3(0.0f), final_rep + g * (p.grain_amount * rep.w));
+    /* Sample real high-pass film grain (exact dye-cloud size, R/G/B grain color & scanner PSF)
+       from coherent clean donor offsets outside the defect, blended with L2 variance preservation */
+    const int D = max(14, min(p.max_steps + 4, 48));
+    const int ox_arr[8] = {  D, -D,  0,  0,  D, -D,  D, -D };
+    const int oy_arr[8] = {  0,  0,  D, -D,  D, -D, -D,  D };
+    const float inv_color_tol = 1.0f / (0.045f * (dot(rep.xyz, rep.xyz) + 2.0e-3f));
+
+    float3 sum_grain = float3(0.0f);
+    float sum_w2 = 0.0f;
+    float sum_w  = 0.0f;
+
+    for(int k = 0; k < 8; k++)
+    {
+      const int sx = x + ox_arr[k];
+      const int sy = y + oy_arr[k];
+      if(sx < 4 || sy < 4 || sx >= p.width - 4 || sy >= p.height - 4) continue;
+
+      const uint sidx = uint(sy) * uint(p.width) + uint(sx);
+      if(buf3[sidx].x > 0.05f) continue;
+
+      /* Verify donor 5x5 neighborhood is also defect-free and compute 9x9 strided local mean
+         so chunky 3-5 px 6400-dpi film dye clouds stay 100% intact in the high-pass residual */
+      float3 mean_rgb = float3(0.0f);
+      float m_cnt = 0.0f;
+      bool clean_patch = true;
+      for(int dy = -4; dy <= 4; dy += 2)
+      {
+        for(int dx = -4; dx <= 4; dx += 2)
+        {
+          const uint nidx = uint(sy + dy) * uint(p.width) + uint(sx + dx);
+          if(buf3[nidx].x > 0.10f)
+          {
+            clean_patch = false;
+            break;
+          }
+          mean_rgb += buf2[nidx].xyz;
+          m_cnt += 1.0f;
+        }
+        if(!clean_patch) break;
+      }
+      if(!clean_patch || m_cnt < 1.0f) continue;
+
+      mean_rgb /= m_cnt;
+      const float3 donor_rgb = buf2[sidx].xyz;
+      const float3 real_grain = donor_rgb - mean_rgb;
+      const float3 cdiff = mean_rgb - rep.xyz;
+      /* Prefer donor patches with matching local brightness/color (e.g. sky->sky, shadow->shadow) */
+      const float w = exp(-dot(cdiff, cdiff) * inv_color_tol) + 1.0e-3f;
+
+      sum_grain += w * real_grain;
+      sum_w     += w;
+      sum_w2    += w * w;
+    }
+
+    if(sum_w > 1.0e-4f && sum_w2 > 1.0e-8f)
+    {
+      /* L2 normalization (1 / sqrt(sum w^2)) preserves exact native film grain RMS! */
+      const float3 transferred_grain = sum_grain / sqrt(sum_w2);
+      final_rep = max(float3(0.0f), final_rep + transferred_grain * p.grain_amount);
+    }
+    else if(rep.w > 0.0f)
+    {
+      /* Fallback if near border and all 8 donor patches hit defects */
+      const float3 g = film_grain_3c(p.tile_x0 + x, p.tile_y0 + y);
+      final_rep = max(float3(0.0f), final_rep + g * (p.grain_amount * rep.w));
+    }
   }
 
   out1[idx] = float4(lerp(orig_rgb, final_rep, m), 0.0f);

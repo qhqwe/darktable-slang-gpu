@@ -72,13 +72,13 @@ typedef struct dt_iop_irdust_params_t
 {
   float sensitivity;        // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 55.0 $DESCRIPTION: "detection sensitivity"
   float mask_expand;        // $MIN: 0.0 $MAX: 6.0   $DEFAULT: 1.5  $DESCRIPTION: "edge expansion"
-  float max_radius;         // $MIN: 2.0 $MAX: 32.0  $DEFAULT: 12.0 $DESCRIPTION: "maximum defect size"
+  float max_radius;         // $MIN: 2.0 $MAX: 48.0  $DEFAULT: 16.0 $DESCRIPTION: "maximum defect size"
   float newton_suppression; // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 50.0 $DESCRIPTION: "anti-Newton's rings"
   float shift_x;            // $MIN: -8.0 $MAX: 8.0  $DEFAULT: 0.0  $DESCRIPTION: "IR horizontal offset (X)"
   float shift_y;            // $MIN: -8.0 $MAX: 8.0  $DEFAULT: 0.0  $DESCRIPTION: "IR vertical offset (Y)"
   gboolean auto_crosstalk;  // $DEFAULT: TRUE $DESCRIPTION: "automatic red-leakage compensation"
   float crosstalk;          // $MIN: -100.0 $MAX: 100.0 $DEFAULT: 0.0 $DESCRIPTION: "red-leakage fine tune"
-  float grain_restore;      // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 35.0 $DESCRIPTION: "film grain restoration"
+  float grain_restore;      // $MIN: 0.0 $MAX: 150.0 $DEFAULT: 85.0 $DESCRIPTION: "film grain restoration"
 } dt_iop_irdust_params_t;
 
 typedef dt_iop_irdust_params_t dt_iop_irdust_data_t;
@@ -245,12 +245,12 @@ static void _irdust_compute_spatial_cfg(const dt_iop_irdust_data_t *const d,
   out_cfg->expand_radius = (d->mask_expand > 0.05f) ? fmaxf(d->mask_expand * roi_scale, 0.35f) : 0.0f;
 
   const float max_rad_roi = fmaxf(d->max_radius * roi_scale, 2.5f);
-  out_cfg->max_steps = CLAMP((int32_t)ceilf(max_rad_roi * 1.6f + out_cfg->expand_radius + 2.0f), 4, 64);
+  out_cfg->max_steps = CLAMP((int32_t)ceilf(max_rad_roi * 1.75f + out_cfg->expand_radius + 2.0f), 4, 80);
 
-  out_cfg->sigma_tiny  = fmaxf(0.65f * roi_scale, 0.45f);
-  out_cfg->sigma_broad = CLAMP(max_rad_roi * 1.85f, 3.5f, 48.0f);
-  out_cfg->sigma_med   = CLAMP(out_cfg->sigma_broad * 0.38f, 1.6f, 18.0f);
-  out_cfg->sigma_ring  = CLAMP(out_cfg->sigma_broad * 1.35f, 4.5f, 60.0f);
+  out_cfg->sigma_tiny  = fmaxf(0.60f * roi_scale, 0.45f);
+  out_cfg->sigma_broad = CLAMP(max_rad_roi * 2.50f, 4.0f, 64.0f);
+  out_cfg->sigma_med   = CLAMP(out_cfg->sigma_broad * 0.38f, 1.6f, 20.0f);
+  out_cfg->sigma_ring  = CLAMP(out_cfg->sigma_broad * 1.25f, 5.0f, 64.0f);
 
   const float sens = CLAMP(d->sensitivity * 0.01f, 0.0f, 1.0f);
   if(sens <= 1.0e-3f)
@@ -260,12 +260,13 @@ static void _irdust_compute_spatial_cfg(const dt_iop_irdust_data_t *const d,
   }
   else
   {
-    out_cfg->thresh_high = 0.020f * powf(22.0f, 1.0f - sens);
-    out_cfg->thresh_low  = out_cfg->thresh_high * 0.52f;
+    /* Calibrated to scanner IR noise floor (~1.0%): 55% default catches ~3.0% thin curved hairs & soft out-of-focus halos */
+    out_cfg->thresh_high = 0.0085f * powf(18.0f, 1.0f - sens);
+    out_cfg->thresh_low  = out_cfg->thresh_high * 0.36f;
   }
 
   out_cfg->newton_weight = CLAMP(d->newton_suppression * 0.01f, 0.0f, 1.0f);
-  out_cfg->grain_amount  = CLAMP(d->grain_restore * 0.01f, 0.0f, 1.0f);
+  out_cfg->grain_amount  = CLAMP(d->grain_restore * 0.01f, 0.0f, 1.5f);
   out_cfg->log_r_ref     = -1.2f;
   out_cfg->crosstalk_alpha = CLAMP(d->crosstalk * 0.004f, -0.50f, 0.65f);
 
@@ -621,7 +622,12 @@ void process(dt_iop_module_t *self,
       const size_t idx = ((size_t)y * (size_t)width + (size_t)x) * 4;
       const float ir_shifted = _irdust_sample_ir_bilinear(in, (float)x + cfg.shift_x, (float)y + cfg.shift_y, width, height);
       const float log_ir = logf(fmaxf(ir_shifted, 1.0e-4f));
-      const float log_r  = logf(fmaxf(in[idx + 0], 1.0e-4f));
+      const float lr_c = logf(fmaxf(in[idx + 0], 1.0e-4f));
+      const float lr_l = logf(fmaxf(in[((size_t)y * (size_t)width + (size_t)MAX(x - 1, 0)) * 4 + 0], 1.0e-4f));
+      const float lr_r = logf(fmaxf(in[((size_t)y * (size_t)width + (size_t)MIN(x + 1, width - 1)) * 4 + 0], 1.0e-4f));
+      const float lr_u = logf(fmaxf(in[((size_t)MAX(y - 1, 0) * (size_t)width + (size_t)x) * 4 + 0], 1.0e-4f));
+      const float lr_d = logf(fmaxf(in[((size_t)MIN(y + 1, height - 1) * (size_t)width + (size_t)x) * 4 + 0], 1.0e-4f));
+      const float log_r = 0.50f * lr_c + 0.125f * (lr_l + lr_r + lr_u + lr_d);
       const float log_ir_clean = log_ir - cfg.crosstalk_alpha * (log_r - cfg.log_r_ref);
       const float ir_vis = CLAMP(expf(log_ir_clean), 0.0f, 1.5f);
 
@@ -632,30 +638,25 @@ void process(dt_iop_module_t *self,
     }
   }
 
-  /* 2. Multi-scale Gaussian blurs */
+  /* 2. Multi-scale Gaussian blurs (tiny pre-denoise, broad background) */
   const dt_aligned_pixel_t cmax_any = { 1.0e9f, 1.0e9f, 1.0e9f, 1.0e9f };
   const dt_aligned_pixel_t cmin_any = { -1.0e9f, -1.0e9f, -1.0e9f, -1.0e9f };
   const dt_aligned_pixel_t cmin_pos = { 0.0f, 0.0f, 0.0f, 0.0f };
 
   dt_gaussian_t *g_tiny  = dt_gaussian_init(width, height, 4, cmax_any, cmin_any, cfg.sigma_tiny, DT_IOP_GAUSSIAN_ZERO);
-  dt_gaussian_t *g_med   = dt_gaussian_init(width, height, 4, cmax_any, cmin_any, cfg.sigma_med, DT_IOP_GAUSSIAN_ZERO);
   dt_gaussian_t *g_broad = dt_gaussian_init(width, height, 4, cmax_any, cmin_any, cfg.sigma_broad, DT_IOP_GAUSSIAN_ZERO);
   if(g_tiny)  { dt_gaussian_blur_4c(g_tiny, feat, ir_tiny);   dt_gaussian_free(g_tiny); }
   else memcpy(ir_tiny, feat, npixels * 4 * sizeof(float));
-  if(g_med)   { dt_gaussian_blur_4c(g_med, feat, bg_med);     dt_gaussian_free(g_med); }
-  else memcpy(bg_med, feat, npixels * 4 * sizeof(float));
   if(g_broad) { dt_gaussian_blur_4c(g_broad, feat, bg_broad); dt_gaussian_free(g_broad); }
   else memcpy(bg_broad, feat, npixels * 4 * sizeof(float));
 
   /* 3. Positive interference crest & raw dust optical-density dip -> ir_tiny (reused as nr_buf) */
-  const float nw_blend = 0.60f * cfg.newton_weight;
   DT_OMP_FOR()
   for(size_t k = 0; k < npixels * 4; k += 4)
   {
-    const float med_mix = 0.55f * bg_broad[k + 0] + 0.45f * bg_med[k + 0];
-    const float l_bg = bg_broad[k + 0] + (med_mix - bg_broad[k + 0]) * nw_blend;
-    const float pos_crest = fmaxf(0.0f, ir_tiny[k + 0] - bg_broad[k + 0]);
-    const float l_sig = 0.65f * feat[k + 0] + 0.35f * ir_tiny[k + 0];
+    const float l_bg = bg_broad[k + 0];
+    const float pos_crest = fmaxf(0.0f, (ir_tiny[k + 0] - bg_broad[k + 0]) - 0.012f);
+    const float l_sig = 0.90f * feat[k + 0] + 0.10f * ir_tiny[k + 0];
     const float d_raw = fmaxf(0.0f, l_bg - l_sig);
 
     ir_tiny[k + 0] = pos_crest;
@@ -670,7 +671,7 @@ void process(dt_iop_module_t *self,
   else memcpy(feat, ir_tiny, npixels * 4 * sizeof(float));
 
   /* 5. Cancel symmetric Newton's ring troughs & seed core/candidate hysteresis masks -> bg_med */
-  const float nr_gain = 3.6f * cfg.newton_weight;
+  const float nr_gain = 4.5f * cfg.newton_weight;
   const float hi_lo = cfg.thresh_high * 0.85f;
   const float hi_hi = cfg.thresh_high * 1.15f;
   const float lo_lo = cfg.thresh_low * 0.85f;
@@ -686,9 +687,12 @@ void process(dt_iop_module_t *self,
     bg_med[k + 3] = d_clean;
   }
 
-  /* 6. Connected 5x5 hysteresis propagation (2 ping-pong passes) */
-  _irdust_cpu_hysteresis_pass(bg_med, bg_broad, width, height);
-  _irdust_cpu_hysteresis_pass(bg_broad, bg_med, width, height);
+  /* 6. Connected 5x5 hysteresis propagation (4 ping-pong passes for long thin curved hairs) */
+  for(int hp = 0; hp < 2; hp++)
+  {
+    _irdust_cpu_hysteresis_pass(bg_med, bg_broad, width, height);
+    _irdust_cpu_hysteresis_pass(bg_broad, bg_med, width, height);
+  }
 
   /* 7. Separable soft morphological dilation (H then V) -> final mask in bg_med */
   _irdust_cpu_dilate_pass(bg_med, bg_broad, width, height, cfg.expand_radius, 0);
@@ -884,9 +888,13 @@ void process(dt_iop_module_t *self,
     _irdust_cpu_harmonic_smooth(feat, bg_med, bg_broad, width, height);
   }
 
-  /* 10. Final film grain synthesis & blend -> out (w = 0.0f) */
+  /* 10. Final variance-preserving real film patch-grain transfer & blend -> out (w = 0.0f) */
   const int gx0 = roi_in->x;
   const int gy0 = roi_in->y;
+  const int grain_D = MAX(14, MIN(cfg.max_steps + 4, 48));
+  const int grain_ox[8] = {  grain_D, -grain_D,        0,        0,  grain_D, -grain_D,  grain_D, -grain_D };
+  const int grain_oy[8] = {        0,        0,  grain_D, -grain_D,  grain_D, -grain_D, -grain_D,  grain_D };
+
   DT_OMP_FOR(collapse(2))
   for(int y = 0; y < height; y++)
   {
@@ -917,14 +925,72 @@ void process(dt_iop_module_t *self,
       float rb = bg_broad[idx + 2];
       const float g_rms = bg_broad[idx + 3];
 
-      if(cfg.grain_amount > 1.0e-3f && g_rms > 0.0f)
+      if(cfg.grain_amount > 1.0e-3f)
       {
-        float gr[3];
-        _irdust_film_grain_3c(gx0 + x, gy0 + y, gr);
-        const float amp = cfg.grain_amount * g_rms;
-        rr = fmaxf(0.0f, rr + gr[0] * amp);
-        rg = fmaxf(0.0f, rg + gr[1] * amp);
-        rb = fmaxf(0.0f, rb + gr[2] * amp);
+        const float inv_color_tol = 1.0f / (0.045f * (rr * rr + rg * rg + rb * rb + 2.0e-3f));
+        float sum_gr = 0.0f, sum_gg = 0.0f, sum_gb = 0.0f;
+        float sum_w = 0.0f, sum_w2 = 0.0f;
+
+        for(int k = 0; k < 8; k++)
+        {
+          const int sx = x + grain_ox[k];
+          const int sy = y + grain_oy[k];
+          if(sx < 4 || sy < 4 || sx >= width - 4 || sy >= height - 4) continue;
+
+          const size_t sidx = ((size_t)sy * (size_t)width + (size_t)sx) * 4;
+          if(bg_med[sidx + 0] > 0.05f) continue;
+
+          float mr = 0.0f, mg = 0.0f, mb = 0.0f, mcnt = 0.0f;
+          gboolean clean_patch = TRUE;
+          for(int dy = -4; dy <= 4; dy += 2)
+          {
+            for(int dx = -4; dx <= 4; dx += 2)
+            {
+              const size_t nidx = ((size_t)(sy + dy) * (size_t)width + (size_t)(sx + dx)) * 4;
+              if(bg_med[nidx + 0] > 0.10f)
+              {
+                clean_patch = FALSE;
+                break;
+              }
+              mr += in[nidx + 0];
+              mg += in[nidx + 1];
+              mb += in[nidx + 2];
+              mcnt += 1.0f;
+            }
+            if(!clean_patch) break;
+          }
+          if(!clean_patch || mcnt < 1.0f) continue;
+
+          mr /= mcnt; mg /= mcnt; mb /= mcnt;
+          const float gr_r = in[sidx + 0] - mr;
+          const float gr_g = in[sidx + 1] - mg;
+          const float gr_b = in[sidx + 2] - mb;
+          const float cdr = mr - rr, cdg = mg - rg, cdb = mb - rb;
+          const float w = expf(-(cdr * cdr + cdg * cdg + cdb * cdb) * inv_color_tol) + 1.0e-3f;
+
+          sum_gr += w * gr_r;
+          sum_gg += w * gr_g;
+          sum_gb += w * gr_b;
+          sum_w  += w;
+          sum_w2 += w * w;
+        }
+
+        if(sum_w > 1.0e-4f && sum_w2 > 1.0e-8f)
+        {
+          const float inv_l2 = cfg.grain_amount / sqrtf(sum_w2);
+          rr = fmaxf(0.0f, rr + sum_gr * inv_l2);
+          rg = fmaxf(0.0f, rg + sum_gg * inv_l2);
+          rb = fmaxf(0.0f, rb + sum_gb * inv_l2);
+        }
+        else if(g_rms > 0.0f)
+        {
+          float gr[3];
+          _irdust_film_grain_3c(gx0 + x, gy0 + y, gr);
+          const float amp = cfg.grain_amount * g_rms;
+          rr = fmaxf(0.0f, rr + gr[0] * amp);
+          rg = fmaxf(0.0f, rg + gr[1] * amp);
+          rb = fmaxf(0.0f, rb + gr[2] * amp);
+        }
       }
 
       out[idx + 0] = in[idx + 0] + (rr - in[idx + 0]) * m;
@@ -1078,13 +1144,13 @@ void init_presets(dt_iop_module_so_t *self)
       &(dt_iop_irdust_params_t){
         .sensitivity        = 55.0f,
         .mask_expand        = 1.5f,
-        .max_radius         = 12.0f,
+        .max_radius         = 16.0f,
         .newton_suppression = 35.0f,
         .shift_x            = 0.0f,
         .shift_y            = 0.0f,
         .auto_crosstalk     = TRUE,
         .crosstalk          = 0.0f,
-        .grain_restore      = 35.0f,
+        .grain_restore      = 85.0f,
       },
       sizeof(dt_iop_irdust_params_t), TRUE, DEVELOP_BLEND_CS_NONE);
 
@@ -1093,13 +1159,13 @@ void init_presets(dt_iop_module_so_t *self)
       &(dt_iop_irdust_params_t){
         .sensitivity        = 52.0f,
         .mask_expand        = 1.5f,
-        .max_radius         = 12.0f,
+        .max_radius         = 16.0f,
         .newton_suppression = 85.0f,
         .shift_x            = 0.0f,
         .shift_y            = 0.0f,
         .auto_crosstalk     = TRUE,
         .crosstalk          = 0.0f,
-        .grain_restore      = 35.0f,
+        .grain_restore      = 85.0f,
       },
       sizeof(dt_iop_irdust_params_t), TRUE, DEVELOP_BLEND_CS_NONE);
 
@@ -1108,13 +1174,13 @@ void init_presets(dt_iop_module_so_t *self)
       &(dt_iop_irdust_params_t){
         .sensitivity        = 74.0f,
         .mask_expand        = 1.8f,
-        .max_radius         = 16.0f,
+        .max_radius         = 22.0f,
         .newton_suppression = 50.0f,
         .shift_x            = 0.0f,
         .shift_y            = 0.0f,
         .auto_crosstalk     = TRUE,
         .crosstalk          = 0.0f,
-        .grain_restore      = 45.0f,
+        .grain_restore      = 95.0f,
       },
       sizeof(dt_iop_irdust_params_t), TRUE, DEVELOP_BLEND_CS_NONE);
 
@@ -1129,7 +1195,7 @@ void init_presets(dt_iop_module_so_t *self)
         .shift_y            = 0.0f,
         .auto_crosstalk     = TRUE,
         .crosstalk          = 20.0f,
-        .grain_restore      = 35.0f,
+        .grain_restore      = 85.0f,
       },
       sizeof(dt_iop_irdust_params_t), TRUE, DEVELOP_BLEND_CS_NONE);
 
@@ -1265,7 +1331,7 @@ void gui_init(dt_iop_module_t *self)
   g->max_radius = dt_bauhaus_slider_from_params(self, "max_radius");
   dt_bauhaus_slider_set_format(g->max_radius, _(" px"));
   dt_bauhaus_slider_set_digits(g->max_radius, 1);
-  dt_bauhaus_slider_set_soft_range(g->max_radius, 3.0f, 24.0f);
+  dt_bauhaus_slider_set_soft_range(g->max_radius, 4.0f, 32.0f);
   gtk_widget_set_tooltip_text(
       g->max_radius,
       _("maximum expected dust radius or scratch width in scanner pixels.\n"
