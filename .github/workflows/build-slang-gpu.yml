@@ -149,6 +149,7 @@ jobs:
       - name: Configure, Build & Install darktable (Metal + Slang, macOS 13.0+ arm64)
         run: |
           export PATH="/opt/local/bin:/opt/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin"
+          export PKG_CONFIG_LIBDIR="/opt/local/lib/pkgconfig:/opt/local/share/pkgconfig"
           export PKG_CONFIG_PATH="/opt/local/lib/pkgconfig:/opt/local/share/pkgconfig"
           cmake -S "${SRC_DIR}" -B "${BUILD_DIR}" -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
@@ -156,6 +157,7 @@ jobs:
             -DCMAKE_INSTALL_PREFIX="${INSTALL_PREFIX}" \
             -DCMAKE_PREFIX_PATH="/opt/local" \
             -DCMAKE_IGNORE_PREFIX_PATH="/opt/homebrew;/usr/local" \
+            -DCMAKE_DISABLE_FIND_PACKAGE_P11Kit=ON \
             -DOpenMP_C_FLAGS="-Xpreprocessor -fopenmp -I/opt/local/include/libomp" \
             -DOpenMP_CXX_FLAGS="-Xpreprocessor -fopenmp -I/opt/local/include/libomp" \
             -DOpenMP_C_LIB_NAMES="omp" \
@@ -336,6 +338,7 @@ jobs:
       - name: Configure, Build & Install darktable (Metal + Slang, macOS 10.15+ x86_64)
         run: |
           export PATH="/opt/local/bin:/opt/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin"
+          export PKG_CONFIG_LIBDIR="/opt/local/lib/pkgconfig:/opt/local/share/pkgconfig"
           export PKG_CONFIG_PATH="/opt/local/lib/pkgconfig:/opt/local/share/pkgconfig"
           cmake -S "${SRC_DIR}" -B "${BUILD_DIR}" -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
@@ -343,6 +346,7 @@ jobs:
             -DCMAKE_INSTALL_PREFIX="${INSTALL_PREFIX}" \
             -DCMAKE_PREFIX_PATH="/opt/local" \
             -DCMAKE_IGNORE_PREFIX_PATH="/opt/homebrew;/usr/local" \
+            -DCMAKE_DISABLE_FIND_PACKAGE_P11Kit=ON \
             -DOpenMP_C_FLAGS="-Xpreprocessor -fopenmp -I/opt/local/include/libomp" \
             -DOpenMP_CXX_FLAGS="-Xpreprocessor -fopenmp -I/opt/local/include/libomp" \
             -DOpenMP_C_LIB_NAMES="omp" \
