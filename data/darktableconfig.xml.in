@@ -1870,6 +1870,14 @@
     <longdescription>file naming pattern used for a import session</longdescription>
   </dtconfig>
 
+  <dtconfig prefs="import" section="session">
+    <name>import/open_single_in_darkroom</name>
+    <type>bool</type>
+    <default>false</default>
+    <shortdescription>open single imported image directly in darkroom</shortdescription>
+    <longdescription>when disabled (default), importing a single image stays in lighttable just like importing multiple images, so you can apply styles or tags before entering darkroom.</longdescription>
+  </dtconfig>
+
   <dtconfig>
     <name>plugins/lighttable/layout</name>
     <type>int</type>

@@ -14,6 +14,14 @@ FILE(COPY ${THEME_FILES} DESTINATION "${DARKTABLE_DATADIR}/themes")
 install(FILES ${THEME_FILES} DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/darktable/themes COMPONENT DTApplication)
 
 #
+# Built-in scanner and film ICC color profiles (in/ and out/):
+#
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/color")
+  FILE(COPY color DESTINATION "${DARKTABLE_DATADIR}")
+  install(DIRECTORY "color" DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/darktable COMPONENT DTApplication)
+endif()
+
+#
 # web gallery export support files:
 #
 FILE(GLOB WEB_FILES "style/*")

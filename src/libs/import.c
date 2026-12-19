@@ -2286,7 +2286,8 @@ static void _import_from_dialog_run(dt_lib_module_t* self)
         if(unique && dt_is_valid_imgid(imgid))
         {
           dt_control_set_mouse_over_id(imgid);
-          dt_ctl_switch_mode_to("darkroom");
+          if(dt_conf_get_bool("import/open_single_in_darkroom"))
+            dt_ctl_switch_mode_to("darkroom");
         }
       }
     }

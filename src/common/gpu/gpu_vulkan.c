@@ -392,13 +392,26 @@ static void *_vk_init(const char *shader_dir, dt_gpu_device_info_t *out_info)
     VkQueueFamilyProperties *qfs = (VkQueueFamilyProperties *)calloc(qf_count, sizeof(VkQueueFamilyProperties));
     v->fn.vkGetPhysicalDeviceQueueFamilyProperties(devs[i], &qf_count, qfs);
 
+    /* Prefer a dedicated Compute-only queue family so heavy image compute
+       never contends with Windows DWM / GTK3 UI rendering on the graphics queue. */
     uint32_t compute_qf = UINT32_MAX;
     for(uint32_t q = 0; q < qf_count; q++)
     {
-      if(qfs[q].queueFlags & VK_QUEUE_COMPUTE_BIT)
+      if((qfs[q].queueFlags & VK_QUEUE_COMPUTE_BIT) && !(qfs[q].queueFlags & VK_QUEUE_GRAPHICS_BIT))
       {
         compute_qf = q;
         break;
+      }
+    }
+    if(compute_qf == UINT32_MAX)
+    {
+      for(uint32_t q = 0; q < qf_count; q++)
+      {
+        if(qfs[q].queueFlags & VK_QUEUE_COMPUTE_BIT)
+        {
+          compute_qf = q;
+          break;
+        }
       }
     }
     free(qfs);
@@ -801,7 +814,23 @@ static dt_gpu_status_t _vk_buffer_download(void *backend_ctx,
 
 static uint8_t *_read_file_bytes(const char *path, size_t *out_size)
 {
-  FILE *f = fopen(path, "rb");
+  FILE *f = NULL;
+#ifdef _WIN32
+  int wlen = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
+  if(wlen > 0)
+  {
+    wchar_t *wpath = (wchar_t *)malloc((size_t)wlen * sizeof(wchar_t));
+    if(wpath)
+    {
+      MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, wlen);
+      f = _wfopen(wpath, L"rb");
+      free(wpath);
+    }
+  }
+  if(!f) f = fopen(path, "rb");
+#else
+  f = fopen(path, "rb");
+#endif
   if(!f) return NULL;
   fseek(f, 0, SEEK_END);
   long sz = ftell(f);
@@ -868,8 +897,15 @@ static void *_vk_kernel_load(void *backend_ctx,
   VkPipeline pipe = VK_NULL_HANDLE;
   if(v->fn.vkCreateComputePipelines(v->device, VK_NULL_HANDLE, 1, &cpci, NULL, &pipe) != VK_SUCCESS)
   {
-    v->fn.vkDestroyShaderModule(v->device, mod, NULL);
-    return NULL;
+    /* Defensive fallback for SPIR-V modules compiled with default "main" entry point */
+    cpci.stage.pName = "main";
+    if(v->fn.vkCreateComputePipelines(v->device, VK_NULL_HANDLE, 1, &cpci, NULL, &pipe) != VK_SUCCESS)
+    {
+      fprintf(stderr, "[dt_gpu/vulkan] vkCreateComputePipelines failed for %s::%s\n",
+              shader_name, entry_name);
+      v->fn.vkDestroyShaderModule(v->device, mod, NULL);
+      return NULL;
+    }
   }
 
   dt_vk_kernel_t *k = (dt_vk_kernel_t *)calloc(1, sizeof(dt_vk_kernel_t));

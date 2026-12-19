@@ -104,7 +104,8 @@ void dt_gpu_shutdown(dt_gpu_ctx_t *ctx)
     {
       if(ctx->kernel_cache[i])
       {
-        ctx->vtable->kernel_free(ctx->backend_ctx, ctx->kernel_cache[i]->impl);
+        if(ctx->kernel_cache[i]->impl)
+          ctx->vtable->kernel_free(ctx->backend_ctx, ctx->kernel_cache[i]->impl);
         free(ctx->kernel_cache[i]);
       }
     }
@@ -347,18 +348,19 @@ dt_gpu_kernel_t *dt_gpu_kernel_load(dt_gpu_ctx_t *ctx,
   {
     dt_gpu_kernel_t *k = ctx->kernel_cache[i];
     if(k && strcmp(k->shader_name, shader_name) == 0 && strcmp(k->entry_name, entry_name) == 0)
-      return k;
+      return k->impl ? k : NULL;
   }
 
   if(ctx->kernel_count >= DT_GPU_KERNEL_CACHE_CAP) return NULL;
 
   void *impl = ctx->vtable->kernel_load(ctx->backend_ctx, ctx->shader_dir, shader_name, entry_name);
-  if(!impl) return NULL;
 
+  /* Cache both successes AND failures (impl == NULL) so missing/unsupported shaders
+     never re-hit the filesystem or Vulkan/Metal driver on every subsequent frame. */
   dt_gpu_kernel_t *k = (dt_gpu_kernel_t *)calloc(1, sizeof(dt_gpu_kernel_t));
   if(!k)
   {
-    ctx->vtable->kernel_free(ctx->backend_ctx, impl);
+    if(impl) ctx->vtable->kernel_free(ctx->backend_ctx, impl);
     return NULL;
   }
   k->impl = impl;
@@ -366,7 +368,7 @@ dt_gpu_kernel_t *dt_gpu_kernel_load(dt_gpu_ctx_t *ctx,
   snprintf(k->entry_name, sizeof(k->entry_name), "%s", entry_name);
 
   ctx->kernel_cache[ctx->kernel_count++] = k;
-  return k;
+  return impl ? k : NULL;
 }
 
 dt_gpu_status_t dt_gpu_begin_batch(dt_gpu_ctx_t *ctx)

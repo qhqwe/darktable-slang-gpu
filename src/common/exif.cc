@@ -4921,6 +4921,28 @@ static gboolean _image_altered_deprecated(const dt_imgid_t imgid)
   return altered;
 }
 
+// Read a UTF-8 file path into an std::string using dt_read_file (g_fopen / UTF-16 on Windows),
+// avoiding Exiv2 0.28 ANSI/GBK path failures on Chinese Windows locales.
+static bool _read_xmp_file_utf8(const char *filename, std::string &out_packet)
+{
+  size_t len = 0;
+  char *content = dt_read_file(filename, &len);
+  if(!content) return false;
+  const char *start = content;
+  size_t actual_len = len;
+  if(actual_len >= 3
+     && (unsigned char)start[0] == 0xEF
+     && (unsigned char)start[1] == 0xBB
+     && (unsigned char)start[2] == 0xBF)
+  {
+    start += 3;
+    actual_len -= 3;
+  }
+  out_packet.assign(start, actual_len);
+  free(content);
+  return true;
+}
+
 // Need a write lock on *img (non-const) to write stars (and soon color labels).
 gboolean dt_exif_xmp_read(dt_image_t *img,
                           const char *filename,
@@ -4936,11 +4958,21 @@ gboolean dt_exif_xmp_read(dt_image_t *img,
   if(c >= filename && !strcmp(c, ".pfm")) return TRUE;
   try
   {
-    // Read XMP sidecar
-    std::unique_ptr<Exiv2::Image> image(Exiv2::ImageFactory::open(WIDEN(filename)));
-    assert(image.get() != 0);
-    read_metadata_threadsafe(image);
-    Exiv2::XmpData &xmpData = image->xmpData();
+    // Read XMP sidecar via GLib UTF-16-safe dt_read_file() instead of Exiv2::ImageFactory::open()
+    // so non-ASCII / Chinese file paths on Windows (Exiv2 0.28 without EXV_UNICODE_PATH) always succeed.
+    std::string xmpPacket;
+    if(!_read_xmp_file_utf8(filename, xmpPacket))
+      return TRUE;
+
+    Exiv2::XmpData xmpData;
+    {
+      Lock lock;
+      if(Exiv2::XmpParser::decode(xmpData, xmpPacket) != 0)
+      {
+        dt_print(DT_DEBUG_IMAGEIO, "[dt_exif_xmp_read] failed to parse XMP file '%s'", filename);
+        return TRUE;
+      }
+    }
 
     sqlite3_stmt *stmt;
 
@@ -4958,7 +4990,7 @@ gboolean dt_exif_xmp_read(dt_image_t *img,
     {
       // Otherwise we ignore title, description, ... from non-dt XMP files :(
       const size_t ns_pos =
-        image->xmpPacket().find("xmlns:darktable=\"http://darktable.sf.net/\"");
+        xmpPacket.find("xmlns:darktable=\"http://darktable.sf.net/\"");
       const bool is_a_dt_xmp = (ns_pos != std::string::npos);
       _exif_decode_xmp_data(img, xmpData, is_a_dt_xmp ? xmp_version : -1, false);
     }
@@ -5098,7 +5130,6 @@ gboolean dt_exif_xmp_read(dt_image_t *img,
 
     if(xmp_version < 2)
     {
-      std::string &xmpPacket = image->xmpPacket();
       history_entries = _read_history_v1(xmpPacket, filename, 0);
       if(!history_entries) // didn't work? try super old version with rdf:Bag
         history_entries = _read_history_v1(xmpPacket, filename, 1);
@@ -6314,18 +6345,15 @@ char *dt_exif_xmp_read_string(const dt_imgid_t imgid)
       Exiv2::XmpData sidecarXmpData;
       std::string xmpPacket;
 
-      Exiv2::DataBuf buf = Exiv2::readFile(WIDEN(input_filename));
-#if EXIV2_TEST_VERSION(0,28,0)
-      xmpPacket.assign(buf.c_str(), buf.size());
-#else
-      xmpPacket.assign(reinterpret_cast<char *>(buf.pData_), buf.size_);
-#endif
-      Exiv2::XmpParser::decode(sidecarXmpData, xmpPacket);
+      if(_read_xmp_file_utf8(input_filename, xmpPacket))
+      {
+        Exiv2::XmpParser::decode(sidecarXmpData, xmpPacket);
 
-      for(Exiv2::XmpData::const_iterator it = sidecarXmpData.begin();
-          it != sidecarXmpData.end();
-          ++it)
-        xmpData.add(*it);
+        for(Exiv2::XmpData::const_iterator it = sidecarXmpData.begin();
+            it != sidecarXmpData.end();
+            ++it)
+          xmpData.add(*it);
+      }
     }
 
     _remove_known_keys(xmpData); // is this needed?
@@ -6682,18 +6710,15 @@ gboolean dt_exif_xmp_attach_export(const dt_imgid_t imgid,
       Exiv2::XmpData sidecarXmpData;
       std::string xmpPacket;
 
-      Exiv2::DataBuf buf = Exiv2::readFile(WIDEN(input_filename));
-#if EXIV2_TEST_VERSION(0,28,0)
-      xmpPacket.assign(buf.c_str(), buf.size());
-#else
-      xmpPacket.assign(reinterpret_cast<char *>(buf.pData_), buf.size_);
-#endif
-      Exiv2::XmpParser::decode(sidecarXmpData, xmpPacket);
+      if(_read_xmp_file_utf8(input_filename, xmpPacket))
+      {
+        Exiv2::XmpParser::decode(sidecarXmpData, xmpPacket);
 
-      for(Exiv2::XmpData::const_iterator it = sidecarXmpData.begin();
-          it != sidecarXmpData.end();
-          ++it)
-        xmpData.add(*it);
+        for(Exiv2::XmpData::const_iterator it = sidecarXmpData.begin();
+            it != sidecarXmpData.end();
+            ++it)
+          xmpData.add(*it);
+      }
     }
 
     _remove_known_keys(xmpData); // is this needed?
@@ -6964,7 +6989,22 @@ gboolean dt_exif_xmp_write(const dt_imgid_t imgid,
       if(content)
       {
         checksum_old = g_compute_checksum_for_data(G_CHECKSUM_MD5, content, end);
+        const char *start = reinterpret_cast<const char *>(content);
+        size_t actual_len = end;
+        if(actual_len >= 3
+           && content[0] == 0xEF && content[1] == 0xBB && content[2] == 0xBF)
+        {
+          start += 3;
+          actual_len -= 3;
+        }
+        xmpPacket.assign(start, actual_len);
         free(content);
+
+        Exiv2::XmpParser::decode(xmpData, xmpPacket);
+
+        // Because XmpSeq or XmpBag are added to the list, we first have to
+        // remove these so that we don't end up with a string of duplicates.
+        _remove_known_keys(xmpData);
       }
       else
       {
@@ -6972,18 +7012,6 @@ gboolean dt_exif_xmp_write(const dt_imgid_t imgid,
                  "cannot read XMP file '%s': '%s'", filename, strerror(errno));
         dt_control_log(_("cannot read XMP file '%s': '%s'"), filename, strerror(errno));
       }
-
-      Exiv2::DataBuf buf = Exiv2::readFile(WIDEN(filename));
-#if EXIV2_TEST_VERSION(0,28,0)
-      xmpPacket.assign(buf.c_str(), buf.size());
-#else
-      xmpPacket.assign(reinterpret_cast<char *>(buf.pData_), buf.size_);
-#endif
-      Exiv2::XmpParser::decode(xmpData, xmpPacket);
-
-      // Because XmpSeq or XmpBag are added to the list, we first have to
-      // remove these so that we don't end up with a string of duplicates.
-      _remove_known_keys(xmpData);
     }
 
     // Initialize xmp data:

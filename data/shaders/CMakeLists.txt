@@ -122,6 +122,7 @@ if(SLANGC_EXECUTABLE)
         COMMAND "${SLANGC_EXECUTABLE}" "${src_file}"
                 -I "${CMAKE_CURRENT_SOURCE_DIR}"
                 -target spirv -profile spirv_1_4 -emit-spirv-directly
+                -fvk-use-entrypoint-name
                 -entry "${entry_name}" -stage compute
                 -o "${out_base}.spv"
         DEPENDS "${src_file}" "${CMAKE_CURRENT_SOURCE_DIR}/common.slang"

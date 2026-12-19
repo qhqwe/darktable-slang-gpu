@@ -44120,3 +44120,13 @@ msgstr ""
 "关闭时（默认），darktable 使用与旧版本一致的传统 SDR 显示渲染和系统/自定义 ICC "
 "配置文件，不会触发 macOS EDR 或 HDR 模式。\n"
 "仅在 HDR 显示器上编辑 HDR 图像时才需要开启；关闭首选项窗口后立即生效。"
+
+msgid "open single imported image directly in darkroom"
+msgstr "导入单张图像时自动进入暗房"
+
+msgid ""
+"when disabled (default), importing a single image stays in lighttable just "
+"like importing multiple images, so you can apply styles or tags before "
+"entering darkroom."
+msgstr ""
+"关闭时（默认），无论导入单张还是多张图像都会停留在光台，方便先套用风格或整理标签后再进入暗房。"

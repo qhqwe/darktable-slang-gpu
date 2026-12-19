@@ -1606,15 +1606,26 @@ static GList *load_profile_from_dir(const char *subdir)
   char *lang = getenv("LANG");
   if(!lang) lang = "en_US";
 
-  char *dirname = g_build_filename(confdir, "color", subdir, NULL);
-  if(!g_file_test(dirname, G_FILE_TEST_IS_DIR))
+  /* Load from BOTH user config dir (priority / override) AND bundled datadir
+     so built-in scanner/film ICC profiles are always available out of the box
+     even if the user already has a ~/.config/darktable/color/{in,out} folder. */
+  char *search_dirs[2] = {
+    g_build_filename(confdir, "color", subdir, NULL),
+    g_build_filename(datadir, "color", subdir, NULL)
+  };
+  GHashTable *seen_basenames = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+
+  for(int i = 0; i < 2; i++)
   {
-    g_free(dirname);
-    dirname = g_build_filename(datadir, "color", subdir, NULL);
-  }
-  GDir *dir = g_dir_open(dirname, 0, NULL);
-  if(dir)
-  {
+    const char *dirname = search_dirs[i];
+    if(!dirname || !g_file_test(dirname, G_FILE_TEST_IS_DIR))
+      continue;
+    if(i == 1 && !g_strcmp0(search_dirs[0], search_dirs[1]))
+      continue;
+
+    GDir *dir = g_dir_open(dirname, 0, NULL);
+    if(!dir) continue;
+
     while((d_name = g_dir_read_name(dir)))
     {
       char *filename = g_build_filename(dirname, d_name, NULL);
@@ -1623,9 +1634,21 @@ static GList *load_profile_from_dir(const char *subdir)
         ;
       if(!g_ascii_strcasecmp(cc, ".icc") || !g_ascii_strcasecmp(cc, ".icm"))
       {
+        char *key = g_ascii_strdown(d_name, -1);
+        if(g_hash_table_contains(seen_basenames, key))
+        {
+          g_free(key);
+          g_free(filename);
+          continue;
+        }
+
         size_t end;
         char *icc_content = dt_read_file(filename, &end);
-        if(!icc_content) goto icc_loading_done;
+        if(!icc_content)
+        {
+          g_free(key);
+          goto icc_loading_done;
+        }
 
         // TODO: add support for grayscale profiles, then remove
         // _ensure_rgb_profile() from here
@@ -1648,8 +1671,11 @@ static GList *load_profile_from_dir(const char *subdir)
             prof->category_pos = -1;
             prof->work_pos = -1;
             temp_profiles = g_list_prepend(temp_profiles, prof);
+            g_hash_table_add(seen_basenames, key);
+            key = NULL;
           }
         }
+        g_free(key);
 
 icc_loading_done:
         if(icc_content) free(icc_content);
@@ -1657,9 +1683,14 @@ icc_loading_done:
       g_free(filename);
     }
     g_dir_close(dir);
-    temp_profiles = g_list_sort(temp_profiles, _sort_profiles);
   }
-  g_free(dirname);
+
+  g_hash_table_destroy(seen_basenames);
+  g_free(search_dirs[0]);
+  g_free(search_dirs[1]);
+
+  if(temp_profiles)
+    temp_profiles = g_list_sort(temp_profiles, _sort_profiles);
   return temp_profiles;
 }
 
@@ -2480,10 +2511,13 @@ gboolean dt_colorspaces_is_profile_equal(const char *fullname,
 {
   // for backward compatibility we need to also ensure that we check
   // for basename, indeed filename parameter may be in fact just a
-  // basename as recorded in an iop.
-  return _colorspaces_is_base_name(filename)
-    ? !strcmp(_colorspaces_get_base_name(fullname), filename)
-    : !strcmp(_colorspaces_get_base_name(fullname), _colorspaces_get_base_name(filename));
+  // basename as recorded in an iop. Use case-insensitive basename comparison
+  // so XMP sidecars moved between macOS and Windows match cleanly.
+  const char *base_full = _colorspaces_get_base_name(fullname);
+  const char *base_file = _colorspaces_is_base_name(filename)
+    ? filename
+    : _colorspaces_get_base_name(filename);
+  return !g_ascii_strcasecmp(base_full, base_file);
 }
 
 dt_colorspaces_color_profile_type_t dt_colorspaces_cicp_to_type

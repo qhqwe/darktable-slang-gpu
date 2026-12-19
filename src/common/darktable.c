@@ -706,7 +706,10 @@ dt_imgid_t dt_load_from_string(const gchar *input,
         if(open_image_in_dr)
         {
           dt_control_set_mouse_over_id(imgid);
-          dt_ctl_switch_mode_to("darkroom");
+          if(dt_conf_get_bool("import/open_single_in_darkroom"))
+            dt_ctl_switch_mode_to("darkroom");
+          else
+            dt_ctl_switch_mode_to("lighttable");
         }
       }
     }
