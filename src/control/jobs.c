@@ -17,6 +17,7 @@
 */
 
 #include "control/jobs.h"
+#include "control/conf.h"
 #include "control/control.h"
 
 #define DT_CONTROL_FG_PRIORITY 4
@@ -261,6 +262,8 @@ static _dt_job_t *_control_schedule_job(dt_control_t *control)
    * - the jobs that didn't get picked this round get their priority incremented
    */
 
+  const gboolean serial_thumbs =
+    darktable.conf ? dt_conf_get_bool("lighttable/serial_thumbnails") : TRUE;
   dt_pthread_mutex_lock(&control->queue_mutex);
 
   // find the job
@@ -271,6 +274,7 @@ static _dt_job_t *_control_schedule_job(dt_control_t *control)
   {
     if(control->queues[i] == NULL) continue;
     if(control->export_scheduled && i == DT_JOB_QUEUE_USER_EXPORT) continue;
+    if(serial_thumbs && control->system_fg_running > 0 && i == DT_JOB_QUEUE_SYSTEM_FG) continue;
     _dt_job_t *_job = (_dt_job_t *)control->queues[i]->data;
     if(_job->priority > max_priority)
     {
@@ -295,6 +299,7 @@ static _dt_job_t *_control_schedule_job(dt_control_t *control)
   *queue = g_list_delete_link(*queue, *queue);
   control->queue_length[winner_queue]--;
   if(winner_queue == DT_JOB_QUEUE_USER_EXPORT) control->export_scheduled = TRUE;
+  if(winner_queue == DT_JOB_QUEUE_SYSTEM_FG) control->system_fg_running++;
 
   // and place it in scheduled job array (for job deduping)
   control->job[_control_get_threadid()] = job;
@@ -341,6 +346,7 @@ static gboolean _control_run_job(dt_control_t *control)
   dt_pthread_mutex_lock(&control->queue_mutex);
   control->job[_control_get_threadid()] = NULL;
   if(job->queue == DT_JOB_QUEUE_USER_EXPORT) control->export_scheduled = FALSE;
+  if(job->queue == DT_JOB_QUEUE_SYSTEM_FG && control->system_fg_running > 0) control->system_fg_running--;
   dt_pthread_mutex_unlock(&control->queue_mutex);
 
   // and free it

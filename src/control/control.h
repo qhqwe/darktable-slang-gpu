@@ -190,6 +190,7 @@ typedef struct dt_control_t
   dt_atomic_int pending_jobs;
   gboolean cups_started;
   gboolean export_scheduled;
+  int system_fg_running;
   dt_pthread_mutex_t queue_mutex, cond_mutex;
   pthread_cond_t cond;
   int32_t num_threads;

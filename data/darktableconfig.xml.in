@@ -1606,6 +1606,13 @@
     <longdescription>if enabled, write full preview to disk (.cache/darktable/) when evicted from the memory cache.\nnote that this can take a lot of memory (several gigabytes for 20k images) and will never delete cached full previews again.\nit's safe though to delete these manually, if you want.\nlight table performance will be increased greatly when zooming image in full preview mode.</longdescription>
   </dtconfig>
   <dtconfig prefs="lighttable" section="thumbs">
+    <name>lighttable/serial_thumbnails</name>
+    <type>bool</type>
+    <default>true</default>
+    <shortdescription>generate thumbnails one at a time (Capture One style)</shortdescription>
+    <longdescription>render lighttable thumbnails sequentially instead of launching multiple heavy decode pipelines simultaneously.\ngreatly improves stability and prevents desktop stutter or out-of-memory crashes when importing hundreds of large high-resolution film scans.</longdescription>
+  </dtconfig>
+  <dtconfig prefs="lighttable" section="thumbs">
     <name>thumbtable_fractional_scrolling</name>
     <type>bool</type>
     <default>false</default>

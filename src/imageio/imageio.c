@@ -1589,6 +1589,8 @@ static float *_dt_try_load_fast_rgb_thumb_proxy(dt_image_t *img,
   return proxy;
 }
 
+G_LOCK_DEFINE_STATIC(thumb_export_serial);
+
 gboolean dt_imageio_export_with_flags(const dt_imgid_t imgid,
                                       const char *filename,
                                       dt_imageio_module_format_t *format,
@@ -1613,6 +1615,11 @@ gboolean dt_imageio_export_with_flags(const dt_imgid_t imgid,
                                       dt_export_metadata_t *metadata,
                                       const int history_end)
 {
+  const gboolean hold_thumb_lock =
+    thumbnail_export && (darktable.conf ? dt_conf_get_bool("lighttable/serial_thumbnails") : TRUE);
+  if(hold_thumb_lock)
+    G_LOCK(thumb_export_serial);
+
   dt_develop_t dev;
   dt_dev_init(&dev, FALSE);
 
@@ -2121,6 +2128,8 @@ gboolean dt_imageio_export_with_flags(const dt_imgid_t imgid,
 
   if(!thumbnail_export)
     dt_set_backthumb_time(5.0);
+  if(hold_thumb_lock)
+    G_UNLOCK(thumb_export_serial);
   return FALSE; // success
 
 error:
@@ -2135,6 +2144,8 @@ error_early:
 
   if(!thumbnail_export)
     dt_set_backthumb_time(5.0);
+  if(hold_thumb_lock)
+    G_UNLOCK(thumb_export_serial);
   return TRUE;
 }
 
