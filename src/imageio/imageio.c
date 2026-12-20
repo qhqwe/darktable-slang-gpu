@@ -220,7 +220,7 @@ static dt_imageio_retval_t _open_rawspeed(dt_image_t *img,
       return lr_ret;
   }
 #endif
-  if(ret == DT_IMAGEIO_UNSUPPORTED_FEATURE || ret == DT_IMAGEIO_LOAD_FAILED)
+  if(ret != DT_IMAGEIO_OK && ret != DT_IMAGEIO_CACHE_FULL)
   {
     const dt_imageio_retval_t rgbi_ret =
       _dt_open_uncompressed_rgbi_dng(img, filename, mbuf);
@@ -1808,7 +1808,7 @@ static dt_imageio_retval_t _dt_open_uncompressed_rgbi_dng(dt_image_t *img,
   gboolean found = FALSE;
 
   if(root_ifd.tile_width == 0 && root_ifd.compression == 1 && root_ifd.planar == 1
-     && root_ifd.spp == 4 && (root_ifd.bps == 16 || root_ifd.bps == 8)
+     && (root_ifd.spp == 4 || root_ifd.spp == 3) && (root_ifd.bps == 16 || root_ifd.bps == 8)
      && (root_ifd.photometric == 34892 || root_ifd.photometric == 2)
      && root_ifd.strip_count > 0 && root_ifd.rows_per_strip > 0
      && root_ifd.width > 0 && root_ifd.height > 0)
@@ -1821,7 +1821,7 @@ static dt_imageio_retval_t _dt_open_uncompressed_rgbi_dng(dt_image_t *img,
     _dt_fast_tiff_ifd_t cand;
     if(_dt_parse_tiff_ifd(fp, subifds[s], big_endian, bigtiff, &cand, NULL, NULL, 0)
        && cand.tile_width == 0 && cand.compression == 1 && cand.planar == 1
-       && cand.spp == 4 && (cand.bps == 16 || cand.bps == 8)
+       && (cand.spp == 4 || cand.spp == 3) && (cand.bps == 16 || cand.bps == 8)
        && (cand.photometric == 34892 || cand.photometric == 2)
        && cand.strip_count > 0 && cand.rows_per_strip > 0
        && cand.width > 0 && cand.height > 0)
@@ -1849,8 +1849,10 @@ static dt_imageio_retval_t _dt_open_uncompressed_rgbi_dng(dt_image_t *img,
   img->buf_dsc.datatype = TYPE_FLOAT;
   img->buf_dsc.cst = IOP_CS_RGB;
   img->buf_dsc.filters = 0u;
-  img->flags &= ~(DT_IMAGE_LDR | DT_IMAGE_RAW);
-  img->flags |= (DT_IMAGE_S_RAW | DT_IMAGE_HAS_IR);
+  img->flags &= ~(DT_IMAGE_LDR | DT_IMAGE_RAW | DT_IMAGE_HAS_IR);
+  img->flags |= DT_IMAGE_S_RAW;
+  if(best.spp == 4)
+    img->flags |= DT_IMAGE_HAS_IR;
   img->loader = LOADER_RAWSPEED;
   img->raw_black_level = best.has_black ? best.black_level[0] : 0;
   for(int k = 0; k < 4; k++)
@@ -1940,7 +1942,8 @@ static dt_imageio_retval_t _dt_open_uncompressed_rgbi_dng(dt_image_t *img,
   }
 
   const size_t bytes_per_sample = best.bps / 8;
-  const size_t src_row_bytes = (size_t)best.width * 4 * bytes_per_sample;
+  const size_t spp = best.spp;
+  const size_t src_row_bytes = (size_t)best.width * spp * bytes_per_sample;
   uint8_t *row_buf = malloc(src_row_bytes);
   if(!row_buf)
   {
@@ -1973,35 +1976,49 @@ static dt_imageio_retval_t _dt_open_uncompressed_rgbi_dng(dt_image_t *img,
       if(!big_endian)
       {
         const uint16_t *sp = (const uint16_t *)row_buf;
-        for(uint32_t x = 0; x < best.width; x++, sp += 4, dst += 4)
+        if(spp == 4)
         {
-          dst[0] = (float)sp[0] * inv_max;
-          dst[1] = (float)sp[1] * inv_max;
-          dst[2] = (float)sp[2] * inv_max;
-          dst[3] = (float)sp[3] * inv_max;
+          for(uint32_t x = 0; x < best.width; x++, sp += 4, dst += 4)
+          {
+            dst[0] = (float)sp[0] * inv_max;
+            dst[1] = (float)sp[1] * inv_max;
+            dst[2] = (float)sp[2] * inv_max;
+            dst[3] = (float)sp[3] * inv_max;
+          }
+        }
+        else
+        {
+          for(uint32_t x = 0; x < best.width; x++, sp += 3, dst += 4)
+          {
+            dst[0] = (float)sp[0] * inv_max;
+            dst[1] = (float)sp[1] * inv_max;
+            dst[2] = (float)sp[2] * inv_max;
+            dst[3] = 0.0f;
+          }
         }
       }
       else
       {
         const uint8_t *sp = row_buf;
-        for(uint32_t x = 0; x < best.width; x++, sp += 8, dst += 4)
+        const size_t step = spp * 2;
+        for(uint32_t x = 0; x < best.width; x++, sp += step, dst += 4)
         {
           dst[0] = (float)_dt_rd16(sp, TRUE) * inv_max;
           dst[1] = (float)_dt_rd16(sp + 2, TRUE) * inv_max;
           dst[2] = (float)_dt_rd16(sp + 4, TRUE) * inv_max;
-          dst[3] = (float)_dt_rd16(sp + 6, TRUE) * inv_max;
+          dst[3] = (spp == 4) ? ((float)_dt_rd16(sp + 6, TRUE) * inv_max) : 0.0f;
         }
       }
     }
     else
     {
       const uint8_t *sp = row_buf;
-      for(uint32_t x = 0; x < best.width; x++, sp += 4, dst += 4)
+      for(uint32_t x = 0; x < best.width; x++, sp += spp, dst += 4)
       {
         dst[0] = (float)sp[0] * inv_max;
         dst[1] = (float)sp[1] * inv_max;
         dst[2] = (float)sp[2] * inv_max;
-        dst[3] = (float)sp[3] * inv_max;
+        dst[3] = (spp == 4) ? ((float)sp[3] * inv_max) : 0.0f;
       }
     }
   }
@@ -2013,8 +2030,8 @@ static dt_imageio_retval_t _dt_open_uncompressed_rgbi_dng(dt_image_t *img,
   if(!ok) return DT_IMAGEIO_IOERROR;
 
   dt_print(DT_DEBUG_IMAGEIO,
-           "[rgbi_dng] loaded %ux%u %u-bit 4-ch RGBI Linear DNG `%s'",
-           best.width, best.height, best.bps, img->filename);
+           "[linear_dng] loaded %ux%u %u-bit %zu-ch Linear DNG `%s'",
+           best.width, best.height, best.bps, spp, img->filename);
   return DT_IMAGEIO_OK;
 }
 

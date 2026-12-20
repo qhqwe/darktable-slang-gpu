@@ -2718,6 +2718,15 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
   // reserve new cache line for output
   dt_dev_pixelpipe_cache_get(pipe, hash, bufsize,
                              output, out_format, module, important_out && !visualize_mask);
+  if(!*output)
+  {
+    dt_print(DT_DEBUG_ALWAYS,
+             "[pixelpipe] OOM allocating %.1f MB output buffer for `%s' (%dx%d), aborting pipe safely",
+             (double)bufsize / (1024.0 * 1024.0), module->op, roi_out->width, roi_out->height);
+    dt_control_log(_("not enough memory to process ultra-large image (%.1f GB required)"),
+                   (double)bufsize / (1024.0 * 1024.0 * 1024.0));
+    return TRUE;
+  }
 
   dt_times_t start;
   dt_get_perf_times(&start);

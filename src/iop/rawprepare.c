@@ -419,8 +419,8 @@ void process(dt_iop_module_t *self,
       {
         for(int c = 0; c < ch; c++)
         {
-          const size_t pin = (size_t)ch * (roi_in->width * (j + csy) + csx + i) + c;
-          const size_t pout = (size_t)ch * (j * roi_out->width + i) + c;
+          const size_t pin = (size_t)ch * ((size_t)roi_in->width * (size_t)(j + csy) + (size_t)csx + (size_t)i) + (size_t)c;
+          const size_t pout = (size_t)ch * ((size_t)j * (size_t)roi_out->width + (size_t)i) + (size_t)c;
 
           const float n = in[pin] - d->sub[c];
           const float q = n * d->rdiv[c];

@@ -44296,3 +44296,7 @@ msgid ""
 msgstr ""
 "根据缺陷周围干净区域的真实颗粒度，在修复区域内自动合成匹配的胶片乳剂颗粒，\n"
 "避免较大灰尘与划痕修复后出现涂抹感"
+
+
+msgid "not enough memory to process ultra-large image (%.1f GB required)"
+msgstr "可用内存不足，无法处理此超大图像（单缓冲需 %.1f GB，建议增加系统虚拟内存或适当缩小导出分辨率）"

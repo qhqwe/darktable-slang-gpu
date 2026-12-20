@@ -338,6 +338,21 @@ gboolean dt_dev_pixelpipe_cache_get(dt_dev_pixelpipe_t *pipe,
     dt_free_align(cache->data[cline]);
     cache->allmem -= cache->size[cline];
     cache->data[cline] = (void *)dt_alloc_aligned(size);
+    if(!cache->data[cline] && cache->entries > DT_PIPECACHE_MIN)
+    {
+      /* Under extreme memory pressure (e.g. 480MP+ 8x10 scans needing >7 GB per buffer),
+         reclaim all other non-active cache lines and retry once before failing cleanly. */
+      for(int j = 0; j < cache->entries; j++)
+      {
+        if(j == cline || !cache->data[j]) continue;
+        dt_free_align(cache->data[j]);
+        cache->data[j] = NULL;
+        cache->allmem -= cache->size[j];
+        cache->size[j] = 0;
+        cache->hash[j] = DT_INVALID_HASH;
+      }
+      cache->data[cline] = (void *)dt_alloc_aligned(size);
+    }
     if(cache->data[cline])
     {
       cache->size[cline] = size;
