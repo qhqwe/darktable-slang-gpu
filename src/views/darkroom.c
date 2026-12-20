@@ -939,12 +939,10 @@ void expose(dt_view_t *self,
   if(expose_full)
   {
     dev->proxy_edit.switching = FALSE;
-    // draw image
+    // draw clean image (no progress bar or busy text on cri yet)
     _view_paint_surface(cri, width, height, port, DT_WINDOW_MAIN);
-    // only retain a clean, fully finished canvas (no progress bar or busy text baked in)
-    if(dev->full.pipe && dev->full.pipe->status == DT_DEV_PIXELPIPE_VALID
-       && (!dev->preview_pipe || dev->preview_pipe->status == DT_DEV_PIXELPIPE_VALID))
-      dt_presenter_retain(cri);
+    // always retain the clean live canvas for seamless proxy <-> full-res freeze
+    dt_presenter_retain(cri);
   }
   else
   {
@@ -1180,6 +1178,7 @@ void expose(dt_view_t *self,
   if(dev->full_preview || !darktable.develop->preview_pipe->processed_width)
     return;
 
+  if(expose_full)
   {
     const gboolean full_ready = dev->full.pipe
                                 && dev->full.pipe->status == DT_DEV_PIXELPIPE_VALID;
