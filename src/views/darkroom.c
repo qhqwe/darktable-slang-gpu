@@ -2354,16 +2354,8 @@ static void _proxy_edit_apply_rebuild(dt_develop_t *dev)
     dt_frame_unref(old_f);
   }
   dt_imageio_set_load_progress(dev->image_storage.id, -1.0f);
-  /* Reset viewport zoom state cleanly so mouse-wheel zooming never inherits
-   * an incompatible zoom_scale from the previous proxy/full-res iscale. */
-  dev->full.zoom = DT_ZOOM_FIT;
-  dev->full.zoom_scale = 0.0f;
-  dev->full.closeup = 0;
-  dev->full.zoom_x = 0.0f;
-  dev->full.zoom_y = 0.0f;
   dev->image_force_reload = TRUE;
   dt_dev_pixelpipe_rebuild(dev);
-  dt_dev_zoom_move(&dev->full, DT_ZOOM_FIT, 0.0f, 0, 0.0f, 0.0f, TRUE);
 }
 
 static void _proxy_edit_scale_changed(GtkWidget *widget, gpointer user_data)

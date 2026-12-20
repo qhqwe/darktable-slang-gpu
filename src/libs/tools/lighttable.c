@@ -55,6 +55,77 @@ static gint _lib_lighttable_get_zoom(dt_lib_module_t *self);
 static dt_lighttable_layout_t _lib_lighttable_get_layout(dt_lib_module_t *self);
 
 /* zoom slider change callback */
+static gboolean _lib_lighttable_zoom_slider_draw(GtkWidget *widget, cairo_t *cr, gpointer user_data)
+{
+  GtkAllocation alloc;
+  gtk_widget_get_allocation(widget, &alloc);
+  const double w = alloc.width;
+  const double h = alloc.height;
+  const double pad = DT_PIXEL_APPLY_DPI(9);
+  const double track_x0 = pad;
+  const double track_x1 = fmax(track_x0 + 10.0, w - pad);
+  const double track_w = track_x1 - track_x0;
+  const double track_y = h * 0.62;
+  const double track_h = DT_PIXEL_APPLY_DPI(3.5);
+  const double r = track_h * 0.5;
+
+  const double val = gtk_range_get_value(GTK_RANGE(widget));
+  /* Inverted: right = larger thumbnails (val = 1), left = smaller thumbnails (val = MAX_ZOOM) */
+  const double t = CLAMP(((double)DT_LIGHTTABLE_MAX_ZOOM - val) / (double)(DT_LIGHTTABLE_MAX_ZOOM - 1), 0.0, 1.0);
+  const double thumb_x = track_x0 + t * track_w;
+
+  cairo_save(cr);
+
+  /* Tick marks above track (Lightroom style: 9 evenly spaced ticks) */
+  const int n_ticks = 9;
+  const double tick_top = track_y - DT_PIXEL_APPLY_DPI(8.5);
+  const double tick_bot = track_y - DT_PIXEL_APPLY_DPI(4.0);
+  cairo_set_line_width(cr, 1.0);
+  for(int i = 0; i < n_ticks; i++)
+  {
+    const double tx = round(track_x0 + track_w * (double)i / (double)(n_ticks - 1)) + 0.5;
+    const double top = (i == 0 || i == n_ticks - 1 || i == n_ticks / 2) ? (tick_top - 1.5) : tick_top;
+    cairo_set_source_rgba(cr, 0.78, 0.78, 0.78, 0.55);
+    cairo_move_to(cr, tx, top);
+    cairo_line_to(cr, tx, tick_bot);
+    cairo_stroke(cr);
+  }
+
+  /* Recessed horizontal track */
+  cairo_new_sub_path(cr);
+  cairo_arc(cr, track_x1 - r, track_y, r, -M_PI * 0.5, M_PI * 0.5);
+  cairo_arc(cr, track_x0 + r, track_y, r, M_PI * 0.5, M_PI * 1.5);
+  cairo_close_path(cr);
+  cairo_set_source_rgba(cr, 0.12, 0.12, 0.12, 0.85);
+  cairo_fill_preserve(cr);
+  cairo_set_line_width(cr, 1.0);
+  cairo_set_source_rgba(cr, 0.65, 0.65, 0.65, 0.35);
+  cairo_stroke(cr);
+
+  /* Lightroom-style teardrop / pointer thumb */
+  const double tw = DT_PIXEL_APPLY_DPI(5.0);
+  const double tip_y = track_y - DT_PIXEL_APPLY_DPI(4.5);
+  const double bot_y = track_y + DT_PIXEL_APPLY_DPI(5.0);
+  cairo_new_sub_path(cr);
+  cairo_move_to(cr, thumb_x, tip_y);
+  cairo_curve_to(cr, thumb_x + tw * 0.9, tip_y + DT_PIXEL_APPLY_DPI(3.5),
+                     thumb_x + tw, bot_y - DT_PIXEL_APPLY_DPI(1.5),
+                     thumb_x + tw * 0.55, bot_y);
+  cairo_line_to(cr, thumb_x - tw * 0.55, bot_y);
+  cairo_curve_to(cr, thumb_x - tw, bot_y - DT_PIXEL_APPLY_DPI(1.5),
+                     thumb_x - tw * 0.9, tip_y + DT_PIXEL_APPLY_DPI(3.5),
+                     thumb_x, tip_y);
+  cairo_close_path(cr);
+  cairo_set_source_rgba(cr, 0.82, 0.82, 0.82, 0.96);
+  cairo_fill_preserve(cr);
+  cairo_set_line_width(cr, 1.1);
+  cairo_set_source_rgba(cr, 0.08, 0.08, 0.08, 0.92);
+  cairo_stroke(cr);
+
+  cairo_restore(cr);
+  return TRUE; // replace default flat GTK scale rendering
+}
+
 static void _lib_lighttable_zoom_slider_changed(GtkWidget *widget, dt_lib_module_t *self);
 
 static void _set_zoom(dt_lib_module_t *self, int zoom);
@@ -558,15 +629,9 @@ void gui_init(dt_lib_module_t *self)
   gtk_scale_set_draw_value(GTK_SCALE(d->zoom), FALSE);
   gtk_range_set_inverted(GTK_RANGE(d->zoom), TRUE);
   gtk_range_set_round_digits(GTK_RANGE(d->zoom), 0);
-  gtk_widget_set_size_request(d->zoom, DT_PIXEL_APPLY_DPI(140), -1);
+  gtk_widget_set_size_request(d->zoom, DT_PIXEL_APPLY_DPI(145), DT_PIXEL_APPLY_DPI(24));
   gtk_widget_set_valign(d->zoom, GTK_ALIGN_CENTER);
-  /* Lightroom-style discrete tick marks along the top of the slider */
-  static const int _lt_zoom_ticks[] = { 1, 2, 3, 4, 6, 8, 10, 12, 16, 20, 24 };
-  for(size_t ti = 0; ti < G_N_ELEMENTS(_lt_zoom_ticks); ti++)
-  {
-    if(_lt_zoom_ticks[ti] <= DT_LIGHTTABLE_MAX_ZOOM)
-      gtk_scale_add_mark(GTK_SCALE(d->zoom), _lt_zoom_ticks[ti], GTK_POS_TOP, NULL);
-  }
+  g_signal_connect(G_OBJECT(d->zoom), "draw", G_CALLBACK(_lib_lighttable_zoom_slider_draw), NULL);
   gtk_range_set_value(GTK_RANGE(d->zoom), d->current_zoom);
   gtk_widget_set_tooltip_text(d->zoom,
                               _("拖动滑块调整光台缩略图大小（往右变大，往左变小）"));

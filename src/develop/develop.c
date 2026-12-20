@@ -925,6 +925,8 @@ void dt_dev_process_image_job(dt_develop_t *dev,
             // completion, which in turn will trigger us again later.
   }
 
+  const float prev_pipe_iscale = (pipe->iscale > 0.0f) ? pipe->iscale : 1.0f;
+  const gboolean had_prev_pipe = (pipe->iwidth > 0 && pipe->iheight > 0);
   if(use_proxy_input && is_float4_scan && _dt_dev_ensure_custom_proxy(dev, &buf, dev->image_storage.id))
   {
     dt_dev_pixelpipe_set_input(pipe, dev, dev->proxy_edit.buf,
@@ -935,6 +937,26 @@ void dt_dev_process_image_job(dt_develop_t *dev,
   {
     dt_dev_pixelpipe_set_input(pipe, dev, (float *)buf.buf, buf.width, buf.height,
                                (port && !use_proxy_input) ? 1.0 : buf.iscale);
+  }
+
+  /* Seamlessly preserve exact visual framing & pan center when toggling between
+   * Proxy (iscale > 1) and Full-Res (iscale = 1), or changing Proxy resolution! */
+  if(port && port == &dev->full && had_prev_pipe
+     && pipe->iscale > 0.0f && fabsf(prev_pipe_iscale - pipe->iscale) > 1e-4f)
+  {
+    const float ratio = prev_pipe_iscale / pipe->iscale;
+    port->zoom_x *= ratio;
+    port->zoom_y *= ratio;
+    if(port->zoom == DT_ZOOM_1)
+    {
+      port->zoom = DT_ZOOM_FREE;
+      port->zoom_scale = (float)(1 << port->closeup) / ratio;
+      port->closeup = 0;
+    }
+    else if(port->zoom == DT_ZOOM_FREE && port->zoom_scale > 0.0f)
+    {
+      port->zoom_scale /= ratio;
+    }
   }
 
   // We require calculation of pixelpipe dimensions via dt_dev_pixelpipe_change() in these cases
