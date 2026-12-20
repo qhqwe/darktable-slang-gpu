@@ -453,6 +453,7 @@ typedef struct _dt_screen_frame_slot_t
   int width;
   int height;
   float scale;
+  float iscale;
   uint64_t last_used;
   dt_frame_t *frame;
 } _dt_screen_frame_slot_t;
@@ -474,6 +475,28 @@ void dt_dev_pixelpipe_screen_cache_clear(const dt_imgid_t imgid)
     }
   }
   g_mutex_unlock(&_g_screen_cache_mutex);
+}
+
+dt_frame_t *dt_dev_pixelpipe_screen_cache_best_fallback(const dt_imgid_t imgid,
+                                                        const float target_iscale)
+{
+  dt_frame_t *best = NULL;
+  uint64_t best_use = 0;
+  g_mutex_lock(&_g_screen_cache_mutex);
+  for(int s = 0; s < DT_SCREEN_FRAME_CACHE_SLOTS; s++)
+  {
+    const _dt_screen_frame_slot_t *sl = &_g_screen_cache[s];
+    if(!sl->frame || sl->imgid != imgid) continue;
+    if(target_iscale > 0.0f && fabsf(sl->iscale - target_iscale) > 0.05f) continue;
+    if(sl->last_used >= best_use)
+    {
+      best_use = sl->last_used;
+      best = sl->frame;
+    }
+  }
+  if(best) dt_frame_ref(best);
+  g_mutex_unlock(&_g_screen_cache_mutex);
+  return best;
 }
 
 void dt_dev_pixelpipe_cleanup(dt_dev_pixelpipe_t *pipe)
@@ -4342,6 +4365,7 @@ restart:
       _g_screen_cache[slot].width = width;
       _g_screen_cache[slot].height = height;
       _g_screen_cache[slot].scale = scale;
+      _g_screen_cache[slot].iscale = (pipe->iscale > 0.0f) ? pipe->iscale : 1.0f;
       _g_screen_cache[slot].last_used = ++_g_screen_cache_clock;
       _g_screen_cache[slot].frame = dt_frame_ref(frame);
       g_mutex_unlock(&_g_screen_cache_mutex);

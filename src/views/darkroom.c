@@ -1042,18 +1042,52 @@ void expose(dt_view_t *self,
 
     if(dt_conf_get_bool("darkroom/ui/loading_screen"))
     {
-      if(dev->proxy_edit.switching)
-      {
-        /* Freeze the exact live zoomed canvas while switching Proxy <-> Full-Res */
-        dt_gui_gtk_set_source_rgb(cri, DT_GUI_COLOR_DARKROOM_BG);
-        cairo_paint(cri);
-        dt_presenter_keep(cri);
-      }
-      else
-      {
-        dt_gui_gtk_set_source_rgb(cri, DT_GUI_COLOR_DARKROOM_BG);
-        cairo_paint(cri);
+      dt_gui_gtk_set_source_rgb(cri, DT_GUI_COLOR_DARKROOM_BG);
+      cairo_paint(cri);
 
+      /* Lightroom-style live interactive fallback while high-res pipe is rendering:
+       * Priority 1: highest-resolution cached screen frame matching current pipe iscale
+       * Priority 2: live-zoomable preview_pipe frame (full-image coverage at any zoom/pan)
+       * Priority 3: instant DT_MIPMAP_3 Lighttable color thumbnail (first load) */
+      gboolean painted_fallback = FALSE;
+      const float cur_iscale = (port->pipe && port->pipe->iscale > 0.0f) ? port->pipe->iscale : 1.0f;
+      dt_frame_t *cached_fb = dt_dev_pixelpipe_screen_cache_best_fallback(dev->image_storage.id, cur_iscale);
+      if(cached_fb)
+      {
+        dt_view_paint_surface(cri, width, height, port, DT_WINDOW_MAIN, cached_fb);
+        dt_frame_unref(cached_fb);
+        painted_fallback = TRUE;
+      }
+
+      if(!painted_fallback && dev->preview_pipe
+         && dev->preview_pipe->output_imgid == dev->image_storage.id)
+      {
+        dt_frame_t *prev_fb = dt_dev_pixelpipe_frame(dev->preview_pipe);
+        if(prev_fb)
+        {
+          float p_wd = 0.0f, p_ht = 0.0f;
+          if(dt_dev_get_preview_size(dev, &p_wd, &p_ht) && p_wd > 0.0f && p_ht > 0.0f)
+          {
+            const float z_scale = dt_dev_get_zoom_scale(&dev->full, port->zoom, 1 << port->closeup, TRUE);
+            const dt_frame_geometry_t *pg = dt_frame_geometry(prev_fb);
+            if(pg && pg->width > 0 && pg->height > 0 && z_scale > 0.0f)
+            {
+              cairo_save(cri);
+              cairo_translate(cri, 0.5 * width, 0.5 * height);
+              cairo_scale(cri, z_scale, z_scale);
+              cairo_translate(cri, -0.5 * p_wd - zoom_x * p_wd, -0.5 * p_ht - zoom_y * p_ht);
+              cairo_scale(cri, (double)p_wd / (double)pg->width, (double)p_ht / (double)pg->height);
+              dt_presenter_image(cri, 0, 0, prev_fb, CAIRO_FILTER_BILINEAR);
+              cairo_restore(cri);
+              painted_fallback = TRUE;
+            }
+          }
+          dt_frame_unref(prev_fb);
+        }
+      }
+
+      if(!painted_fallback)
+      {
         /* Lightroom-style instant low-res preview backdrop while full-res image loads */
         dt_mipmap_buffer_t preview_mbuf;
         dt_mipmap_cache_get(&preview_mbuf, dev->image_storage.id, DT_MIPMAP_3,
@@ -2404,11 +2438,70 @@ static gboolean _proxy_edit_button_press(GtkWidget *w, GdkEventButton *e, gpoint
   return FALSE;
 }
 
+static gboolean _proxy_edit_button_draw(GtkWidget *widget, cairo_t *cr, gpointer user_data)
+{
+  const gboolean active = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(widget));
+  const GtkStateFlags st = gtk_widget_get_state_flags(widget);
+  const gboolean hovered = (st & GTK_STATE_FLAG_PRELIGHT) != 0;
+
+  GtkAllocation alloc;
+  gtk_widget_get_allocation(widget, &alloc);
+  const double w = alloc.width;
+  const double h = alloc.height;
+  const double r = DT_PIXEL_APPLY_DPI(4.0);
+
+  cairo_save(cr);
+  /* Rounded pill background */
+  cairo_new_sub_path(cr);
+  cairo_arc(cr, w - r - 0.5, r + 0.5, r, -M_PI * 0.5, 0.0);
+  cairo_arc(cr, w - r - 0.5, h - r - 0.5, r, 0.0, M_PI * 0.5);
+  cairo_arc(cr, r + 0.5, h - r - 0.5, r, M_PI * 0.5, M_PI);
+  cairo_arc(cr, r + 0.5, r + 0.5, r, M_PI, M_PI * 1.5);
+  cairo_close_path(cr);
+
+  if(active)
+  {
+    cairo_set_source_rgba(cr, hovered ? 0.92 : 0.85, hovered ? 0.53 : 0.46, 0.04, 1.0);
+    cairo_fill_preserve(cr);
+    cairo_set_line_width(cr, 1.0);
+    cairo_set_source_rgba(cr, 0.99, 0.78, 0.22, 0.95);
+    cairo_stroke(cr);
+  }
+  else
+  {
+    cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, hovered ? 0.09 : 0.0);
+    cairo_fill_preserve(cr);
+    cairo_set_line_width(cr, 1.0);
+    cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, hovered ? 0.32 : 0.18);
+    cairo_stroke(cr);
+  }
+
+  /* Label text */
+  const char *txt = active ? _("● 代理: 开") : _("代理: 关");
+  PangoLayout *layout = pango_cairo_create_layout(cr);
+  PangoFontDescription *desc = dt_gui_get_font();
+  pango_font_description_set_absolute_size(desc, DT_PIXEL_APPLY_DPI(11.5) * PANGO_SCALE);
+  pango_font_description_set_weight(desc, active ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_NORMAL);
+  pango_layout_set_font_description(layout, desc);
+  pango_layout_set_text(layout, txt, -1);
+  int tw = 0, th = 0;
+  pango_layout_get_pixel_size(layout, &tw, &th);
+  cairo_move_to(cr, (w - tw) * 0.5, (h - th) * 0.5);
+  if(active)
+    cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 1.0);
+  else
+    cairo_set_source_rgba(cr, 0.65, 0.65, 0.65, hovered ? 0.95 : 0.85);
+  pango_cairo_show_layout(cr, layout);
+  pango_font_description_free(desc);
+  g_object_unref(layout);
+  cairo_restore(cr);
+  return TRUE;
+}
+
 static void _proxy_edit_update_button_visual(dt_develop_t *dev)
 {
   if(!dev || !dev->proxy_edit.button) return;
-  gtk_button_set_label(GTK_BUTTON(dev->proxy_edit.button),
-                       dev->proxy_edit.enabled ? _("● 代理: 开") : _("代理: 关"));
+  gtk_widget_queue_draw(dev->proxy_edit.button);
 }
 
 static void _proxy_edit_quickbutton_clicked(GtkWidget *w,
@@ -3522,47 +3615,14 @@ void gui_init(dt_view_t *self)
     gtk_widget_show_all(vbox);
   }
 
-  /* Live Darkroom Proxy Editing toggle button (visually separated & high-contrast ON/OFF) */
-  dev->proxy_edit.button = gtk_toggle_button_new_with_label(_("代理: 关"));
+  /* Live Darkroom Proxy Editing toggle button (Cairo-drawn bright orange ON / subtle dark OFF) */
+  dev->proxy_edit.button = gtk_toggle_button_new_with_label(_("● 代理: 开"));
   gtk_widget_set_name(dev->proxy_edit.button, "darkroom-proxy-edit-button");
+  gtk_widget_set_size_request(dev->proxy_edit.button, DT_PIXEL_APPLY_DPI(78), DT_PIXEL_APPLY_DPI(22));
   gtk_widget_set_margin_start(dev->proxy_edit.button, DT_PIXEL_APPLY_DPI(10));
   gtk_widget_set_margin_end(dev->proxy_edit.button, DT_PIXEL_APPLY_DPI(10));
-  {
-    GtkCssProvider *css = gtk_css_provider_new();
-    gtk_css_provider_load_from_data(css,
-      "button#darkroom-proxy-edit-button {"
-      "  background: transparent;"
-      "  background-image: none;"
-      "  background-color: transparent;"
-      "  color: #909090;"
-      "  border: 1px solid rgba(255,255,255,0.16);"
-      "  border-radius: 4px;"
-      "  padding: 2px 9px;"
-      "  font-weight: normal;"
-      "  box-shadow: none;"
-      "}"
-      "button#darkroom-proxy-edit-button:hover {"
-      "  background: rgba(255,255,255,0.08);"
-      "  color: #e0e0e0;"
-      "}"
-      "button#darkroom-proxy-edit-button:checked {"
-      "  background: #d97706;"
-      "  background-image: none;"
-      "  background-color: #d97706;"
-      "  color: #ffffff;"
-      "  border: 1px solid #fbbf24;"
-      "  font-weight: bold;"
-      "  box-shadow: none;"
-      "}"
-      "button#darkroom-proxy-edit-button:checked:hover {"
-      "  background: #ea8812;"
-      "  background-color: #ea8812;"
-      "}", -1, NULL);
-    gtk_style_context_add_provider(gtk_widget_get_style_context(dev->proxy_edit.button),
-                                   GTK_STYLE_PROVIDER(css),
-                                   GTK_STYLE_PROVIDER_PRIORITY_USER);
-    g_object_unref(css);
-  }
+  g_signal_connect(G_OBJECT(dev->proxy_edit.button), "draw",
+                   G_CALLBACK(_proxy_edit_button_draw), dev);
   gtk_widget_set_tooltip_text(dev->proxy_edit.button,
     _("暗房代理加速模式（左键开关 / 右键调整代理分辨率）：\n"
       "• 自动按当前电脑内存、显存与核心数动态适配档位\n"

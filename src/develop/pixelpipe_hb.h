@@ -487,6 +487,9 @@ void dt_dev_pixelpipe_get_dimensions(dt_dev_pixelpipe_t *pipe,
 void dt_dev_pixelpipe_cleanup(dt_dev_pixelpipe_t *pipe);
 // reclaim persistent Darkroom discrete-pyramid screen frames (NO_IMGID = clear all)
 void dt_dev_pixelpipe_screen_cache_clear(const dt_imgid_t imgid);
+// return highest-resolution cached screen frame for imgid matching target_iscale (or NULL)
+struct dt_frame_t *dt_dev_pixelpipe_screen_cache_best_fallback(const dt_imgid_t imgid,
+                                                               const float target_iscale);
 
 // wrapper for cleanup_nodes, create_nodes, synch_all and synch_top,
 // decides upon changed event which one to take on. also locks
