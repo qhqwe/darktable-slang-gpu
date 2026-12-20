@@ -1604,7 +1604,7 @@ static GList *load_profile_from_dir(const char *subdir)
   dt_loc_get_user_config_dir(confdir, sizeof(confdir));
   dt_loc_get_datadir(datadir, sizeof(datadir));
   char *lang = getenv("LANG");
-  if(!lang) lang = "en_US";
+  if(!lang || strlen(lang) < 5) lang = "en_US";
 
   /* Load from BOTH user config dir (priority / override) AND bundled datadir
      so built-in scanner/film ICC profiles are always available out of the box
@@ -1966,32 +1966,21 @@ dt_colorspaces_t *dt_colorspaces_init()
   GList *temp_profiles;
 
   // read {userconfig,datadir}/color/in/*.icc, in this order.
-  temp_profiles = load_profile_from_dir("in");
-  for(GList *iter = temp_profiles; iter; iter = g_list_next(iter))
+  GList *in_profiles = load_profile_from_dir("in");
+  for(GList *iter = in_profiles; iter; iter = g_list_next(iter))
   {
     dt_colorspaces_color_profile_t *prof = iter->data;
     prof->in_pos = ++in_pos;
   }
-  res->profiles = g_list_concat(res->profiles, temp_profiles);
+  res->profiles = g_list_concat(res->profiles, in_profiles);
 
   // read {conf,data}dir/color/out/*.icc
   temp_profiles = load_profile_from_dir("out");
+  GHashTable *work_seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
   for(GList *iter = temp_profiles; iter; iter = g_list_next(iter))
   {
     dt_colorspaces_color_profile_t *prof = iter->data;
-    // FIXME: do want to filter out non-RGB profiles for cases besides
-    // histogram profile? colorin is OK with RGB or XYZ, print is OK
-    // with anything which LCMS likes, otherwise things are more
-    // choosey
     const cmsColorSpaceSignature color_space = cmsGetColorSpace(prof->profile);
-    // The histogram profile is used for histogram, clipping
-    // indicators and the global color picker.  Some of these also
-    // assume a matrix profile. LUT profiles don't make much sense in
-    // these applications so filter out any profile that doesn't
-    // implement the relative colorimetric intent as a matrix (+ TRC).
-    // For discussion, see e.g.
-    // https://github.com/darktable-org/darktable/issues/7660#issuecomment-760143437
-    // For the working profile we also require a matrix profile.
     const gboolean is_valid_matrix_profile = dt_colorspaces_get_matrix_from_output_profile
       (prof->profile, NULL, NULL, NULL, NULL, 0) == 0
       && dt_colorspaces_get_matrix_from_input_profile
@@ -2002,6 +1991,7 @@ dt_colorspaces_t *dt_colorspaces_init()
     {
       prof->category_pos = ++category_pos;
       prof->work_pos = ++work_pos;
+      g_hash_table_add(work_seen, g_ascii_strdown(prof->name, -1));
     }
     else
     {
@@ -2031,6 +2021,27 @@ dt_colorspaces_t *dt_colorspaces_init()
     }
   }
   res->profiles = g_list_concat(res->profiles, temp_profiles);
+
+  /* Also expose valid matrix RGB profiles from color/in (e.g. Kodak2383, KodakEnduraPremier)
+     as working profiles if not already present from color/out. */
+  for(GList *iter = in_profiles; iter; iter = g_list_next(iter))
+  {
+    dt_colorspaces_color_profile_t *prof = iter->data;
+    if(prof->work_pos >= 0 || !prof->profile) continue;
+    char *key = g_ascii_strdown(prof->name, -1);
+    const gboolean dup = g_hash_table_contains(work_seen, key);
+    if(!dup
+       && dt_colorspaces_get_matrix_from_output_profile(prof->profile, NULL, NULL, NULL, NULL, 0) == 0
+       && dt_colorspaces_get_matrix_from_input_profile(prof->profile, NULL, NULL, NULL, NULL, 0) == 0)
+    {
+      prof->category_pos = ++category_pos;
+      prof->work_pos = ++work_pos;
+      g_hash_table_add(work_seen, key);
+      key = NULL;
+    }
+    g_free(key);
+  }
+  g_hash_table_destroy(work_seen);
 
   if(res->softproof_type == DT_COLORSPACE_FILE)
   {

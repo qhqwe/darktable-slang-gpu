@@ -60,8 +60,14 @@ static gboolean _allocate_console(gboolean *visible)
       return TRUE;
   }
 
-  *visible = AllocConsole();
-  return *visible;
+  if(AllocConsole())
+  {
+    HWND cw = GetConsoleWindow();
+    if(cw) ShowWindow(cw, SW_HIDE);
+    *visible = FALSE;
+    return TRUE;
+  }
+  return FALSE;
 }
 #endif
 

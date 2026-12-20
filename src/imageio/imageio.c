@@ -2378,50 +2378,145 @@ gboolean dt_imageio_export_with_flags(const dt_imgid_t imgid,
 
   dt_get_perf_times(&start);
   const gboolean hq_process = high_quality_processing || scale > 1.0f;
-  if(hq_process)
-  {
-    /*
-     * if high quality processing was requested, downsampling will be done
-     * at the very end of the pipe (just before border and watermark)
-     */
-    dt_dev_pixelpipe_process_no_gamma(&pipe, &dev, 0, 0,
-                                      processed_width, processed_height, scale);
-  }
-  else
-  {
-    // else, downsampling will be right after demosaic
+  const gboolean force_strip = (getenv("DT_FORCE_STRIP_EXPORT") != NULL
+                                && atoi(getenv("DT_FORCE_STRIP_EXPORT")) != 0);
+  const size_t total_out_pixels = (size_t)processed_width * (size_t)processed_height;
+  const gboolean use_strip_export = !thumbnail_export
+                                    && !export_masks
+                                    && (bpp == 8 || bpp == 16 || bpp == 32)
+                                    && (total_out_pixels > 100000000ULL || (force_strip && processed_height > 512));
 
-    // so we need to turn temporarily disable in-pipe late downsampling iop.
+  uint8_t *outbuf = NULL;
+  uint8_t *buf8 = NULL;
+  uint8_t *strip_outbuf = NULL;
 
-    // find the finalscale module
-    dt_dev_pixelpipe_iop_t *finalscale = NULL;
+  dt_dev_pixelpipe_iop_t *finalscale = NULL;
+  if(!hq_process)
+  {
+    for(const GList *nodes = g_list_last(pipe.nodes);
+        nodes;
+        nodes = g_list_previous(nodes))
     {
-      for(const GList *nodes = g_list_last(pipe.nodes);
-          nodes;
-          nodes = g_list_previous(nodes))
+      dt_dev_pixelpipe_iop_t *node = nodes->data;
+      if(dt_iop_module_is_finalscale(node->module))
       {
-        dt_dev_pixelpipe_iop_t *node = nodes->data;
-        if(dt_iop_module_is_finalscale(node->module))
+        finalscale = node;
+        break;
+      }
+    }
+    if(finalscale) finalscale->enabled = FALSE;
+  }
+
+  if(use_strip_export)
+  {
+    const size_t dst_bpp_bytes = (bpp == 8) ? 4u : ((bpp == 16) ? 8u : 16u);
+    const size_t dst_total_bytes = total_out_pixels * dst_bpp_bytes;
+    strip_outbuf = (uint8_t *)dt_alloc_aligned(dst_total_bytes);
+    if(!strip_outbuf)
+    {
+      dt_print(DT_DEBUG_ALWAYS,
+               "[dt_imageio_export_with_flags] OOM allocating %.1f MB assembled export buffer",
+               (double)dst_total_bytes / (1024.0 * 1024.0));
+      dt_control_log(_("not enough memory to process ultra-large image (%.1f GB required)"),
+                     (double)dst_total_bytes / (1024.0 * 1024.0 * 1024.0));
+      if(finalscale) finalscale->enabled = TRUE;
+      goto error;
+    }
+
+    const size_t row_f4_bytes = (size_t)processed_width * 16u;
+    const int target_strip_h = force_strip
+                               ? 256
+                               : (int)CLAMP((256ULL * 1024ULL * 1024ULL) / MAX(row_f4_bytes, 1u), 256ULL, 2048ULL);
+    const int halo = 64;
+
+    dt_print(DT_DEBUG_IMAGEIO | DT_DEBUG_PERF,
+             "[strip_export] exporting %dx%d (%d-bit) in %d-row strips (halo=%d) to cut peak RAM",
+             processed_width, processed_height, bpp, target_strip_h, halo);
+
+    gboolean strip_ok = TRUE;
+    for(int y0 = 0; y0 < processed_height; y0 += target_strip_h)
+    {
+      const int y1 = MIN(processed_height, y0 + target_strip_h);
+      const int y0_req = MAX(0, y0 - halo);
+      const int y1_req = MIN(processed_height, y1 + halo);
+      const int h_req = y1_req - y0_req;
+
+      dt_dev_pixelpipe_process_no_gamma(&pipe, &dev, 0, y0_req,
+                                        processed_width, h_req, scale);
+      if(!pipe.backbuf)
+      {
+        strip_ok = FALSE;
+        break;
+      }
+
+      const float *const src_f = (const float *)pipe.backbuf;
+      const int src_y_off = y0 - y0_req;
+      const int valid_rows = y1 - y0;
+
+      if(bpp == 8)
+      {
+        DT_OMP_FOR()
+        for(int r = 0; r < valid_rows; r++)
         {
-          finalscale = node;
-          break;
+          const size_t srow = (size_t)4 * (size_t)processed_width * (size_t)(src_y_off + r);
+          const size_t drow = (size_t)4 * (size_t)processed_width * (size_t)(y0 + r);
+          dt_display_to_8bit_pixels(src_f + srow, strip_outbuf + drow, processed_width,
+                                    display_byteorder);
         }
+      }
+      else if(bpp == 16)
+      {
+        uint16_t *const dst16 = (uint16_t *)strip_outbuf;
+        DT_OMP_FOR()
+        for(int r = 0; r < valid_rows; r++)
+        {
+          const float *const srow = src_f + (size_t)4 * (size_t)processed_width * (size_t)(src_y_off + r);
+          uint16_t *const drow = dst16 + (size_t)4 * (size_t)processed_width * (size_t)(y0 + r);
+          for(int x = 0; x < processed_width; x++)
+          {
+            const size_t k = (size_t)4 * (size_t)x;
+            drow[k + 0] = (uint16_t)roundf(CLAMP(srow[k + 0] * 0xffff, 0.0f, (float)0xffff));
+            drow[k + 1] = (uint16_t)roundf(CLAMP(srow[k + 1] * 0xffff, 0.0f, (float)0xffff));
+            drow[k + 2] = (uint16_t)roundf(CLAMP(srow[k + 2] * 0xffff, 0.0f, (float)0xffff));
+            drow[k + 3] = 0;
+          }
+        }
+      }
+      else
+      {
+        const size_t copy_bytes = (size_t)valid_rows * (size_t)processed_width * 16u;
+        memcpy(strip_outbuf + (size_t)y0 * (size_t)processed_width * 16u,
+               src_f + (size_t)src_y_off * (size_t)processed_width * 4u,
+               copy_bytes);
       }
     }
 
-    if(finalscale) finalscale->enabled = FALSE;
+    if(finalscale) finalscale->enabled = TRUE;
 
+    if(!strip_ok)
+    {
+      dt_free_align(strip_outbuf);
+      strip_outbuf = NULL;
+      goto error;
+    }
+
+    /* Release strip pipe cache before disk encoding */
+    dt_dev_pixelpipe_cache_flush(&pipe);
+    outbuf = strip_outbuf;
+  }
+  else
+  {
     dt_dev_pixelpipe_process_no_gamma(&pipe, &dev, 0, 0,
                                       processed_width, processed_height, scale);
-
     if(finalscale) finalscale->enabled = TRUE;
+    outbuf = pipe.backbuf;
   }
+
   dt_show_times(&start,
                 thumbnail_export
                   ? "[dev_process_thumbnail] pixel pipeline processing"
                   : "[dev_process_export] pixel pipeline processing");
 
-  uint8_t *outbuf = pipe.backbuf;
   if(outbuf == NULL)
   {
     dt_print(DT_DEBUG_IMAGEIO,
@@ -2429,9 +2524,8 @@ gboolean dt_imageio_export_with_flags(const dt_imgid_t imgid,
     goto error;
   }
 
-  // downconversion to low-precision formats:
-  uint8_t *buf8 = NULL;
-  if(bpp == 8)
+  // downconversion to low-precision formats (already done per-strip when use_strip_export is TRUE):
+  if(!use_strip_export && bpp == 8)
   {
     // into a buffer of its own: in place, a pixel's bytes land on the floats
     // of an earlier pixel, which another thread may not have read yet
@@ -2452,7 +2546,7 @@ gboolean dt_imageio_export_with_flags(const dt_imgid_t imgid,
     }
     outbuf = buf8;
   }
-  else if(bpp == 16)
+  else if(!use_strip_export && bpp == 16)
   {
     // uint16_t per color channel
     float *buff = (float *)outbuf;
@@ -2523,6 +2617,7 @@ gboolean dt_imageio_export_with_flags(const dt_imgid_t imgid,
                               &pipe, export_masks)) != 0;
   }
   dt_free_align(buf8);
+  dt_free_align(strip_outbuf);
 
   if(res)
     goto error;
