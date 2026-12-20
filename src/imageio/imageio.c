@@ -49,9 +49,12 @@ void dt_imageio_set_load_progress(const dt_imgid_t imgid, const float progress)
   const gint new_milli = (gint)(CLAMP(progress, 0.0f, 1.0f) * 1000.0f);
   const gint old_imgid = g_atomic_int_get(&_g_load_prog_imgid);
   const gint old_milli = g_atomic_int_get(&_g_load_prog_milli);
+  /* Enforce monotonic progress for the same image so concurrent pipes never jump backwards or flicker */
+  if(old_imgid == (gint)imgid && old_milli >= 0 && new_milli <= old_milli)
+    return;
   g_atomic_int_set(&_g_load_prog_imgid, (gint)imgid);
   g_atomic_int_set(&_g_load_prog_milli, new_milli);
-  if(darktable.gui && (old_imgid != (gint)imgid || (new_milli - old_milli) >= 20 || new_milli < old_milli))
+  if(darktable.gui && (old_imgid != (gint)imgid || (new_milli - old_milli) >= 30))
     dt_control_queue_redraw_center();
 }
 
