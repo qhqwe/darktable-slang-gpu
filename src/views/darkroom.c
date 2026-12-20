@@ -415,6 +415,8 @@ static void _darkroom_pickers_draw(dt_view_t *self,
                                    cairo_t *cri,
                                    const float wd,
                                    const float ht,
+                                   const float zoom_x,
+                                   const float zoom_y,
                                    const float zoom_scale,
                                    GSList *samples,
                                    const gboolean is_primary_sample)
@@ -449,17 +451,29 @@ static void _darkroom_pickers_draw(dt_view_t *self,
     // FIXME: instead of going to all this effort to show how error-prone a preview pipe sample can be, just produce a better point sample
     gboolean show_preview_pixel_scale = TRUE;
 
+    // Align picker overlay to exact full.pipe rendered image dimensions rather than
+    // integer-rounded preview_pipe dimensions so ultra-wide/tall film strips have
+    // zero offset along the long edge.
+    const float iscale = (dev->preview_pipe && dev->preview_pipe->iscale > 0.0f)
+                         ? dev->preview_pipe->iscale : 1.0f;
+    const double full_w_u = (dev->full.pipe && dev->full.pipe->processed_width > 0)
+                            ? ((double)dev->full.pipe->processed_width / (double)iscale) : (double)wd;
+    const double full_h_u = (dev->full.pipe && dev->full.pipe->processed_height > 0)
+                            ? ((double)dev->full.pipe->processed_height / (double)iscale) : (double)ht;
+    const double vp_cx = (0.5 + (double)zoom_x) * (double)wd;
+    const double vp_cy = (0.5 + (double)zoom_y) * (double)ht;
+
     double x = 0.0;
     double y = 0.0;
     // overlays are aligned with pixels for a clean look
     if(sample->size == DT_LIB_COLORPICKER_SIZE_BOX)
     {
       dt_boundingbox_t fbox;
-      dt_color_picker_transform_box(dev, 2, sample->box, fbox, FALSE);
-      x = fbox[0];
-      y = fbox[1];
-      double w = fbox[2];
-      double h = fbox[3];
+      dt_color_picker_transform_box(dev, 2, sample->box, fbox, TRUE);
+      x = vp_cx + ((double)fbox[0] - 0.5 - (double)zoom_x) * full_w_u;
+      y = vp_cy + ((double)fbox[1] - 0.5 - (double)zoom_y) * full_h_u;
+      double w = vp_cx + ((double)fbox[2] - 0.5 - (double)zoom_x) * full_w_u;
+      double h = vp_cy + ((double)fbox[3] - 0.5 - (double)zoom_y) * full_h_u;
       cairo_user_to_device(cri, &x, &y);
       cairo_user_to_device(cri, &w, &h);
       x=round(x+0.5)-0.5;
@@ -485,9 +499,9 @@ static void _darkroom_pickers_draw(dt_view_t *self,
          but this gets particularly tricky to do with iop pickers with transformations after them in the pipeline
       */
       dt_boundingbox_t fbox;
-      dt_color_picker_transform_box(dev, 1, sample->point, fbox, FALSE);
-      x = fbox[0];
-      y = fbox[1];
+      dt_color_picker_transform_box(dev, 1, sample->point, fbox, TRUE);
+      x = vp_cx + ((double)fbox[0] - 0.5 - (double)zoom_x) * full_w_u;
+      y = vp_cy + ((double)fbox[1] - 0.5 - (double)zoom_y) * full_h_u;
       cairo_user_to_device(cri, &x, &y);
       x=round(x+0.5)-0.5;
       y=round(y+0.5)-0.5;
@@ -1273,7 +1287,7 @@ void expose(dt_view_t *self,
         "expose livesamples",
          port->pipe, NULL, DT_DEVICE_NONE, NULL, NULL, "%dx%d, px=%d py=%d",
          width, height, pointerx, pointery);
-    _darkroom_pickers_draw(self, cri, wd, ht, zoom_scale,
+    _darkroom_pickers_draw(self, cri, wd, ht, zoom_x, zoom_y, zoom_scale,
                            darktable.lib->proxy.colorpicker.live_samples, FALSE);
   }
 
@@ -1290,7 +1304,7 @@ void expose(dt_view_t *self,
          width, height, pointerx, pointery);
     GSList samples = { .data = darktable.lib->proxy.colorpicker.primary_sample,
                        .next = NULL };
-    _darkroom_pickers_draw(self, cri, wd, ht, zoom_scale, &samples, TRUE);
+    _darkroom_pickers_draw(self, cri, wd, ht, zoom_x, zoom_y, zoom_scale, &samples, TRUE);
   }
 
   cairo_restore(cri);

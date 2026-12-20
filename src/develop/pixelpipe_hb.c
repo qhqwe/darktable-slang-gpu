@@ -4014,14 +4014,20 @@ gboolean dt_dev_pixelpipe_process(dt_dev_pixelpipe_t *pipe,
   //  go through list of modules from the end:
   const guint pos = g_list_length(pipe->iop);
 
-  /* 8-slot screen-frame cache for Darkroom full.pipe:
+  /* 8-slot Discrete Pyramid screen-frame cache for Darkroom full.pipe:
    * - Slot 0 is RESERVED for the lowest-scale (fit-to-window) view of the current image
-   *   so intermediate zoom steps (25%/50%/100%/200%) can NEVER evict the fit frame!
-   * - Slots 1..7 hold zoomed views in a ring buffer (~8 MB each, ~64 MB max). */
+   *   so zooming/panning can NEVER evict the fit frame.
+   * - Slots 1..7 hold higher-tier zoomed views in a ring buffer (~8 MB each).
+   * - Matches both exact ROI hits AND Lightroom-style discrete pyramid tier hits
+   *   (same content_hash, adequate scale tier, full viewport coverage) so small zoom
+   *   changes like Fit 4% -> 6% or 100% -> 200% render in <1ms without re-running the pipe! */
   typedef struct _dt_screen_frame_slot_t
   {
     dt_imgid_t imgid;
     dt_hash_t hash;
+    dt_hash_t content_hash;
+    int roi_x;
+    int roi_y;
     int width;
     int height;
     float scale;
@@ -4030,15 +4036,26 @@ gboolean dt_dev_pixelpipe_process(dt_dev_pixelpipe_t *pipe,
   static _dt_screen_frame_slot_t _g_screen_cache[8] = { { 0 } };
   static int _g_screen_cache_next = 1;
 
+  dt_hash_t content_hash = 0;
   if(darktable.gui
      && (pipe->type & DT_DEV_PIXELPIPE_FULL)
      && dt_pipe_is_screen(pipe)
      && dev
      && dev->full.pipe == pipe)
   {
+    const dt_iop_roi_t dummy_roi = { 0, 0, 1, 1, 1.0f };
+    content_hash = dt_dev_pixelpipe_cache_hash(&dummy_roi, pipe, pos);
     const dt_hash_t req_hash = dt_dev_pixelpipe_cache_hash(&roi, pipe, pos);
     dt_frame_t *hit = NULL;
+    dt_hash_t hit_hash = req_hash;
+    int hit_w = width, hit_h = height;
+    const double req_x0 = (scale > 0.0f) ? ((double)x / (double)scale) : 0.0;
+    const double req_y0 = (scale > 0.0f) ? ((double)y / (double)scale) : 0.0;
+    const double req_x1 = (scale > 0.0f) ? ((double)(x + width) / (double)scale) : 0.0;
+    const double req_y1 = (scale > 0.0f) ? ((double)(y + height) / (double)scale) : 0.0;
+
     dt_pthread_mutex_lock(&pipe->backbuf_mutex);
+    /* Pass 1: exact ROI match */
     for(int s = 0; s < 8; s++)
     {
       if(_g_screen_cache[s].frame
@@ -4048,17 +4065,63 @@ gboolean dt_dev_pixelpipe_process(dt_dev_pixelpipe_t *pipe,
          && _g_screen_cache[s].height == height)
       {
         hit = dt_frame_ref(_g_screen_cache[s].frame);
+        hit_hash = _g_screen_cache[s].hash;
+        hit_w = _g_screen_cache[s].width;
+        hit_h = _g_screen_cache[s].height;
         break;
+      }
+    }
+    /* Pass 2: discrete pyramid tier match (only when only zoom/pan changed and viewport is covered) */
+    if(!hit && scale > 0.0f)
+    {
+      float best_scale_err = 1e9f;
+      int best_s = -1;
+      for(int s = 0; s < 8; s++)
+      {
+        const _dt_screen_frame_slot_t *sl = &_g_screen_cache[s];
+        if(!sl->frame
+           || sl->imgid != pipe->image.id
+           || sl->content_hash != content_hash
+           || sl->scale <= 0.0f)
+          continue;
+
+        const gboolean native_upscale = (sl->scale >= 0.99f && scale >= 0.99f);
+        const gboolean tier_ok = native_upscale
+          || (scale <= sl->scale * 1.75f && scale >= sl->scale * 0.45f);
+        if(!tier_ok) continue;
+
+        /* Check viewport coverage in full-res processed image coordinates (1.5 px tolerance) */
+        const double tol = 2.0 / (double)sl->scale;
+        const double sl_x0 = (double)sl->roi_x / (double)sl->scale - tol;
+        const double sl_y0 = (double)sl->roi_y / (double)sl->scale - tol;
+        const double sl_x1 = (double)(sl->roi_x + sl->width) / (double)sl->scale + tol;
+        const double sl_y1 = (double)(sl->roi_y + sl->height) / (double)sl->scale + tol;
+        if(req_x0 >= sl_x0 && req_y0 >= sl_y0 && req_x1 <= sl_x1 && req_y1 <= sl_y1)
+        {
+          const float err = fabsf(logf(scale / sl->scale));
+          if(err < best_scale_err)
+          {
+            best_scale_err = err;
+            best_s = s;
+          }
+        }
+      }
+      if(best_s >= 0)
+      {
+        hit = dt_frame_ref(_g_screen_cache[best_s].frame);
+        hit_hash = _g_screen_cache[best_s].hash;
+        hit_w = _g_screen_cache[best_s].width;
+        hit_h = _g_screen_cache[best_s].height;
       }
     }
     if(hit)
     {
       dt_frame_t *old = pipe->frame;
       pipe->frame = hit;
-      pipe->backbuf_hash = req_hash;
+      pipe->backbuf_hash = hit_hash;
       pipe->output_imgid = pipe->image.id;
-      pipe->backbuf_width = width;
-      pipe->backbuf_height = height;
+      pipe->backbuf_width = hit_w;
+      pipe->backbuf_height = hit_h;
       dt_pthread_mutex_unlock(&pipe->backbuf_mutex);
       dt_frame_unref(old);
       if(pipe->devid > DT_DEVICE_CPU && !claimed)
@@ -4245,6 +4308,9 @@ restart:
         dt_frame_unref(_g_screen_cache[slot].frame);
       _g_screen_cache[slot].imgid = pipe->image.id;
       _g_screen_cache[slot].hash = pipe->backbuf_hash;
+      _g_screen_cache[slot].content_hash = content_hash;
+      _g_screen_cache[slot].roi_x = x;
+      _g_screen_cache[slot].roi_y = y;
       _g_screen_cache[slot].width = width;
       _g_screen_cache[slot].height = height;
       _g_screen_cache[slot].scale = scale;

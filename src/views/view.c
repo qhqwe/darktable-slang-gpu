@@ -2090,10 +2090,13 @@ static void _paint_surface(cairo_t *cr,
 
   // Check if we should use the preview pipe for fallback rendering
   // This is only valid for the main develop (not for pinned images which have dev != darktable.develop)
+  const gboolean scale_outside_pyramid =
+    !(buf_scale >= 0.99f && backbuf_scale >= 0.99f) &&
+    (backbuf_scale > buf_scale * 1.75f || backbuf_scale < buf_scale * 0.45f);
   const gboolean use_preview_fallback =
     own_frame && (dev == darktable.develop) && preview && pp->output_imgid == dev->image_storage.id &&
     (port->pipe->output_imgid != dev->image_storage.id ||
-     fabsf(backbuf_scale / buf_scale - 1.0f) > .09f ||
+     scale_outside_pyramid ||
      floor(maxw / 2 / back_scale) - 1 > MIN(-cov_trans_x, cov_trans_x + buf_width) ||
      floor(maxh / 2 / back_scale) - 1 > MIN(-cov_trans_y, cov_trans_y + buf_height)) &&
     (port == &dev->full || port == &dev->preview2);
@@ -2147,7 +2150,10 @@ static void _paint_surface(cairo_t *cr,
 
     cairo_scale(cr, back_scale, back_scale);
     _match_rotation(cr, pts, trans_x, trans_y, buf_width, buf_height);
-    dt_presenter_image(cr, 0, 0, frame, CAIRO_FILTER_FAST);
+    const cairo_filter_t paint_filter =
+      (fabs(back_scale - 1.0) > 1e-3 && buf_scale < 0.99f)
+      ? CAIRO_FILTER_BILINEAR : CAIRO_FILTER_FAST;
+    dt_presenter_image(cr, 0, 0, frame, paint_filter);
     if(darktable.gui->show_focus_peaking
        && window != DT_WINDOW_SLIDESHOW)
     {
