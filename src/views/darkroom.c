@@ -1019,6 +1019,34 @@ void expose(dt_view_t *self,
       dt_gui_gtk_set_source_rgb(cri, DT_GUI_COLOR_DARKROOM_BG);
       cairo_paint(cri);
 
+      /* Lightroom-style instant low-res preview backdrop while full-res image loads */
+      dt_mipmap_buffer_t preview_mbuf;
+      dt_mipmap_cache_get(&preview_mbuf, dev->image_storage.id, DT_MIPMAP_3,
+                          DT_MIPMAP_BEST_EFFORT, 'r');
+      if(preview_mbuf.buf && preview_mbuf.width > 0 && preview_mbuf.height > 0)
+      {
+        const int p_stride = cairo_format_stride_for_width(CAIRO_FORMAT_RGB24, preview_mbuf.width);
+        cairo_surface_t *p_surf = cairo_image_surface_create_for_data(
+            preview_mbuf.buf, CAIRO_FORMAT_RGB24,
+            preview_mbuf.width, preview_mbuf.height, p_stride);
+        if(p_surf && cairo_surface_status(p_surf) == CAIRO_STATUS_SUCCESS)
+        {
+          const double fit_s = fmin((double)width / (double)preview_mbuf.width,
+                                    (double)height / (double)preview_mbuf.height) * 0.96;
+          const double ox = (width - preview_mbuf.width * fit_s) * 0.5;
+          const double oy = (height - preview_mbuf.height * fit_s) * 0.5;
+          cairo_save(cri);
+          cairo_translate(cri, ox, oy);
+          cairo_scale(cri, fit_s, fit_s);
+          cairo_set_source_surface(cri, p_surf, 0.0, 0.0);
+          cairo_pattern_set_filter(cairo_get_source(cri), CAIRO_FILTER_BILINEAR);
+          cairo_paint(cri);
+          cairo_restore(cri);
+        }
+        if(p_surf) cairo_surface_destroy(p_surf);
+      }
+      dt_mipmap_cache_release(&preview_mbuf);
+
       // waiting message
       PangoRectangle ink;
       PangoLayout *layout;

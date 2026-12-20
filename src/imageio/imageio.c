@@ -1933,13 +1933,6 @@ static dt_imageio_retval_t _dt_open_uncompressed_rgbi_dng(dt_image_t *img,
     free(tbl);
   }
 
-  const uint64_t total_px = (uint64_t)best.width * (uint64_t)best.height;
-  if(total_px >= 50000000ULL)
-  {
-    dt_control_log(_("loading ultra-large film scan (%u×%u, %.0f MP)..."),
-                   best.width, best.height, (double)total_px / 1.0e6);
-  }
-
   float *out = (float *)dt_mipmap_cache_alloc(mbuf, img);
   if(!out)
   {
