@@ -1167,9 +1167,33 @@ void expose(dt_view_t *self,
         const double bar_w = DT_PIXEL_APPLY_DPI(280);
         const double bar_h = DT_PIXEL_APPLY_DPI(7);
         const double xc = width * 0.5;
+        const double yc = height * 0.88 - DT_PIXEL_APPLY_DPI(10);
         const double bar_x = xc - bar_w * 0.5;
-        const double bar_y = height * 0.88 + DT_PIXEL_APPLY_DPI(2);
+        const double bar_y = yc + DT_PIXEL_APPLY_DPI(12);
         const double r = bar_h * 0.5;
+        const int pct = (int)(CLAMP(p, 0.0f, 1.0f) * 100.0f + 0.5f);
+        char *prog_txt = g_strdup_printf("%s  %d%%",
+                                         C_("darkroom", "loading ..."), pct);
+        const float fontsize = DT_PIXEL_APPLY_DPI(14);
+        PangoRectangle ink;
+        PangoFontDescription *desc = dt_gui_get_font();
+        pango_font_description_set_absolute_size(desc, fontsize * PANGO_SCALE);
+        pango_font_description_set_weight(desc, PANGO_WEIGHT_BOLD);
+        PangoLayout *layout = pango_cairo_create_layout(cri);
+        pango_layout_set_font_description(layout, desc);
+        pango_layout_set_text(layout, prog_txt, -1);
+        pango_layout_get_pixel_extents(layout, &ink, NULL);
+        cairo_move_to(cri, xc - ink.width * 0.5, yc + 1.0 / 3.0 * fontsize - fontsize);
+        pango_cairo_layout_path(cri, layout);
+        cairo_set_line_width(cri, 2.0);
+        dt_gui_gtk_set_source_rgb(cri, DT_GUI_COLOR_LOG_BG);
+        cairo_stroke_preserve(cri);
+        dt_gui_gtk_set_source_rgb(cri, DT_GUI_COLOR_LOG_FG);
+        cairo_fill(cri);
+        pango_font_description_free(desc);
+        g_object_unref(layout);
+        g_free(prog_txt);
+
         cairo_save(cri);
         cairo_new_sub_path(cri);
         cairo_arc(cri, bar_x + bar_w - r, bar_y + r, r, -M_PI * 0.5, M_PI * 0.5);
