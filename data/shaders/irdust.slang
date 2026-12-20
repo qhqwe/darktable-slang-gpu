@@ -29,6 +29,7 @@ struct IrDustParams
   int tile_x0;          /* global tile origin X for seamless grain */
   int tile_y0;          /* global tile origin Y for seamless grain */
   int dilate_axis;      /* 0 = horizontal, 1 = vertical */
+  float shadow_protect; /* 0..1 dense reversal shadow detail protection */
 };
 
 [[vk::binding(0, 0)]] ConstantBuffer<IrDustParams> p : register(b0);
@@ -115,8 +116,9 @@ void irdust_prepare(uint3 tid : SV_DispatchThreadID)
   const float log_r = 0.50f * lr_c + 0.125f * (lr_l + lr_r + lr_u + lr_d);
   const float log_ir_clean = log_ir - p.crosstalk_alpha * (log_r - p.log_r_ref);
   const float ir_vis = clamp(exp(log_ir_clean), 0.0f, 1.5f);
+  const float luma = 0.2126f * pix.x + 0.7152f * pix.y + 0.0722f * pix.z;
 
-  out1[idx] = float4(log_ir_clean, log_ir_clean, ir_vis, ir_shifted);
+  out1[idx] = float4(log_ir_clean, log_ir_clean, ir_vis, luma);
 }
 
 /* 2. Compute positive interference crest energy & raw dust optical-density dip */
@@ -142,7 +144,7 @@ void irdust_newton_prep(uint3 tid : SV_DispatchThreadID)
   const float l_sig = 0.90f * feat.x + 0.10f * ir_tiny.x;
   const float d_raw = max(0.0f, l_bg - l_sig);
 
-  out1[idx] = float4(pos_crest, d_raw, feat.z, 0.0f);
+  out1[idx] = float4(pos_crest, d_raw, feat.z, feat.w);
 }
 
 /* 3. Cancel symmetric Newton's ring troughs & compute core + candidate hysteresis masks */
@@ -158,7 +160,12 @@ void irdust_mask_seed(uint3 tid : SV_DispatchThreadID)
   const float4 nr_buf   = buf1[idx];
   const float4 ring_env = buf2[idx];
 
-  const float d_clean = max(0.0f, nr_buf.y - (4.5f * p.newton_weight) * ring_env.x);
+  const float luma = nr_buf.w;
+  /* Dense reversal shadow protection (e.g. RVP/Velvia dark towers & mountain silhouettes):
+     when RGB is very dark (< 0.06), smoothly raise effective threshold to reject residual dye crosstalk */
+  const float dark_factor = 1.0f - smoothstep(0.004f, 0.065f, luma);
+  const float shadow_pen = p.shadow_protect * 0.26f * dark_factor;
+  const float d_clean = max(0.0f, nr_buf.y - (4.5f * p.newton_weight) * ring_env.x - shadow_pen);
   const float m_core = smoothstep(p.thresh_high * 0.85f, p.thresh_high * 1.15f, d_clean);
   const float m_cand = smoothstep(p.thresh_low * 0.85f, max(p.thresh_high, p.thresh_low * 1.05f), d_clean);
 

@@ -1933,6 +1933,13 @@ static dt_imageio_retval_t _dt_open_uncompressed_rgbi_dng(dt_image_t *img,
     free(tbl);
   }
 
+  const uint64_t total_px = (uint64_t)best.width * (uint64_t)best.height;
+  if(total_px >= 50000000ULL)
+  {
+    dt_control_log(_("loading ultra-large film scan (%u×%u, %.0f MP)..."),
+                   best.width, best.height, (double)total_px / 1.0e6);
+  }
+
   float *out = (float *)dt_mipmap_cache_alloc(mbuf, img);
   if(!out)
   {
@@ -2078,30 +2085,28 @@ gboolean dt_imageio_export_with_flags(const dt_imgid_t imgid,
   uint8_t *fast_proxy_icc = NULL;
   if(thumbnail_export && !high_quality)
   {
-    /* Reuse full mipmap if already hot in RAM; otherwise stride-decode a low-res proxy for huge uncompressed DNG/TIFF scans */
-    dt_mipmap_cache_get(&buf, imgid, DT_MIPMAP_FULL, DT_MIPMAP_TESTLOCK, 'r');
-    if(!buf.buf)
-    {
-      dt_image_t proxy_img;
-      const dt_image_t *cached_img = dt_image_cache_get(imgid, 'r');
-      proxy_img = *cached_img;
-      dt_image_cache_read_release(cached_img);
+    /* ALWAYS prefer fast stride-decoded low-res proxy for huge uncompressed DNG/TIFF scans
+       even if DT_MIPMAP_FULL (e.g. 480MP / 7.68GB) is already hot in RAM from Darkroom,
+       so applying heavy styles (cacorrectrgb + diffuse + sharpen) regenerates thumbnails in <0.3s instead of >60s. */
+    dt_image_t proxy_img;
+    const dt_image_t *cached_img = dt_image_cache_get(imgid, 'r');
+    proxy_img = *cached_img;
+    dt_image_cache_read_release(cached_img);
 
-      int pw = 0, ph = 0;
-      float p_iscale = 1.0f;
-      fast_proxy_buf = _dt_try_load_fast_rgb_thumb_proxy(&proxy_img,
-                                                         format_params ? format_params->max_width : 720,
-                                                         format_params ? format_params->max_height : 720,
-                                                         &pw, &ph, &p_iscale,
-                                                         &fast_proxy_icc);
-      if(fast_proxy_buf)
-      {
-        buf.buf = (uint8_t *)fast_proxy_buf;
-        buf.width = pw;
-        buf.height = ph;
-        buf.iscale = p_iscale;
-        dt_dev_load_image_proxy(&dev, imgid, &proxy_img);
-      }
+    int pw = 0, ph = 0;
+    float p_iscale = 1.0f;
+    fast_proxy_buf = _dt_try_load_fast_rgb_thumb_proxy(&proxy_img,
+                                                       format_params ? format_params->max_width : 720,
+                                                       format_params ? format_params->max_height : 720,
+                                                       &pw, &ph, &p_iscale,
+                                                       &fast_proxy_icc);
+    if(fast_proxy_buf)
+    {
+      buf.buf = (uint8_t *)fast_proxy_buf;
+      buf.width = pw;
+      buf.height = ph;
+      buf.iscale = p_iscale;
+      dt_dev_load_image_proxy(&dev, imgid, &proxy_img);
     }
   }
   if(!fast_proxy_buf)
@@ -2432,6 +2437,8 @@ gboolean dt_imageio_export_with_flags(const dt_imgid_t imgid,
     dt_print(DT_DEBUG_IMAGEIO | DT_DEBUG_PERF,
              "[strip_export] exporting %dx%d (%d-bit) in %d-row strips (halo=%d) to cut peak RAM",
              processed_width, processed_height, bpp, target_strip_h, halo);
+    dt_control_log(_("exporting ultra-large image (%dx%d) in low-memory strips..."),
+                   processed_width, processed_height);
 
     gboolean strip_ok = TRUE;
     for(int y0 = 0; y0 < processed_height; y0 += target_strip_h)

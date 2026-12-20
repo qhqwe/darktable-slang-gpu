@@ -755,6 +755,7 @@ typedef struct _irdust_ubo_t
   int32_t tile_x0;
   int32_t tile_y0;
   int32_t dilate_axis;
+  float shadow_protect;
 } _irdust_ubo_t;
 
 dt_gpu_status_t dt_gpu_op_irdust(dt_gpu_ctx_t *ctx,
@@ -811,6 +812,7 @@ dt_gpu_status_t dt_gpu_op_irdust(dt_gpu_ctx_t *ctx,
     .tile_x0         = params->tile_x0,
     .tile_y0         = params->tile_y0,
     .dilate_axis     = 0,
+    .shadow_protect  = params->shadow_protect,
   };
 
   dt_gpu_begin_batch(ctx);

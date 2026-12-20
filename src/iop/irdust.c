@@ -59,7 +59,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-DT_MODULE_INTROSPECTION(1, dt_iop_irdust_params_t)
+DT_MODULE_INTROSPECTION(2, dt_iop_irdust_params_t)
 
 typedef enum dt_iop_irdust_display_t
 {
@@ -79,6 +79,7 @@ typedef struct dt_iop_irdust_params_t
   gboolean auto_crosstalk;  // $DEFAULT: TRUE $DESCRIPTION: "automatic red-leakage compensation"
   float crosstalk;          // $MIN: -100.0 $MAX: 100.0 $DEFAULT: 0.0 $DESCRIPTION: "red-leakage fine tune"
   float grain_restore;      // $MIN: 0.0 $MAX: 150.0 $DEFAULT: 85.0 $DESCRIPTION: "film grain restoration"
+  float shadow_protect;     // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 30.0 $DESCRIPTION: "dark detail protection"
 } dt_iop_irdust_params_t;
 
 typedef dt_iop_irdust_params_t dt_iop_irdust_data_t;
@@ -95,9 +96,54 @@ typedef struct dt_iop_irdust_gui_data_t
   GtkWidget *shift_y;
   GtkWidget *auto_crosstalk;
   GtkWidget *crosstalk;
+  GtkWidget *shadow_protect;
   GtkWidget *grain_restore;
   dt_iop_irdust_display_t display_mode;
 } dt_iop_irdust_gui_data_t;
+
+int legacy_params(dt_iop_module_t *self,
+                  const void *const old_params,
+                  const int old_version,
+                  void **new_params,
+                  int32_t *new_params_size,
+                  int *new_version)
+{
+  (void)self;
+  if(old_version == 1)
+  {
+    typedef struct dt_iop_irdust_params_v1_t
+    {
+      float sensitivity;
+      float mask_expand;
+      float max_radius;
+      float newton_suppression;
+      float shift_x;
+      float shift_y;
+      gboolean auto_crosstalk;
+      float crosstalk;
+      float grain_restore;
+    } dt_iop_irdust_params_v1_t;
+
+    const dt_iop_irdust_params_v1_t *o = (const dt_iop_irdust_params_v1_t *)old_params;
+    dt_iop_irdust_params_t *n = calloc(1, sizeof(dt_iop_irdust_params_t));
+    n->sensitivity        = o->sensitivity;
+    n->mask_expand        = o->mask_expand;
+    n->max_radius         = o->max_radius;
+    n->newton_suppression = o->newton_suppression;
+    n->shift_x            = o->shift_x;
+    n->shift_y            = o->shift_y;
+    n->auto_crosstalk     = o->auto_crosstalk;
+    n->crosstalk          = o->crosstalk;
+    n->grain_restore      = o->grain_restore;
+    n->shadow_protect     = 30.0f;
+
+    *new_params = n;
+    *new_params_size = (int32_t)sizeof(dt_iop_irdust_params_t);
+    *new_version = 2;
+    return 0;
+  }
+  return 1;
+}
 
 const char *name()
 {
@@ -156,6 +202,7 @@ typedef struct _irdust_runtime_cfg_t
   float thresh_low;
   float expand_radius;
   float grain_amount;
+  float shadow_protect;
   float sigma_tiny;
   float sigma_med;
   float sigma_broad;
@@ -267,6 +314,7 @@ static void _irdust_compute_spatial_cfg(const dt_iop_irdust_data_t *const d,
 
   out_cfg->newton_weight = CLAMP(d->newton_suppression * 0.01f, 0.0f, 1.0f);
   out_cfg->grain_amount  = CLAMP(d->grain_restore * 0.01f, 0.0f, 1.5f);
+  out_cfg->shadow_protect = CLAMP(d->shadow_protect * 0.01f, 0.0f, 1.0f);
   out_cfg->log_r_ref     = -1.2f;
   out_cfg->crosstalk_alpha = CLAMP(d->crosstalk * 0.004f, -0.50f, 0.65f);
 
@@ -309,7 +357,7 @@ static gboolean _irdust_analyze_ir_and_crosstalk(const float *const restrict in,
       ir_min = fminf(ir_min, ir_raw);
       ir_max = fmaxf(ir_max, ir_raw);
 
-      if(r_val > 0.015f && r_val < 0.96f && ir_raw > 0.05f)
+      if(r_val > 0.001f && r_val < 0.96f && ir_raw > 0.05f)
       {
         const float ir_s = _irdust_sample_ir_bilinear(in, (float)x + cfg->shift_x, (float)y + cfg->shift_y, width, height);
         if(ir_s > 0.05f)
@@ -350,7 +398,7 @@ static gboolean _irdust_analyze_ir_and_crosstalk(const float *const restrict in,
       {
         const size_t idx = ((size_t)y * (size_t)width + (size_t)x) * 4;
         const float r_val = in[idx + 0];
-        if(r_val <= 0.015f || r_val >= 0.96f) continue;
+        if(r_val <= 0.001f || r_val >= 0.96f) continue;
 
         const float ir_s = _irdust_sample_ir_bilinear(in, (float)x + cfg->shift_x, (float)y + cfg->shift_y, width, height);
         if(ir_s <= ir_floor) continue;
@@ -634,7 +682,7 @@ void process(dt_iop_module_t *self,
       feat[idx + 0] = log_ir_clean;
       feat[idx + 1] = log_ir_clean;
       feat[idx + 2] = ir_vis;
-      feat[idx + 3] = ir_shifted;
+      feat[idx + 3] = 0.2126f * in[idx + 0] + 0.7152f * in[idx + 1] + 0.0722f * in[idx + 2];
     }
   }
 
@@ -662,7 +710,7 @@ void process(dt_iop_module_t *self,
     ir_tiny[k + 0] = pos_crest;
     ir_tiny[k + 1] = d_raw;
     ir_tiny[k + 2] = feat[k + 2];
-    ir_tiny[k + 3] = 0.0f;
+    ir_tiny[k + 3] = feat[k + 3];
   }
 
   /* 4. Smooth positive Newton's-ring crest envelope: ir_tiny -> feat (ring_env) */
@@ -680,7 +728,9 @@ void process(dt_iop_module_t *self,
   DT_OMP_FOR()
   for(size_t k = 0; k < npixels * 4; k += 4)
   {
-    const float d_clean = fmaxf(0.0f, ir_tiny[k + 1] - nr_gain * feat[k + 0]);
+    const float dark_factor = 1.0f - _irdust_smoothstep(0.004f, 0.065f, ir_tiny[k + 3]);
+    const float shadow_pen = cfg.shadow_protect * 0.26f * dark_factor;
+    const float d_clean = fmaxf(0.0f, ir_tiny[k + 1] - nr_gain * feat[k + 0] - shadow_pen);
     bg_med[k + 0] = _irdust_smoothstep(hi_lo, hi_hi, d_clean);
     bg_med[k + 1] = _irdust_smoothstep(lo_lo, lo_hi, d_clean);
     bg_med[k + 2] = ir_tiny[k + 2];
@@ -1078,6 +1128,7 @@ int process_gpu(dt_iop_module_t *self,
   tctx.gp.thresh_low      = cfg.thresh_low;
   tctx.gp.expand_radius   = cfg.expand_radius;
   tctx.gp.grain_amount    = cfg.grain_amount;
+  tctx.gp.shadow_protect  = cfg.shadow_protect;
   tctx.gp.sigma_tiny      = cfg.sigma_tiny;
   tctx.gp.sigma_med       = cfg.sigma_med;
   tctx.gp.sigma_broad     = cfg.sigma_broad;
@@ -1140,7 +1191,7 @@ void init_presets(dt_iop_module_so_t *self)
   dt_database_start_transaction(darktable.db);
 
   dt_gui_presets_add_generic(
-      _("standard film holder (balanced)"), self->op, self->version(),
+      _("color negative (standard)"), self->op, self->version(),
       &(dt_iop_irdust_params_t){
         .sensitivity        = 55.0f,
         .mask_expand        = 1.5f,
@@ -1151,6 +1202,55 @@ void init_presets(dt_iop_module_so_t *self)
         .auto_crosstalk     = TRUE,
         .crosstalk          = 0.0f,
         .grain_restore      = 85.0f,
+        .shadow_protect     = 15.0f,
+      },
+      sizeof(dt_iop_irdust_params_t), TRUE, DEVELOP_BLEND_CS_NONE);
+
+  dt_gui_presets_add_generic(
+      _("cinema film (ECN-2)"), self->op, self->version(),
+      &(dt_iop_irdust_params_t){
+        .sensitivity        = 50.0f,
+        .mask_expand        = 1.5f,
+        .max_radius         = 16.0f,
+        .newton_suppression = 40.0f,
+        .shift_x            = 0.0f,
+        .shift_y            = 0.0f,
+        .auto_crosstalk     = TRUE,
+        .crosstalk          = 10.0f,
+        .grain_restore      = 90.0f,
+        .shadow_protect     = 35.0f,
+      },
+      sizeof(dt_iop_irdust_params_t), TRUE, DEVELOP_BLEND_CS_NONE);
+
+  dt_gui_presets_add_generic(
+      _("reversal slide (thin / normal, e.g. RDP3)"), self->op, self->version(),
+      &(dt_iop_irdust_params_t){
+        .sensitivity        = 52.0f,
+        .mask_expand        = 1.5f,
+        .max_radius         = 16.0f,
+        .newton_suppression = 45.0f,
+        .shift_x            = 0.0f,
+        .shift_y            = 0.0f,
+        .auto_crosstalk     = TRUE,
+        .crosstalk          = 5.0f,
+        .grain_restore      = 85.0f,
+        .shadow_protect     = 45.0f,
+      },
+      sizeof(dt_iop_irdust_params_t), TRUE, DEVELOP_BLEND_CS_NONE);
+
+  dt_gui_presets_add_generic(
+      _("reversal slide (dense / RVP / Velvia / Kodachrome)"), self->op, self->version(),
+      &(dt_iop_irdust_params_t){
+        .sensitivity        = 48.0f,
+        .mask_expand        = 1.4f,
+        .max_radius         = 14.0f,
+        .newton_suppression = 50.0f,
+        .shift_x            = 0.0f,
+        .shift_y            = 0.0f,
+        .auto_crosstalk     = TRUE,
+        .crosstalk          = 15.0f,
+        .grain_restore      = 85.0f,
+        .shadow_protect     = 80.0f,
       },
       sizeof(dt_iop_irdust_params_t), TRUE, DEVELOP_BLEND_CS_NONE);
 
@@ -1166,13 +1266,14 @@ void init_presets(dt_iop_module_so_t *self)
         .auto_crosstalk     = TRUE,
         .crosstalk          = 0.0f,
         .grain_restore      = 85.0f,
+        .shadow_protect     = 35.0f,
       },
       sizeof(dt_iop_irdust_params_t), TRUE, DEVELOP_BLEND_CS_NONE);
 
   dt_gui_presets_add_generic(
       _("fine micro-dust & hairs"), self->op, self->version(),
       &(dt_iop_irdust_params_t){
-        .sensitivity        = 74.0f,
+        .sensitivity        = 70.0f,
         .mask_expand        = 1.8f,
         .max_radius         = 22.0f,
         .newton_suppression = 50.0f,
@@ -1181,21 +1282,7 @@ void init_presets(dt_iop_module_so_t *self)
         .auto_crosstalk     = TRUE,
         .crosstalk          = 0.0f,
         .grain_restore      = 95.0f,
-      },
-      sizeof(dt_iop_irdust_params_t), TRUE, DEVELOP_BLEND_CS_NONE);
-
-  dt_gui_presets_add_generic(
-      _("Kodachrome / dense slide film"), self->op, self->version(),
-      &(dt_iop_irdust_params_t){
-        .sensitivity        = 45.0f,
-        .mask_expand        = 1.4f,
-        .max_radius         = 10.0f,
-        .newton_suppression = 55.0f,
-        .shift_x            = 0.0f,
-        .shift_y            = 0.0f,
-        .auto_crosstalk     = TRUE,
-        .crosstalk          = 20.0f,
-        .grain_restore      = 85.0f,
+        .shadow_protect     = 30.0f,
       },
       sizeof(dt_iop_irdust_params_t), TRUE, DEVELOP_BLEND_CS_NONE);
 
@@ -1383,6 +1470,14 @@ void gui_init(dt_iop_module_t *self)
       g->crosstalk,
       _("manual fine-tuning of Red-to-IR Beer-Lambert dye crosstalk removal.\n"
         "increase if dark cyan/shadow image details appear faintly in 'infrared channel (cleaned)' view"));
+
+  g->shadow_protect = dt_bauhaus_slider_from_params(self, "shadow_protect");
+  dt_bauhaus_slider_set_format(g->shadow_protect, "%");
+  dt_bauhaus_slider_set_digits(g->shadow_protect, 1);
+  gtk_widget_set_tooltip_text(
+      g->shadow_protect,
+      _("protect very dark structural details (e.g. radio towers, silhouettes on dense RVP / Velvia / Kodachrome slides)\n"
+        "where heavy dye density absorbs near-infrared light and could otherwise be mistaken for dust"));
 
   dt_gui_box_add(self->widget, dt_ui_section_label_new(C_("section", "inpainting & grain")));
 

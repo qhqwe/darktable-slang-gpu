@@ -259,7 +259,8 @@ typedef struct dt_gpu_irdust_params_t
   float thresh_high;        /* core defect log-density threshold */
   float thresh_low;         /* connected tail log-density threshold */
   float expand_radius;      /* morphological dilation radius in current ROI pixels */
-  float grain_amount;       /* 0..1 film grain synthesis strength */
+  float grain_amount;       /* 0..1.5 film grain restoration strength */
+  float shadow_protect;     /* 0..1 dense reversal shadow detail protection (RVP/Velvia/Kodachrome) */
   float sigma_tiny;         /* pre-denoise Gaussian sigma */
   float sigma_med;          /* medium Newton-tracking Gaussian sigma */
   float sigma_broad;        /* broad background Gaussian sigma */

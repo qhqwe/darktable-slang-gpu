@@ -44300,3 +44300,32 @@ msgstr ""
 
 msgid "not enough memory to process ultra-large image (%.1f GB required)"
 msgstr "可用内存不足，无法处理此超大图像（单缓冲需 %.1f GB，建议增加系统虚拟内存或适当缩小导出分辨率）"
+
+
+msgid "loading ultra-large film scan (%u×%u, %.0f MP)..."
+msgstr "正在加载超大底片扫描文件（%u×%u，约 %.0f 百万像素）..."
+
+msgid "exporting ultra-large image (%dx%d) in low-memory strips..."
+msgstr "正在以低内存分条带模式导出超大图像（%dx%d）..."
+
+msgid "dark detail protection"
+msgstr "暗部细节保护"
+
+msgid ""
+"protect very dark structural details (e.g. radio towers, silhouettes on dense RVP / Velvia / Kodachrome slides)\n"
+"where heavy dye density absorbs near-infrared light and could otherwise be mistaken for dust"
+msgstr ""
+"保护极暗处的精细主体结构（例如 RVP / Velvia / Kodachrome 等高密度反转片中的铁塔、山脊剪影），\n"
+"防止高密度染料吸收近红外光后被误判为灰尘擦除"
+
+msgid "color negative (standard)"
+msgstr "彩色负片（标准）"
+
+msgid "cinema film (ECN-2)"
+msgstr "电影卷（ECN-2）"
+
+msgid "reversal slide (thin / normal, e.g. RDP3)"
+msgstr "反转片（薄 / 普通密度・RDP3）"
+
+msgid "reversal slide (dense / RVP / Velvia / Kodachrome)"
+msgstr "反转片（厚 / 高密度・RVP / Velvia / Kodachrome）"
