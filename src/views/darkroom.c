@@ -2337,6 +2337,21 @@ static void _color_assessment_border_white_ratio_callback(GtkWidget *slider, gpo
   }
 }
 
+static void _proxy_edit_quickbutton_clicked(GtkWidget *w,
+                                            gpointer user_data)
+{
+  dt_develop_t *dev = (dt_develop_t *)user_data;
+  if(!dev->gui_attached || dev->proxy_edit.updating) return;
+
+  dev->proxy_edit.enabled = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(w));
+  dt_dev_pixelpipe_screen_cache_clear(dev->image_storage.id);
+  dev->image_force_reload = TRUE;
+  dt_dev_pixelpipe_rebuild(dev);
+  dt_control_log(dev->proxy_edit.enabled
+                 ? _("暗房代理加速已开启（32位浮点线性代理实时调色，导出仍用完整原图）")
+                 : _("暗房代理加速已关闭（已切换为完整原图 1:1 渲染）"));
+}
+
 static void _latescaling_quickbutton_clicked(GtkWidget *w,
                                              gpointer user_data)
 {
@@ -3457,6 +3472,23 @@ void gui_init(dt_view_t *self)
 
     gtk_widget_show_all(vbox);
   }
+
+  /* Live Darkroom Proxy Editing toggle button right next to High Quality Processing */
+  dev->proxy_edit.button = gtk_toggle_button_new_with_label(_("代理"));
+  gtk_widget_set_name(dev->proxy_edit.button, "darkroom-proxy-edit-button");
+  gtk_widget_set_tooltip_text(dev->proxy_edit.button,
+    _("暗房代理加速模式（自动对 ≥50MP 超大底片开启，老核显对 ≥20MP 自动开启）：\n"
+      "• 开启：使用 32 位浮点线性代理图实时调色，老电脑也能流畅拖动滑块\n"
+      "• 关闭：切换回完整原图，用于 100% 检查细微灰尘与锐度\n"
+      "• 最终导出永远自动使用完整原图，不受此开关影响"));
+  g_signal_connect(G_OBJECT(dev->proxy_edit.button), "toggled",
+                   G_CALLBACK(_proxy_edit_quickbutton_clicked), dev);
+  dt_view_manager_module_toolbox_add(darktable.view_manager,
+                                     dev->proxy_edit.button, DT_VIEW_DARKROOM);
+  dev->proxy_edit.updating = TRUE;
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(dev->proxy_edit.button),
+                               dev->proxy_edit.enabled);
+  dev->proxy_edit.updating = FALSE;
 
   /* Enable late-scaling button */
   dev->late_scaling.button =

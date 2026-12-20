@@ -404,6 +404,14 @@ typedef struct dt_develop_t
     gboolean enabled;
   } late_scaling;
 
+  // darkroom 32-bit float linear proxy editing mode for ultra-large scans / legacy iGPUs
+  struct
+  {
+    GtkWidget *button;
+    gboolean enabled;
+    gboolean updating;
+  } proxy_edit;
+
   // the display profile related things (softproof, gamut check, profiles ...)
   struct
   {

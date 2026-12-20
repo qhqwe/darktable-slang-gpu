@@ -141,6 +141,7 @@ dt_gpu_ctx_t *dt_gpu_init(const char *shader_dir, dt_gpu_backend_type_t preferre
 void dt_gpu_shutdown(dt_gpu_ctx_t *ctx);
 bool dt_gpu_is_ready(const dt_gpu_ctx_t *ctx);
 dt_gpu_status_t dt_gpu_get_device_info(const dt_gpu_ctx_t *ctx, dt_gpu_device_info_t *out_info);
+bool dt_gpu_is_legacy_igpu(const dt_gpu_ctx_t *ctx);
 const char *dt_gpu_status_str(dt_gpu_status_t status);
 const char *dt_gpu_backend_name(dt_gpu_backend_type_t backend);
 

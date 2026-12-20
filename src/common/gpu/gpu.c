@@ -90,6 +90,17 @@ dt_gpu_ctx_t *dt_gpu_init(const char *shader_dir, dt_gpu_backend_type_t preferre
     return NULL;
   }
 
+  /* Legacy Intel iGPU / low-VRAM protection (e.g. HD 4000 / Iris on older MacBook Pros):
+   * conservatively cap GPU tiling VRAM budget to <= 512 MB so the OS compositor never stalls. */
+  if(dt_gpu_is_legacy_igpu(ctx))
+  {
+    const uint64_t safe_cap = 512ULL * 1024ULL * 1024ULL;
+    if(ctx->info.available_vram > safe_cap)
+      ctx->info.available_vram = safe_cap;
+    fprintf(stderr, "[dt_gpu] legacy iGPU protection active on '%s' (VRAM tile budget capped to %.0f MB)\n",
+            ctx->info.name, (double)ctx->info.available_vram / (1024.0 * 1024.0));
+  }
+
   return ctx;
 }
 
@@ -130,6 +141,17 @@ static uint64_t _dt_gpu_simulated_vram_cap_bytes(void)
     if(mb > 0) return (uint64_t)mb * 1024ULL * 1024ULL;
   }
   return 0;
+}
+
+bool dt_gpu_is_legacy_igpu(const dt_gpu_ctx_t *ctx)
+{
+  if(!dt_gpu_is_ready(ctx)) return false;
+  if(strstr(ctx->info.name, "Intel") != NULL || strstr(ctx->info.name, "intel") != NULL)
+    return true;
+  if(!ctx->info.unified_memory && ctx->info.total_vram > 0
+     && ctx->info.total_vram <= (2ULL * 1024ULL * 1024ULL * 1024ULL))
+    return true;
+  return false;
 }
 
 dt_gpu_status_t dt_gpu_get_device_info(const dt_gpu_ctx_t *ctx, dt_gpu_device_info_t *out_info)

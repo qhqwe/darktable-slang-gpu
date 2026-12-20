@@ -38,6 +38,9 @@
 #include "control/jobs.h"
 #include "develop/blend.h"
 #include "develop/develop.h"
+#ifdef HAVE_DT_GPU
+#include "common/gpu/gpu.h"
+#endif
 #include "develop/frame.h"
 #include "develop/imageop.h"
 #include "develop/lightroom.h"
@@ -723,9 +726,10 @@ void dt_dev_process_image_job(dt_develop_t *dev,
   dt_times_t start;
   dt_get_perf_times(&start);
 
+  const gboolean use_proxy_input = (port && port == &dev->full && dev->proxy_edit.enabled);
   dt_mipmap_buffer_t buf;
   dt_mipmap_cache_get(&buf, dev->image_storage.id,
-                      port ? DT_MIPMAP_FULL     : DT_MIPMAP_F,
+                      (port && !use_proxy_input) ? DT_MIPMAP_FULL : DT_MIPMAP_F,
                       port ? DT_MIPMAP_BLOCKING : DT_MIPMAP_BEST_EFFORT,
                       'r');
   dev->image_storage.load_status = buf.loader_status;
@@ -744,7 +748,7 @@ void dt_dev_process_image_job(dt_develop_t *dev,
   }
 
   dt_dev_pixelpipe_set_input(pipe, dev, (float *)buf.buf, buf.width, buf.height,
-                             port ? 1.0 : buf.iscale);
+                             (port && !use_proxy_input) ? 1.0 : buf.iscale);
 
   // We require calculation of pixelpipe dimensions via dt_dev_pixelpipe_change() in these cases
   gboolean initial_change = pipe->loading || dev->image_force_reload || pipe->input_changed;
@@ -1119,7 +1123,11 @@ float dt_dev_get_zoom_scale(dt_dev_viewport_t *port,
   if(!zoom_scale) zoom_scale = 1.0f;
 
   if(preview)
-    zoom_scale *= darktable.develop->preview_pipe->iscale;
+  {
+    const float port_iscale = (port && port->pipe && port->pipe->iscale > 0.0f)
+                              ? port->pipe->iscale : 1.0f;
+    zoom_scale *= darktable.develop->preview_pipe->iscale / port_iscale;
+  }
 
   return zoom_scale;
 }
@@ -1149,6 +1157,26 @@ void dt_dev_load_image(dt_develop_t *dev,
   dt_lock_image(imgid);
 
   _dt_dev_load_raw(dev, imgid);
+
+  /* Auto-determine Darkroom Proxy Editing mode based on real-time image pixel count
+   * and GPU class (>=50 MP always auto-proxy; >=20 MP auto-proxy on legacy Intel iGPU). */
+  {
+    const uint64_t img_px = (uint64_t)MAX(0, dev->image_storage.width)
+                            * (uint64_t)MAX(0, dev->image_storage.height);
+    gboolean legacy_igpu = FALSE;
+#ifdef HAVE_DT_GPU
+    if(darktable.gpu) legacy_igpu = dt_gpu_is_legacy_igpu(darktable.gpu);
+#endif
+    const gboolean auto_proxy = (img_px >= 50000000ULL)
+                                || (legacy_igpu && img_px >= 20000000ULL);
+    dev->proxy_edit.enabled = auto_proxy;
+    if(dev->gui_attached && dev->proxy_edit.button)
+    {
+      dev->proxy_edit.updating = TRUE;
+      gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(dev->proxy_edit.button), auto_proxy);
+      dev->proxy_edit.updating = FALSE;
+    }
+  }
 
   if(dev->full.pipe)
   {

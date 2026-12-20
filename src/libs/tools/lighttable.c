@@ -126,7 +126,9 @@ static void _lib_lighttable_update_btn(dt_lib_module_t *self)
     gtk_widget_set_tooltip_text(d->layout_culling_dynamic, _("click to exit culling layout."));
 
   gtk_widget_set_sensitive(d->zoom, (d->layout != DT_LIGHTTABLE_LAYOUT_CULLING_DYNAMIC && !fullpreview));
-  gtk_spin_button_set_value(GTK_SPIN_BUTTON(d->zoom), d->current_zoom);
+  d->updating_zoom = TRUE;
+  gtk_range_set_value(GTK_RANGE(d->zoom), d->current_zoom);
+  d->updating_zoom = FALSE;
 
   // culling restricted button configuration
   if(d->layout == DT_LIGHTTABLE_LAYOUT_CULLING || fullpreview)
@@ -546,13 +548,17 @@ void gui_init(dt_lib_module_t *self)
                               d->layout_preview);
   gtk_widget_set_name(d->layout_box, "lighttable-layouts-box");
 
-  /* create horizontal zoom slider */
-  d->zoom = gtk_spin_button_new_with_range(1, DT_LIGHTTABLE_MAX_ZOOM, 1);
-  gtk_spin_button_set_value(GTK_SPIN_BUTTON(d->zoom), d->current_zoom);
-  gtk_widget_set_margin_start(d->zoom, 24);
+  /* create Lightroom-style horizontal thumbnail size slider (right = larger thumbnails) */
+  d->zoom = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 1, DT_LIGHTTABLE_MAX_ZOOM, 1);
+  gtk_scale_set_draw_value(GTK_SCALE(d->zoom), FALSE);
+  gtk_range_set_inverted(GTK_RANGE(d->zoom), TRUE);
+  gtk_range_set_round_digits(GTK_RANGE(d->zoom), 0);
+  gtk_widget_set_size_request(d->zoom, DT_PIXEL_APPLY_DPI(130), -1);
+  gtk_widget_set_valign(d->zoom, GTK_ALIGN_CENTER);
+  gtk_range_set_value(GTK_RANGE(d->zoom), d->current_zoom);
+  gtk_widget_set_margin_start(d->zoom, 18);
   gtk_widget_set_tooltip_text(d->zoom,
-                              _("set the number of thumbnails per row in filemanager layout,\n"
-                                "or the total number of thumbnails shown in culling layouts."));
+                              _("drag right for larger thumbnails, left for smaller thumbnails."));
 
   /* culling restricted icon */
   d->layout_culling_restricted = dtgtk_togglebutton_new_full(dtgtk_cairo_paint_lock, 0, NULL,
@@ -611,8 +617,8 @@ static void _lib_lighttable_zoom_slider_changed(GtkWidget *widget, dt_lib_module
 {
   dt_lib_tool_lighttable_t *d = self->data;
 
-  const int i = gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(widget));
-  if(!d->updating_zoom)
+  const int i = (int)round(gtk_range_get_value(GTK_RANGE(widget)));
+  if(!d->updating_zoom && i != d->current_zoom)
     _set_zoom(self, i);
   d->current_zoom = i;
 }
@@ -633,7 +639,7 @@ static void _lib_lighttable_set_zoom(dt_lib_module_t *self, gint zoom)
    * while we push a programmatic value; the slider still displays the value,
    * it just doesn't re-trigger the zoom. */
   d->updating_zoom = TRUE;
-  gtk_spin_button_set_value(GTK_SPIN_BUTTON(d->zoom), zoom);
+  gtk_range_set_value(GTK_RANGE(d->zoom), zoom);
   d->current_zoom = zoom;
   d->updating_zoom = FALSE;
   _set_zoom(self, zoom);
