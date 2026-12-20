@@ -1953,9 +1953,19 @@ static dt_imageio_retval_t _dt_open_uncompressed_rgbi_dng(dt_image_t *img,
   }
 
   const float inv_max = (best.bps == 16) ? (1.0f / 65535.0f) : (1.0f / 255.0f);
+  const uint64_t total_px = (uint64_t)best.width * (uint64_t)best.height;
+  dt_progress_t *load_prog = NULL;
+  if(total_px >= 50000000ULL && darktable.gui)
+  {
+    char prog_msg[256];
+    snprintf(prog_msg, sizeof(prog_msg), _("loading %s"), img->filename);
+    load_prog = dt_control_progress_create(TRUE, prog_msg);
+  }
   gboolean ok = TRUE;
   for(uint32_t y = 0; y < best.height; y++)
   {
+    if(load_prog && (y & 255u) == 0)
+      dt_control_progress_set_progress(load_prog, (double)y / (double)best.height);
     const uint32_t strip_idx = y / best.rows_per_strip;
     if(strip_idx >= best.strip_count)
     {
@@ -2023,6 +2033,8 @@ static dt_imageio_retval_t _dt_open_uncompressed_rgbi_dng(dt_image_t *img,
     }
   }
 
+  if(load_prog)
+    dt_control_progress_destroy(load_prog);
   free(row_buf);
   free(strips);
   fclose(fp);

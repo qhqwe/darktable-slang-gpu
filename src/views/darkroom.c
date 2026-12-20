@@ -1025,25 +1025,44 @@ void expose(dt_view_t *self,
                           DT_MIPMAP_BEST_EFFORT, 'r');
       if(preview_mbuf.buf && preview_mbuf.width > 0 && preview_mbuf.height > 0)
       {
-        const int p_stride = cairo_format_stride_for_width(CAIRO_FORMAT_RGB24, preview_mbuf.width);
-        cairo_surface_t *p_surf = cairo_image_surface_create_for_data(
-            preview_mbuf.buf, CAIRO_FORMAT_RGB24,
-            preview_mbuf.width, preview_mbuf.height, p_stride);
-        if(p_surf && cairo_surface_status(p_surf) == CAIRO_STATUS_SUCCESS)
+        const int pw = preview_mbuf.width;
+        const int ph = preview_mbuf.height;
+        const int p_stride = cairo_format_stride_for_width(CAIRO_FORMAT_RGB24, pw);
+        uint8_t *bgra = malloc((size_t)p_stride * (size_t)ph);
+        if(bgra)
         {
-          const double fit_s = fmin((double)width / (double)preview_mbuf.width,
-                                    (double)height / (double)preview_mbuf.height) * 0.96;
-          const double ox = (width - preview_mbuf.width * fit_s) * 0.5;
-          const double oy = (height - preview_mbuf.height * fit_s) * 0.5;
-          cairo_save(cri);
-          cairo_translate(cri, ox, oy);
-          cairo_scale(cri, fit_s, fit_s);
-          cairo_set_source_surface(cri, p_surf, 0.0, 0.0);
-          cairo_pattern_set_filter(cairo_get_source(cri), CAIRO_FILTER_BILINEAR);
-          cairo_paint(cri);
-          cairo_restore(cri);
+          /* Mipmap cache stores RGBA; Cairo RGB24 on little-endian expects BGRA */
+          for(int y = 0; y < ph; y++)
+          {
+            const uint8_t *src_row = preview_mbuf.buf + (size_t)y * (size_t)pw * 4;
+            uint8_t *dst_row = bgra + (size_t)y * (size_t)p_stride;
+            for(int x = 0; x < pw; x++)
+            {
+              dst_row[4 * x + 0] = src_row[4 * x + 2];
+              dst_row[4 * x + 1] = src_row[4 * x + 1];
+              dst_row[4 * x + 2] = src_row[4 * x + 0];
+              dst_row[4 * x + 3] = 255;
+            }
+          }
+          cairo_surface_t *p_surf = cairo_image_surface_create_for_data(
+              bgra, CAIRO_FORMAT_RGB24, pw, ph, p_stride);
+          if(p_surf && cairo_surface_status(p_surf) == CAIRO_STATUS_SUCCESS)
+          {
+            const double fit_s = fmin((double)width / (double)pw,
+                                      (double)height / (double)ph) * 0.96;
+            const double ox = (width - pw * fit_s) * 0.5;
+            const double oy = (height - ph * fit_s) * 0.5;
+            cairo_save(cri);
+            cairo_translate(cri, ox, oy);
+            cairo_scale(cri, fit_s, fit_s);
+            cairo_set_source_surface(cri, p_surf, 0.0, 0.0);
+            cairo_pattern_set_filter(cairo_get_source(cri), CAIRO_FILTER_BILINEAR);
+            cairo_paint(cri);
+            cairo_restore(cri);
+          }
+          if(p_surf) cairo_surface_destroy(p_surf);
+          free(bgra);
         }
-        if(p_surf) cairo_surface_destroy(p_surf);
       }
       dt_mipmap_cache_release(&preview_mbuf);
 

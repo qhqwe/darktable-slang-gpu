@@ -161,10 +161,10 @@ void irdust_mask_seed(uint3 tid : SV_DispatchThreadID)
   const float4 ring_env = buf2[idx];
 
   const float luma = nr_buf.w;
-  /* Dense reversal shadow protection (e.g. RVP/Velvia dark towers & mountain silhouettes):
-     when RGB is very dark (< 0.06), smoothly raise effective threshold to reject residual dye crosstalk */
-  const float dark_factor = 1.0f - smoothstep(0.004f, 0.065f, luma);
-  const float shadow_pen = p.shadow_protect * 0.26f * dark_factor;
+  /* Dense reversal shadow & dark-ridge protection (e.g. RVP/Velvia dark towers & mountain ridges):
+     when RGB is dark (< 0.18), smoothly raise effective threshold to reject residual dye crosstalk */
+  const float dark_factor = 1.0f - smoothstep(0.01f, 0.18f, luma);
+  const float shadow_pen = p.shadow_protect * 0.42f * dark_factor;
   const float d_clean = max(0.0f, nr_buf.y - (4.5f * p.newton_weight) * ring_env.x - shadow_pen);
   const float m_core = smoothstep(p.thresh_high * 0.85f, p.thresh_high * 1.15f, d_clean);
   const float m_cand = smoothstep(p.thresh_low * 0.85f, max(p.thresh_high, p.thresh_low * 1.05f), d_clean);

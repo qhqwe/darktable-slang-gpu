@@ -728,8 +728,8 @@ void process(dt_iop_module_t *self,
   DT_OMP_FOR()
   for(size_t k = 0; k < npixels * 4; k += 4)
   {
-    const float dark_factor = 1.0f - _irdust_smoothstep(0.004f, 0.065f, ir_tiny[k + 3]);
-    const float shadow_pen = cfg.shadow_protect * 0.26f * dark_factor;
+    const float dark_factor = 1.0f - _irdust_smoothstep(0.01f, 0.18f, ir_tiny[k + 3]);
+    const float shadow_pen = cfg.shadow_protect * 0.42f * dark_factor;
     const float d_clean = fmaxf(0.0f, ir_tiny[k + 1] - nr_gain * feat[k + 0] - shadow_pen);
     bg_med[k + 0] = _irdust_smoothstep(hi_lo, hi_hi, d_clean);
     bg_med[k + 1] = _irdust_smoothstep(lo_lo, lo_hi, d_clean);
