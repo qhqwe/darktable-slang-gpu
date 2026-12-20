@@ -185,6 +185,7 @@ cairo_surface_t *dt_imageio_preview(const dt_imgid_t imgid,
 
 void dt_imageio_set_load_progress(const dt_imgid_t imgid, const float progress);
 float dt_imageio_get_load_progress(const dt_imgid_t imgid);
+gboolean dt_imageio_has_active_load_progress(void);
 
 G_END_DECLS
 

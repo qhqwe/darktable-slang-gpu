@@ -23,6 +23,7 @@
 #include "common/image_cache.h"
 #include "control/conf.h"
 #include "control/control.h"
+#include "imageio/imageio_common.h"
 #include "develop/develop.h"
 #include "develop/imageop.h"
 #include "gui/accelerators.h"
@@ -573,10 +574,10 @@ void dt_control_expose(GtkWidget *widget, cairo_t *cr)
 
   dt_view_manager_expose(darktable.view_manager, cr, dc->width, dc->height, pointerx, pointery);
 
-  // draw busy indicator (debounced 400ms so brief background blips don't flash "working...")
+  // draw busy indicator (debounced 400ms, and suppressed while our canvas progress bar is active)
   static gint64 _busy_since_us = 0;
   dt_pthread_mutex_lock(&dc->log_mutex);
-  if(dc->busy > 0)
+  if(dc->busy > 0 && !dt_imageio_has_active_load_progress())
   {
     const gint64 now_us = g_get_monotonic_time();
     if(_busy_since_us == 0) _busy_since_us = now_us;

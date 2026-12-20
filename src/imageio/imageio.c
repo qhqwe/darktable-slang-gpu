@@ -138,6 +138,12 @@ float dt_imageio_get_load_progress(const dt_imgid_t imgid)
   return (m >= 0) ? ((float)m * 0.001f) : -1.0f;
 }
 
+gboolean dt_imageio_has_active_load_progress(void)
+{
+  return g_atomic_int_get(&_g_load_prog_imgid) >= 0
+         && g_atomic_int_get(&_g_load_prog_milli) >= 0;
+}
+
 #ifdef HAVE_OPENEXR
 #include "imageio/imageio_exr.h"
 #endif

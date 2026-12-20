@@ -3986,6 +3986,15 @@ void dt_dev_zoom_move(dt_dev_viewport_t *port,
                       const float y,
                       const gboolean constrain)
 {
+  /* Freeze user zoom/pan inputs while the Darkroom loading progress bar or
+   * Proxy <-> Full-Res switch is running so the navigation preview box never
+   * drifts out of sync with the frozen canvas. */
+  if(port && port->dev && port == &port->dev->full
+     && (port->dev->proxy_edit.switching
+         || dt_imageio_get_load_progress(port->dev->image_storage.id) >= 0.0f))
+  {
+    return;
+  }
   // Public callers are GUI/input paths and retain off-image mask-handle
   // panning. Worker-side viewport validation calls _dev_zoom_move() directly
   // with from_worker=TRUE so it updates port in place without setting
