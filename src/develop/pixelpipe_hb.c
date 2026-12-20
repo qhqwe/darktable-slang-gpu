@@ -4013,6 +4013,62 @@ gboolean dt_dev_pixelpipe_process(dt_dev_pixelpipe_t *pipe,
 
   //  go through list of modules from the end:
   const guint pos = g_list_length(pipe->iop);
+
+  /* 2-slot LRU screen-frame cache for Darkroom full.pipe (e.g. instant Fit <-> 100% zoom toggle
+   * when no editing parameter has changed; costs only ~8-16 MB of 8-bit screen frames). */
+  typedef struct _dt_screen_frame_slot_t
+  {
+    dt_imgid_t imgid;
+    dt_hash_t hash;
+    int width;
+    int height;
+    dt_frame_t *frame;
+  } _dt_screen_frame_slot_t;
+  static _dt_screen_frame_slot_t _g_screen_cache[2] = { { 0 } };
+  static int _g_screen_cache_next = 0;
+
+  if(darktable.gui
+     && (pipe->type & DT_DEV_PIXELPIPE_FULL)
+     && dt_pipe_is_screen(pipe)
+     && dev
+     && dev->full.pipe == pipe)
+  {
+    const dt_hash_t req_hash = dt_dev_pixelpipe_cache_hash(&roi, pipe, pos);
+    dt_frame_t *hit = NULL;
+    dt_pthread_mutex_lock(&pipe->backbuf_mutex);
+    for(int s = 0; s < 2; s++)
+    {
+      if(_g_screen_cache[s].frame
+         && _g_screen_cache[s].imgid == pipe->image.id
+         && _g_screen_cache[s].hash == req_hash
+         && _g_screen_cache[s].width == width
+         && _g_screen_cache[s].height == height)
+      {
+        hit = dt_frame_ref(_g_screen_cache[s].frame);
+        break;
+      }
+    }
+    if(hit)
+    {
+      dt_frame_t *old = pipe->frame;
+      pipe->frame = hit;
+      pipe->backbuf_hash = req_hash;
+      pipe->output_imgid = pipe->image.id;
+      pipe->backbuf_width = width;
+      pipe->backbuf_height = height;
+      dt_pthread_mutex_unlock(&pipe->backbuf_mutex);
+      dt_frame_unref(old);
+      if(pipe->devid > DT_DEVICE_CPU && !claimed)
+        dt_opencl_unlock_device(pipe->devid);
+      if(dt_imageio_get_load_progress(pipe->image.id) >= 0.0f)
+      {
+        dt_imageio_set_load_progress(pipe->image.id, -1.0f);
+        dt_control_queue_redraw_center();
+      }
+      return FALSE;
+    }
+    dt_pthread_mutex_unlock(&pipe->backbuf_mutex);
+  }
   GList *modules = g_list_last(pipe->iop);
   GList *pieces = g_list_last(pipe->nodes);
 
@@ -4150,6 +4206,36 @@ restart:
   pipe->backbuf_hash = dt_dev_pixelpipe_cache_hash(&roi, pipe, pos);
   if(frame)
   {
+    if(darktable.gui
+       && (pipe->type & DT_DEV_PIXELPIPE_FULL)
+       && dt_pipe_is_screen(pipe)
+       && dev
+       && dev->full.pipe == pipe)
+    {
+      int slot = -1;
+      for(int s = 0; s < 2; s++)
+      {
+        if(_g_screen_cache[s].frame
+           && _g_screen_cache[s].imgid == pipe->image.id
+           && _g_screen_cache[s].hash == pipe->backbuf_hash)
+        {
+          slot = s;
+          break;
+        }
+      }
+      if(slot < 0)
+      {
+        slot = _g_screen_cache_next;
+        _g_screen_cache_next = (_g_screen_cache_next + 1) & 1;
+      }
+      if(_g_screen_cache[slot].frame)
+        dt_frame_unref(_g_screen_cache[slot].frame);
+      _g_screen_cache[slot].imgid = pipe->image.id;
+      _g_screen_cache[slot].hash = pipe->backbuf_hash;
+      _g_screen_cache[slot].width = width;
+      _g_screen_cache[slot].height = height;
+      _g_screen_cache[slot].frame = dt_frame_ref(frame);
+    }
     dt_frame_t *old = pipe->frame;
     pipe->frame = frame;
     frame = old;
