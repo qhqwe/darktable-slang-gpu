@@ -4014,18 +4014,21 @@ gboolean dt_dev_pixelpipe_process(dt_dev_pixelpipe_t *pipe,
   //  go through list of modules from the end:
   const guint pos = g_list_length(pipe->iop);
 
-  /* 2-slot LRU screen-frame cache for Darkroom full.pipe (e.g. instant Fit <-> 100% zoom toggle
-   * when no editing parameter has changed; costs only ~8-16 MB of 8-bit screen frames). */
+  /* 8-slot screen-frame cache for Darkroom full.pipe:
+   * - Slot 0 is RESERVED for the lowest-scale (fit-to-window) view of the current image
+   *   so intermediate zoom steps (25%/50%/100%/200%) can NEVER evict the fit frame!
+   * - Slots 1..7 hold zoomed views in a ring buffer (~8 MB each, ~64 MB max). */
   typedef struct _dt_screen_frame_slot_t
   {
     dt_imgid_t imgid;
     dt_hash_t hash;
     int width;
     int height;
+    float scale;
     dt_frame_t *frame;
   } _dt_screen_frame_slot_t;
-  static _dt_screen_frame_slot_t _g_screen_cache[2] = { { 0 } };
-  static int _g_screen_cache_next = 0;
+  static _dt_screen_frame_slot_t _g_screen_cache[8] = { { 0 } };
+  static int _g_screen_cache_next = 1;
 
   if(darktable.gui
      && (pipe->type & DT_DEV_PIXELPIPE_FULL)
@@ -4036,7 +4039,7 @@ gboolean dt_dev_pixelpipe_process(dt_dev_pixelpipe_t *pipe,
     const dt_hash_t req_hash = dt_dev_pixelpipe_cache_hash(&roi, pipe, pos);
     dt_frame_t *hit = NULL;
     dt_pthread_mutex_lock(&pipe->backbuf_mutex);
-    for(int s = 0; s < 2; s++)
+    for(int s = 0; s < 8; s++)
     {
       if(_g_screen_cache[s].frame
          && _g_screen_cache[s].imgid == pipe->image.id
@@ -4213,7 +4216,7 @@ restart:
        && dev->full.pipe == pipe)
     {
       int slot = -1;
-      for(int s = 0; s < 2; s++)
+      for(int s = 0; s < 8; s++)
       {
         if(_g_screen_cache[s].frame
            && _g_screen_cache[s].imgid == pipe->image.id
@@ -4225,8 +4228,18 @@ restart:
       }
       if(slot < 0)
       {
-        slot = _g_screen_cache_next;
-        _g_screen_cache_next = (_g_screen_cache_next + 1) & 1;
+        /* Keep slot 0 dedicated to the lowest-scale (fit) view of the current image */
+        if(!_g_screen_cache[0].frame
+           || _g_screen_cache[0].imgid != pipe->image.id
+           || scale <= _g_screen_cache[0].scale * 1.02f)
+        {
+          slot = 0;
+        }
+        else
+        {
+          slot = _g_screen_cache_next;
+          _g_screen_cache_next = 1 + ((_g_screen_cache_next) % 7);
+        }
       }
       if(_g_screen_cache[slot].frame)
         dt_frame_unref(_g_screen_cache[slot].frame);
@@ -4234,6 +4247,7 @@ restart:
       _g_screen_cache[slot].hash = pipe->backbuf_hash;
       _g_screen_cache[slot].width = width;
       _g_screen_cache[slot].height = height;
+      _g_screen_cache[slot].scale = scale;
       _g_screen_cache[slot].frame = dt_frame_ref(frame);
     }
     dt_frame_t *old = pipe->frame;
