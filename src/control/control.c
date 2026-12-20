@@ -573,11 +573,19 @@ void dt_control_expose(GtkWidget *widget, cairo_t *cr)
 
   dt_view_manager_expose(darktable.view_manager, cr, dc->width, dc->height, pointerx, pointery);
 
-  // draw busy indicator
+  // draw busy indicator (debounced 400ms so brief background blips don't flash "working...")
+  static gint64 _busy_since_us = 0;
   dt_pthread_mutex_lock(&dc->log_mutex);
   if(dc->busy > 0)
   {
-    dt_control_draw_busy_msg(cr, dc->width, dc->height);
+    const gint64 now_us = g_get_monotonic_time();
+    if(_busy_since_us == 0) _busy_since_us = now_us;
+    if((now_us - _busy_since_us) >= 400000)
+      dt_control_draw_busy_msg(cr, dc->width, dc->height);
+  }
+  else
+  {
+    _busy_since_us = 0;
   }
   dt_pthread_mutex_unlock(&dc->log_mutex);
 }

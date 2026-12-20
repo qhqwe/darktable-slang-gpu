@@ -3794,8 +3794,8 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
     if(enabled_total > 0)
     {
       const float lin = CLAMP((float)enabled_done / (float)enabled_total, 0.0f, 1.0f);
-      const float curved = powf(lin, 0.65f);
-      dt_imageio_set_load_progress(pipe->image.id, 0.20f + 0.78f * curved);
+      const float curved = powf(lin, 0.70f);
+      dt_imageio_set_load_progress(pipe->image.id, 0.05f + 0.93f * curved);
     }
   }
   return FALSE;
