@@ -960,7 +960,8 @@ void expose(dt_view_t *self,
     dt_imageio_retval_t status = img->load_status;
     dt_image_cache_read_release(img);
 
-    if(dev->image_invalid_cnt)
+    if(dev->image_invalid_cnt && !dev->proxy_edit.switching
+       && !dt_imageio_has_active_load_progress())
     {
       fontsize = DT_PIXEL_APPLY_DPI(16);
       switch(status)
