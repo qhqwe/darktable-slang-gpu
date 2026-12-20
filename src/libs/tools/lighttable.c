@@ -549,6 +549,11 @@ void gui_init(dt_lib_module_t *self)
   gtk_widget_set_name(d->layout_box, "lighttable-layouts-box");
 
   /* create Lightroom-style horizontal thumbnail size slider (right = larger thumbnails) */
+  GtkWidget *zoom_label = gtk_label_new(_("缩略图大小"));
+  gtk_widget_set_margin_start(zoom_label, 18);
+  gtk_widget_set_margin_end(zoom_label, 6);
+  gtk_widget_set_valign(zoom_label, GTK_ALIGN_CENTER);
+
   d->zoom = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 1, DT_LIGHTTABLE_MAX_ZOOM, 1);
   gtk_scale_set_draw_value(GTK_SCALE(d->zoom), FALSE);
   gtk_range_set_inverted(GTK_RANGE(d->zoom), TRUE);
@@ -556,9 +561,8 @@ void gui_init(dt_lib_module_t *self)
   gtk_widget_set_size_request(d->zoom, DT_PIXEL_APPLY_DPI(130), -1);
   gtk_widget_set_valign(d->zoom, GTK_ALIGN_CENTER);
   gtk_range_set_value(GTK_RANGE(d->zoom), d->current_zoom);
-  gtk_widget_set_margin_start(d->zoom, 18);
   gtk_widget_set_tooltip_text(d->zoom,
-                              _("drag right for larger thumbnails, left for smaller thumbnails."));
+                              _("拖动滑块调整光台缩略图大小（往右变大，往左变小）"));
 
   /* culling restricted icon */
   d->layout_culling_restricted = dtgtk_togglebutton_new_full(dtgtk_cairo_paint_lock, 0, NULL,
@@ -572,7 +576,7 @@ void gui_init(dt_lib_module_t *self)
   gtk_widget_set_no_show_all(d->layout_culling_restricted, TRUE);
   _lib_lighttable_connect_btn(d->layout_culling_restricted, _lib_lighttable_restricted_btn_release_cb, self);
 
-  self->widget = dt_gui_hbox(d->layout_box, d->zoom, d->layout_culling_restricted);
+  self->widget = dt_gui_hbox(d->layout_box, zoom_label, d->zoom, d->layout_culling_restricted);
 
   _lib_lighttable_update_btn(self);
 

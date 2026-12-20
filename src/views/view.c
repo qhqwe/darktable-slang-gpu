@@ -1915,6 +1915,13 @@ static void _paint_surface(cairo_t *cr,
   float pts[14];
   memcpy(pts, g->zoom_pos, sizeof(dt_dev_zoom_pos_t));
   memcpy(pts + 6, pg->zoom_pos, sizeof(dt_dev_zoom_pos_t));
+  /* g->zoom_pos and pg->zoom_pos are stored in full-res (iscale=1) input space;
+   * convert to port->pipe input space when port->pipe runs in proxy mode (iscale > 1). */
+  if(port->pipe && port->pipe->iscale > 0.0f && port->pipe->iscale != 1.0f)
+  {
+    const float inv_iscale = 1.0f / port->pipe->iscale;
+    for(int i = 0; i < 12; i++) pts[i] *= inv_iscale;
+  }
   pts[12] = port->zoom_x; pts[13] = port->zoom_y;
   dt_dev_distort_transform_plus(dev, port->pipe, 0, DT_DEV_TRANSFORM_DIR_ALL_GEOMETRY, pts, 7);
 

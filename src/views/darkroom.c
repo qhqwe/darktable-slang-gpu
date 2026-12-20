@@ -454,8 +454,11 @@ static void _darkroom_pickers_draw(dt_view_t *self,
     // Align picker overlay to exact full.pipe rendered image dimensions rather than
     // integer-rounded preview_pipe dimensions so ultra-wide/tall film strips have
     // zero offset along the long edge.
-    const float iscale = (dev->preview_pipe && dev->preview_pipe->iscale > 0.0f)
-                         ? dev->preview_pipe->iscale : 1.0f;
+    const float prev_iscale = (dev->preview_pipe && dev->preview_pipe->iscale > 0.0f)
+                              ? dev->preview_pipe->iscale : 1.0f;
+    const float full_iscale = (dev->full.pipe && dev->full.pipe->iscale > 0.0f)
+                              ? dev->full.pipe->iscale : 1.0f;
+    const float iscale = prev_iscale / full_iscale;
     const double full_w_u = (dev->full.pipe && dev->full.pipe->processed_width > 0)
                             ? ((double)dev->full.pipe->processed_width / (double)iscale) : (double)wd;
     const double full_h_u = (dev->full.pipe && dev->full.pipe->processed_height > 0)
@@ -2347,6 +2350,7 @@ static void _proxy_edit_quickbutton_clicked(GtkWidget *w,
   dt_dev_pixelpipe_screen_cache_clear(dev->image_storage.id);
   dev->image_force_reload = TRUE;
   dt_dev_pixelpipe_rebuild(dev);
+  dt_dev_zoom_move(&dev->full, DT_ZOOM_FIT, 0.0f, 0, 0.0f, 0.0f, TRUE);
   dt_control_log(dev->proxy_edit.enabled
                  ? _("暗房代理加速已开启（32位浮点线性代理实时调色，导出仍用完整原图）")
                  : _("暗房代理加速已关闭（已切换为完整原图 1:1 渲染）"));
