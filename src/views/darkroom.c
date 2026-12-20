@@ -938,10 +938,11 @@ void expose(dt_view_t *self,
 
   if(expose_full)
   {
+    dev->proxy_edit.switching = FALSE;
     // draw image
     _view_paint_surface(cri, width, height, port, DT_WINDOW_MAIN);
-    // what is shown while the next image loads
-    if(!dt_conf_get_bool("darkroom/ui/loading_screen")) dt_presenter_retain(cri);
+    // retain current live canvas so proxy <-> full-res switching freezes the exact view
+    dt_presenter_retain(cri);
   }
   else
   {
@@ -1033,55 +1034,65 @@ void expose(dt_view_t *self,
 
     if(dt_conf_get_bool("darkroom/ui/loading_screen"))
     {
-      dt_gui_gtk_set_source_rgb(cri, DT_GUI_COLOR_DARKROOM_BG);
-      cairo_paint(cri);
-
-      /* Lightroom-style instant low-res preview backdrop while full-res image loads */
-      dt_mipmap_buffer_t preview_mbuf;
-      dt_mipmap_cache_get(&preview_mbuf, dev->image_storage.id, DT_MIPMAP_3,
-                          DT_MIPMAP_BEST_EFFORT, 'r');
-      if(preview_mbuf.buf && preview_mbuf.width > 0 && preview_mbuf.height > 0)
+      if(dev->proxy_edit.switching)
       {
-        const int pw = preview_mbuf.width;
-        const int ph = preview_mbuf.height;
-        const int p_stride = cairo_format_stride_for_width(CAIRO_FORMAT_RGB24, pw);
-        uint8_t *bgra = malloc((size_t)p_stride * (size_t)ph);
-        if(bgra)
-        {
-          /* Mipmap cache stores RGBA; Cairo RGB24 on little-endian expects BGRA */
-          for(int y = 0; y < ph; y++)
-          {
-            const uint8_t *src_row = preview_mbuf.buf + (size_t)y * (size_t)pw * 4;
-            uint8_t *dst_row = bgra + (size_t)y * (size_t)p_stride;
-            for(int x = 0; x < pw; x++)
-            {
-              dst_row[4 * x + 0] = src_row[4 * x + 2];
-              dst_row[4 * x + 1] = src_row[4 * x + 1];
-              dst_row[4 * x + 2] = src_row[4 * x + 0];
-              dst_row[4 * x + 3] = 255;
-            }
-          }
-          cairo_surface_t *p_surf = cairo_image_surface_create_for_data(
-              bgra, CAIRO_FORMAT_RGB24, pw, ph, p_stride);
-          if(p_surf && cairo_surface_status(p_surf) == CAIRO_STATUS_SUCCESS)
-          {
-            const double fit_s = fmin((double)width / (double)pw,
-                                      (double)height / (double)ph) * 0.96;
-            const double ox = (width - pw * fit_s) * 0.5;
-            const double oy = (height - ph * fit_s) * 0.5;
-            cairo_save(cri);
-            cairo_translate(cri, ox, oy);
-            cairo_scale(cri, fit_s, fit_s);
-            cairo_set_source_surface(cri, p_surf, 0.0, 0.0);
-            cairo_pattern_set_filter(cairo_get_source(cri), CAIRO_FILTER_BILINEAR);
-            cairo_paint(cri);
-            cairo_restore(cri);
-          }
-          if(p_surf) cairo_surface_destroy(p_surf);
-          free(bgra);
-        }
+        /* Freeze the exact live zoomed canvas while switching Proxy <-> Full-Res */
+        dt_gui_gtk_set_source_rgb(cri, DT_GUI_COLOR_DARKROOM_BG);
+        cairo_paint(cri);
+        dt_presenter_keep(cri);
       }
-      dt_mipmap_cache_release(&preview_mbuf);
+      else
+      {
+        dt_gui_gtk_set_source_rgb(cri, DT_GUI_COLOR_DARKROOM_BG);
+        cairo_paint(cri);
+
+        /* Lightroom-style instant low-res preview backdrop while full-res image loads */
+        dt_mipmap_buffer_t preview_mbuf;
+        dt_mipmap_cache_get(&preview_mbuf, dev->image_storage.id, DT_MIPMAP_3,
+                            DT_MIPMAP_BEST_EFFORT, 'r');
+        if(preview_mbuf.buf && preview_mbuf.width > 0 && preview_mbuf.height > 0)
+        {
+          const int pw = preview_mbuf.width;
+          const int ph = preview_mbuf.height;
+          const int p_stride = cairo_format_stride_for_width(CAIRO_FORMAT_RGB24, pw);
+          uint8_t *bgra = malloc((size_t)p_stride * (size_t)ph);
+          if(bgra)
+          {
+            /* Mipmap cache stores RGBA; Cairo RGB24 on little-endian expects BGRA */
+            for(int y = 0; y < ph; y++)
+            {
+              const uint8_t *src_row = preview_mbuf.buf + (size_t)y * (size_t)pw * 4;
+              uint8_t *dst_row = bgra + (size_t)y * (size_t)p_stride;
+              for(int x = 0; x < pw; x++)
+              {
+                dst_row[4 * x + 0] = src_row[4 * x + 2];
+                dst_row[4 * x + 1] = src_row[4 * x + 1];
+                dst_row[4 * x + 2] = src_row[4 * x + 0];
+                dst_row[4 * x + 3] = 255;
+              }
+            }
+            cairo_surface_t *p_surf = cairo_image_surface_create_for_data(
+                bgra, CAIRO_FORMAT_RGB24, pw, ph, p_stride);
+            if(p_surf && cairo_surface_status(p_surf) == CAIRO_STATUS_SUCCESS)
+            {
+              const double fit_s = fmin((double)width / (double)pw,
+                                        (double)height / (double)ph) * 0.96;
+              const double ox = (width - pw * fit_s) * 0.5;
+              const double oy = (height - ph * fit_s) * 0.5;
+              cairo_save(cri);
+              cairo_translate(cri, ox, oy);
+              cairo_scale(cri, fit_s, fit_s);
+              cairo_set_source_surface(cri, p_surf, 0.0, 0.0);
+              cairo_pattern_set_filter(cairo_get_source(cri), CAIRO_FILTER_BILINEAR);
+              cairo_paint(cri);
+              cairo_restore(cri);
+            }
+            if(p_surf) cairo_surface_destroy(p_surf);
+            free(bgra);
+          }
+        }
+        dt_mipmap_cache_release(&preview_mbuf);
+      }
 
       const float raw_prog = dt_imageio_get_load_progress(dev->image_storage.id);
       const float load_prog = (raw_prog >= 0.0f) ? raw_prog : 0.05f;
@@ -2342,6 +2353,7 @@ static void _color_assessment_border_white_ratio_callback(GtkWidget *slider, gpo
 
 static void _proxy_edit_apply_rebuild(dt_develop_t *dev)
 {
+  dev->proxy_edit.switching = TRUE;
   dt_dev_pixelpipe_screen_cache_clear(dev->image_storage.id);
   if(dev->full.pipe)
   {

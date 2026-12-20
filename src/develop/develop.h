@@ -413,6 +413,7 @@ typedef struct dt_develop_t
     GtkWidget *hw_info_label;
     gboolean enabled;
     gboolean updating;
+    gboolean switching;
     int mode; // 0=auto, 1=2048px, 2=3072px, 3=4096px, 4=6144px, 5=50%, 6=25%
     dt_imgid_t buf_imgid;
     int buf_mode;
