@@ -1066,6 +1066,15 @@ void expose(dt_view_t *self,
       }
       dt_mipmap_cache_release(&preview_mbuf);
 
+      const float load_prog = dt_imageio_get_load_progress(dev->image_storage.id);
+      if(load_prog >= 0.0f)
+      {
+        const int pct = (int)(CLAMP(load_prog, 0.0f, 1.0f) * 100.0f + 0.5f);
+        char *with_pct = g_strdup_printf("%s  %d%%", load_txt, pct);
+        g_free(load_txt);
+        load_txt = with_pct;
+      }
+
       // waiting message
       PangoRectangle ink;
       PangoLayout *layout;
@@ -1088,6 +1097,35 @@ void expose(dt_view_t *self,
       cairo_fill(cri);
       pango_font_description_free(desc);
       g_object_unref(layout);
+
+      if(load_prog >= 0.0f)
+      {
+        const double bar_w = DT_PIXEL_APPLY_DPI(280);
+        const double bar_h = DT_PIXEL_APPLY_DPI(7);
+        const double bar_x = xc - bar_w * 0.5;
+        const double bar_y = yc + DT_PIXEL_APPLY_DPI(12);
+        const double r = bar_h * 0.5;
+        cairo_save(cri);
+        /* Track background */
+        cairo_new_sub_path(cri);
+        cairo_arc(cri, bar_x + bar_w - r, bar_y + r, r, -M_PI * 0.5, M_PI * 0.5);
+        cairo_arc(cri, bar_x + r, bar_y + r, r, M_PI * 0.5, M_PI * 1.5);
+        cairo_close_path(cri);
+        cairo_set_source_rgba(cri, 0.0, 0.0, 0.0, 0.65);
+        cairo_fill_preserve(cri);
+        cairo_set_line_width(cri, 1.0);
+        cairo_set_source_rgba(cri, 1.0, 1.0, 1.0, 0.35);
+        cairo_stroke(cri);
+        /* Progress fill */
+        const double fill_w = fmax(bar_h, bar_w * CLAMP(load_prog, 0.0f, 1.0f));
+        cairo_new_sub_path(cri);
+        cairo_arc(cri, bar_x + fill_w - r, bar_y + r, r, -M_PI * 0.5, M_PI * 0.5);
+        cairo_arc(cri, bar_x + r, bar_y + r, r, M_PI * 0.5, M_PI * 1.5);
+        cairo_close_path(cri);
+        cairo_set_source_rgba(cri, 0.92, 0.92, 0.92, 0.95);
+        cairo_fill(cri);
+        cairo_restore(cri);
+      }
     }
     else
     {

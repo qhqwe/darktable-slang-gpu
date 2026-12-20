@@ -183,6 +183,9 @@ cairo_surface_t *dt_imageio_preview(const dt_imgid_t imgid,
                                     const int history_end,
                                     const char *style_name);
 
+void dt_imageio_set_load_progress(const dt_imgid_t imgid, const float progress);
+float dt_imageio_get_load_progress(const dt_imgid_t imgid);
+
 G_END_DECLS
 
 // clang-format off
