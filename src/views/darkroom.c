@@ -1016,7 +1016,8 @@ void expose(dt_view_t *self,
       // of delay in between it would be better if we could just put
       // the delay after the first occurrence, but that resulted in
       // the error message not showing
-      if(dev->image_invalid_cnt > 1)
+      if(dev->image_invalid_cnt > 1 && !dev->proxy_edit.switching
+         && !dt_imageio_has_active_load_progress())
       {
         g_usleep(1000000); // one second
         if(dev->image_invalid_cnt > 8)
@@ -2397,6 +2398,7 @@ static void _color_assessment_border_white_ratio_callback(GtkWidget *slider, gpo
 static void _proxy_edit_apply_rebuild(dt_develop_t *dev)
 {
   dev->proxy_edit.switching = TRUE;
+  dev->image_invalid_cnt = 0;
   dt_dev_pixelpipe_screen_cache_clear(dev->image_storage.id);
   if(dev->full.pipe)
   {
@@ -2461,23 +2463,24 @@ static gboolean _proxy_edit_button_draw(GtkWidget *widget, cairo_t *cr, gpointer
 
   if(active)
   {
-    cairo_set_source_rgba(cr, hovered ? 0.92 : 0.85, hovered ? 0.53 : 0.46, 0.04, 1.0);
+    /* Subtle dark elevated pill; only the indicator dot on the left is bright orange */
+    cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, hovered ? 0.16 : 0.11);
     cairo_fill_preserve(cr);
     cairo_set_line_width(cr, 1.0);
-    cairo_set_source_rgba(cr, 0.99, 0.78, 0.22, 0.95);
+    cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.30);
     cairo_stroke(cr);
   }
   else
   {
-    cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, hovered ? 0.09 : 0.0);
+    cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, hovered ? 0.08 : 0.0);
     cairo_fill_preserve(cr);
     cairo_set_line_width(cr, 1.0);
-    cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, hovered ? 0.32 : 0.18);
+    cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, hovered ? 0.26 : 0.14);
     cairo_stroke(cr);
   }
 
-  /* Label text */
-  const char *txt = active ? _("● 代理: 开") : _("代理: 关");
+  /* Label text (+ bright orange indicator dot on the left when active) */
+  const char *txt = active ? _("代理: 开") : _("代理: 关");
   PangoLayout *layout = pango_cairo_create_layout(cr);
   PangoFontDescription *desc = dt_gui_get_font();
   pango_font_description_set_absolute_size(desc, DT_PIXEL_APPLY_DPI(11.5) * PANGO_SCALE);
@@ -2486,11 +2489,21 @@ static gboolean _proxy_edit_button_draw(GtkWidget *widget, cairo_t *cr, gpointer
   pango_layout_set_text(layout, txt, -1);
   int tw = 0, th = 0;
   pango_layout_get_pixel_size(layout, &tw, &th);
-  cairo_move_to(cr, (w - tw) * 0.5, (h - th) * 0.5);
+  const double dot_r = DT_PIXEL_APPLY_DPI(3.2);
+  const double dot_gap = DT_PIXEL_APPLY_DPI(5.0);
+  const double total_w = active ? (dot_r * 2.0 + dot_gap + tw) : (double)tw;
+  const double start_x = (w - total_w) * 0.5;
   if(active)
-    cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 1.0);
+  {
+    cairo_arc(cr, start_x + dot_r, h * 0.5, dot_r, 0.0, 2.0 * M_PI);
+    cairo_set_source_rgba(cr, 0.96, 0.62, 0.04, 1.0); // crisp amber-orange dot
+    cairo_fill(cr);
+  }
+  cairo_move_to(cr, active ? (start_x + dot_r * 2.0 + dot_gap) : start_x, (h - th) * 0.5);
+  if(active)
+    cairo_set_source_rgba(cr, 0.96, 0.96, 0.96, 1.0);
   else
-    cairo_set_source_rgba(cr, 0.65, 0.65, 0.65, hovered ? 0.95 : 0.85);
+    cairo_set_source_rgba(cr, 0.62, 0.62, 0.62, hovered ? 0.92 : 0.80);
   pango_cairo_show_layout(cr, layout);
   pango_font_description_free(desc);
   g_object_unref(layout);
