@@ -408,8 +408,18 @@ typedef struct dt_develop_t
   struct
   {
     GtkWidget *button;
+    GtkWidget *floating_window;
+    GtkWidget *scale_combo;
+    GtkWidget *hw_info_label;
     gboolean enabled;
     gboolean updating;
+    int mode; // 0=auto, 1=2048px, 2=3072px, 3=4096px, 4=6144px, 5=50%, 6=25%
+    dt_imgid_t buf_imgid;
+    int buf_mode;
+    int buf_w;
+    int buf_h;
+    float buf_iscale;
+    float *buf;
   } proxy_edit;
 
   // the display profile related things (softproof, gamut check, profiles ...)

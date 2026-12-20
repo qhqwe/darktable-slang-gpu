@@ -943,7 +943,7 @@ void expose(dt_view_t *self,
     // what is shown while the next image loads
     if(!dt_conf_get_bool("darkroom/ui/loading_screen")) dt_presenter_retain(cri);
   }
-  else if(dev->preview_pipe->output_imgid != dev->image_storage.id)
+  else
   {
     gchar *load_txt;
     float fontsize;
@@ -2340,18 +2340,9 @@ static void _color_assessment_border_white_ratio_callback(GtkWidget *slider, gpo
   }
 }
 
-static void _proxy_edit_quickbutton_clicked(GtkWidget *w,
-                                            gpointer user_data)
+static void _proxy_edit_apply_rebuild(dt_develop_t *dev)
 {
-  dt_develop_t *dev = (dt_develop_t *)user_data;
-  if(!dev->gui_attached || dev->proxy_edit.updating) return;
-
-  dev->proxy_edit.enabled = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(w));
   dt_dev_pixelpipe_screen_cache_clear(dev->image_storage.id);
-
-  /* Immediately interrupt any running full.pipe job and drop the old mismatched-scale
-   * frame so switching between Proxy (iscale>1) and Full-Res (iscale=1) never draws
-   * a tiny miniature frame in the center of the preview fallback. */
   if(dev->full.pipe)
   {
     dt_dev_pixelpipe_set_shutdown(dev->full.pipe, DT_DEV_PIXELPIPE_STOP_NODES);
@@ -2366,8 +2357,43 @@ static void _proxy_edit_quickbutton_clicked(GtkWidget *w,
   dev->image_force_reload = TRUE;
   dt_dev_pixelpipe_rebuild(dev);
   dt_dev_zoom_move(&dev->full, DT_ZOOM_FIT, 0.0f, 0, 0.0f, 0.0f, TRUE);
+}
+
+static void _proxy_edit_scale_changed(GtkWidget *widget, gpointer user_data)
+{
+  dt_develop_t *dev = (dt_develop_t *)user_data;
+  if(!dev->gui_attached) return;
+  const int mode = dt_bauhaus_combobox_get(widget);
+  dt_conf_set_int("darkroom/ui/proxy_edit/mode", mode);
+  dev->proxy_edit.mode = mode;
+  dev->proxy_edit.buf_mode = -1; // invalidate cached proxy resolution
+  if(dev->proxy_edit.enabled)
+    _proxy_edit_apply_rebuild(dev);
+}
+
+static gboolean _proxy_edit_button_press(GtkWidget *w, GdkEventButton *e, gpointer user_data)
+{
+  dt_develop_t *dev = (dt_develop_t *)user_data;
+  if(e->button == GDK_BUTTON_SECONDARY && dev->proxy_edit.floating_window)
+  {
+    dt_bauhaus_combobox_set(dev->proxy_edit.scale_combo,
+                            dt_conf_get_int("darkroom/ui/proxy_edit/mode"));
+    gtk_widget_show_all(dev->proxy_edit.floating_window);
+    return TRUE;
+  }
+  return FALSE;
+}
+
+static void _proxy_edit_quickbutton_clicked(GtkWidget *w,
+                                            gpointer user_data)
+{
+  dt_develop_t *dev = (dt_develop_t *)user_data;
+  if(!dev->gui_attached || dev->proxy_edit.updating) return;
+
+  dev->proxy_edit.enabled = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(w));
+  _proxy_edit_apply_rebuild(dev);
   dt_control_log(dev->proxy_edit.enabled
-                 ? _("暗房代理加速已开启（32位浮点线性代理实时调色，导出仍用完整原图）")
+                 ? _("暗房代理加速已开启（右键「代理」可调代理分辨率，导出仍用完整原图）")
                  : _("暗房代理加速已关闭（已切换为完整原图 1:1 渲染）"));
 }
 
@@ -3492,22 +3518,51 @@ void gui_init(dt_view_t *self)
     gtk_widget_show_all(vbox);
   }
 
-  /* Live Darkroom Proxy Editing toggle button right next to High Quality Processing */
+  /* Live Darkroom Proxy Editing toggle button + right-click settings popover */
   dev->proxy_edit.button = gtk_toggle_button_new_with_label(_("代理"));
   gtk_widget_set_name(dev->proxy_edit.button, "darkroom-proxy-edit-button");
   gtk_widget_set_tooltip_text(dev->proxy_edit.button,
-    _("暗房代理加速模式（自动对 ≥50MP 超大底片开启，老核显对 ≥20MP 自动开启）：\n"
-      "• 开启：使用 32 位浮点线性代理图实时调色，老电脑也能流畅拖动滑块\n"
-      "• 关闭：切换回完整原图，用于 100% 检查细微灰尘与锐度\n"
-      "• 最终导出永远自动使用完整原图，不受此开关影响"));
+    _("暗房代理加速模式（左键开关 / 右键调整代理分辨率）：\n"
+      "• 自动按当前电脑内存、显存与核心数动态适配档位\n"
+      "• 开启：32 位浮点线性代理图流畅调色（支持放大检视）\n"
+      "• 关闭：切回完整原图 1:1 精查灰尘与锐度\n"
+      "• 最终导出永远使用完整原图，不受此开关影响"));
   g_signal_connect(G_OBJECT(dev->proxy_edit.button), "toggled",
                    G_CALLBACK(_proxy_edit_quickbutton_clicked), dev);
+  g_signal_connect(G_OBJECT(dev->proxy_edit.button), "button-press-event",
+                   G_CALLBACK(_proxy_edit_button_press), dev);
   dt_view_manager_module_toolbox_add(darktable.view_manager,
                                      dev->proxy_edit.button, DT_VIEW_DARKROOM);
   dev->proxy_edit.updating = TRUE;
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(dev->proxy_edit.button),
                                dev->proxy_edit.enabled);
   dev->proxy_edit.updating = FALSE;
+
+  {
+    dev->proxy_edit.floating_window = gtk_popover_new(dev->proxy_edit.button);
+    GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, DT_PIXEL_APPLY_DPI(6));
+    gtk_container_set_border_width(GTK_CONTAINER(vbox), DT_PIXEL_APPLY_DPI(8));
+    gtk_container_add(GTK_CONTAINER(dev->proxy_edit.floating_window), vbox);
+
+    dev->proxy_edit.scale_combo = dt_bauhaus_combobox_new(NULL);
+    dt_bauhaus_widget_set_label(dev->proxy_edit.scale_combo, NULL, N_("代理分辨率"));
+    dt_bauhaus_combobox_add(dev->proxy_edit.scale_combo, _("自动（按硬件性能动态适配）"));
+    dt_bauhaus_combobox_add(dev->proxy_edit.scale_combo, _("2048 px（极速 / 老核显推荐）"));
+    dt_bauhaus_combobox_add(dev->proxy_edit.scale_combo, _("3072 px（均衡 / 轻度放大）"));
+    dt_bauhaus_combobox_add(dev->proxy_edit.scale_combo, _("4096 px（高清 / 可清晰放大）"));
+    dt_bauhaus_combobox_add(dev->proxy_edit.scale_combo, _("6144 px（超清 / 高配独显）"));
+    dt_bauhaus_combobox_add(dev->proxy_edit.scale_combo, _("原图 1/2 尺寸（50%）"));
+    dt_bauhaus_combobox_add(dev->proxy_edit.scale_combo, _("原图 1/4 尺寸（25%）"));
+    dt_bauhaus_combobox_set(dev->proxy_edit.scale_combo,
+                            dt_conf_get_int("darkroom/ui/proxy_edit/mode"));
+    g_signal_connect(G_OBJECT(dev->proxy_edit.scale_combo), "value-changed",
+                     G_CALLBACK(_proxy_edit_scale_changed), dev);
+    gtk_box_pack_start(GTK_BOX(vbox), dev->proxy_edit.scale_combo, TRUE, TRUE, 0);
+
+    GtkWidget *hint = gtk_label_new(_("提示：导出时始终自动使用完整原图，不受代理分辨率影响"));
+    gtk_label_set_line_wrap(GTK_LABEL(hint), TRUE);
+    gtk_box_pack_start(GTK_BOX(vbox), hint, FALSE, FALSE, 0);
+  }
 
   /* Enable late-scaling button */
   dev->late_scaling.button =

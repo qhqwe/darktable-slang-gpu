@@ -41,6 +41,179 @@
 #ifdef HAVE_DT_GPU
 #include "common/gpu/gpu.h"
 #endif
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#elif defined(__linux__)
+#include <sys/sysinfo.h>
+#endif
+
+/* Dynamic hardware performance tier for Darkroom Proxy Mode:
+ * Returns tier (1=legacy/low-mem, 2=midrange, 3=workstation),
+ * recommended auto-trigger MP threshold, and recommended proxy long-edge px. */
+static void _dt_dev_proxy_hardware_profile(int *tier_out,
+                                           uint64_t *auto_mp_threshold_out,
+                                           int *auto_long_edge_out,
+                                           double *ram_gb_out,
+                                           double *vram_gb_out)
+{
+  double ram_gb = 8.0;
+#ifdef __APPLE__
+  uint64_t memsize = 0;
+  size_t len = sizeof(memsize);
+  if(sysctlbyname("hw.memsize", &memsize, &len, NULL, 0) == 0 && memsize > 0)
+    ram_gb = (double)memsize / (1024.0 * 1024.0 * 1024.0);
+#elif defined(_WIN32)
+  MEMORYSTATUSEX ms;
+  ms.dwLength = sizeof(ms);
+  if(GlobalMemoryStatusEx(&ms))
+    ram_gb = (double)ms.ullTotalPhys / (1024.0 * 1024.0 * 1024.0);
+#elif defined(__linux__)
+  struct sysinfo si;
+  if(sysinfo(&si) == 0)
+    ram_gb = ((double)si.totalram * (double)si.mem_unit) / (1024.0 * 1024.0 * 1024.0);
+#endif
+
+  double vram_gb = 0.0;
+  gboolean legacy_igpu = FALSE;
+  gboolean apple_uma = FALSE;
+#ifdef HAVE_DT_GPU
+  if(darktable.gpu)
+  {
+    dt_gpu_device_info_t ginfo;
+    if(dt_gpu_get_device_info(darktable.gpu, &ginfo) == DT_GPU_OK)
+    {
+      vram_gb = (double)ginfo.total_vram / (1024.0 * 1024.0 * 1024.0);
+      apple_uma = ginfo.unified_memory;
+    }
+    legacy_igpu = dt_gpu_is_legacy_igpu(darktable.gpu);
+  }
+#endif
+  const unsigned int cores = g_get_num_processors();
+
+  int tier = 2;
+  uint64_t mp_thresh = 40000000ULL;
+  int long_edge = 3072;
+
+  if(legacy_igpu || ram_gb <= 10.0 || (vram_gb > 0.0 && vram_gb <= 2.5 && !apple_uma) || cores <= 4)
+  {
+    tier = 1;
+    mp_thresh = 16000000ULL;
+    long_edge = 2048;
+  }
+  else if(ram_gb >= 24.0 && (vram_gb >= 6.0 || apple_uma) && cores >= 8)
+  {
+    tier = 3;
+    mp_thresh = 100000000ULL;
+    long_edge = 4096;
+  }
+
+  if(tier_out) *tier_out = tier;
+  if(auto_mp_threshold_out) *auto_mp_threshold_out = mp_thresh;
+  if(auto_long_edge_out) *auto_long_edge_out = long_edge;
+  if(ram_gb_out) *ram_gb_out = ram_gb;
+  if(vram_gb_out) *vram_gb_out = vram_gb;
+}
+
+static gboolean _dt_dev_ensure_custom_proxy(dt_develop_t *dev,
+                                            const dt_mipmap_buffer_t *full_buf,
+                                            const dt_imgid_t imgid)
+{
+  if(!dev || !full_buf || !full_buf->buf || full_buf->width <= 0 || full_buf->height <= 0)
+    return FALSE;
+  if(dev->image_storage.buf_dsc.filters != 0
+     || dev->image_storage.buf_dsc.datatype != TYPE_FLOAT
+     || dev->image_storage.buf_dsc.channels != 4)
+    return FALSE;
+
+  const int mode = dt_conf_get_int("darkroom/ui/proxy_edit/mode");
+  dev->proxy_edit.mode = mode;
+
+  int auto_edge = 3072;
+  _dt_dev_proxy_hardware_profile(NULL, NULL, &auto_edge, NULL, NULL);
+
+  const int fw = full_buf->width;
+  const int fh = full_buf->height;
+  const int max_dim = MAX(fw, fh);
+  int pw = fw, ph = fh;
+  if(mode == 5) { pw = MAX(64, fw / 2); ph = MAX(64, fh / 2); }
+  else if(mode == 6) { pw = MAX(64, fw / 4); ph = MAX(64, fh / 4); }
+  else
+  {
+    int target_edge = auto_edge;
+    if(mode == 1) target_edge = 2048;
+    else if(mode == 2) target_edge = 3072;
+    else if(mode == 3) target_edge = 4096;
+    else if(mode == 4) target_edge = 6144;
+    if(max_dim <= target_edge) return FALSE; // already small enough, use full directly
+    const double s = (double)target_edge / (double)max_dim;
+    pw = MAX(64, (int)llround((double)fw * s));
+    ph = MAX(64, (int)llround((double)fh * s));
+  }
+  if(pw >= fw && ph >= fh) return FALSE;
+
+  if(dev->proxy_edit.buf
+     && dev->proxy_edit.buf_imgid == imgid
+     && dev->proxy_edit.buf_mode == mode
+     && dev->proxy_edit.buf_w == pw
+     && dev->proxy_edit.buf_h == ph)
+    return TRUE;
+
+  dt_free_align(dev->proxy_edit.buf);
+  dev->proxy_edit.buf = (float *)dt_alloc_aligned((size_t)pw * (size_t)ph * 4u * sizeof(float));
+  if(!dev->proxy_edit.buf)
+  {
+    dev->proxy_edit.buf_imgid = NO_IMGID;
+    return FALSE;
+  }
+
+  const float *const src = (const float *)full_buf->buf;
+  float *const dst = dev->proxy_edit.buf;
+  const double sx = (double)fw / (double)pw;
+  const double sy = (double)fh / (double)ph;
+
+  /* Fast OpenMP 2x2 / area-averaged linear float4 downsample (preserves RGB + IR!) */
+  DT_OMP_FOR()
+  for(int y = 0; y < ph; y++)
+  {
+    const int y0 = MIN(fh - 1, (int)(y * sy));
+    const int y1 = MIN(fh, MAX(y0 + 1, (int)((y + 1) * sy)));
+    const int ystep = MAX(1, (y1 - y0) / 3);
+    float *const drow = dst + (size_t)y * (size_t)pw * 4u;
+    for(int x = 0; x < pw; x++)
+    {
+      const int x0 = MIN(fw - 1, (int)(x * sx));
+      const int x1 = MIN(fw, MAX(x0 + 1, (int)((x + 1) * sx)));
+      const int xstep = MAX(1, (x1 - x0) / 3);
+      float acc[4] = { 0.f, 0.f, 0.f, 0.f };
+      int cnt = 0;
+      for(int yy = y0; yy < y1; yy += ystep)
+      {
+        const float *const srow = src + (size_t)yy * (size_t)fw * 4u;
+        for(int xx = x0; xx < x1; xx += xstep)
+        {
+          const float *const sp = srow + (size_t)xx * 4u;
+          acc[0] += sp[0];
+          acc[1] += sp[1];
+          acc[2] += sp[2];
+          acc[3] += sp[3];
+          cnt++;
+        }
+      }
+      const float inv = (cnt > 0) ? (1.0f / (float)cnt) : 1.0f;
+      drow[4 * x + 0] = acc[0] * inv;
+      drow[4 * x + 1] = acc[1] * inv;
+      drow[4 * x + 2] = acc[2] * inv;
+      drow[4 * x + 3] = acc[3] * inv;
+    }
+  }
+
+  dev->proxy_edit.buf_imgid = imgid;
+  dev->proxy_edit.buf_mode = mode;
+  dev->proxy_edit.buf_w = pw;
+  dev->proxy_edit.buf_h = ph;
+  dev->proxy_edit.buf_iscale = (float)fw / (float)pw;
+  return TRUE;
+}
 #include "develop/frame.h"
 #include "develop/imageop.h"
 #include "develop/lightroom.h"
@@ -232,6 +405,8 @@ void dt_dev_cleanup(dt_develop_t *dev)
     dt_dev_pixelpipe_cleanup(dev->preview2.pipe);
     free(dev->preview2.pipe);
   }
+  dt_free_align(dev->proxy_edit.buf);
+  dev->proxy_edit.buf = NULL;
   while(dev->history)
   {
     dt_dev_free_history_item(((dt_dev_history_item_t *)dev->history->data));
@@ -727,9 +902,12 @@ void dt_dev_process_image_job(dt_develop_t *dev,
   dt_get_perf_times(&start);
 
   const gboolean use_proxy_input = (port && port == &dev->full && dev->proxy_edit.enabled);
+  const gboolean is_float4_scan = (dev->image_storage.buf_dsc.filters == 0
+                                   && dev->image_storage.buf_dsc.datatype == TYPE_FLOAT
+                                   && dev->image_storage.buf_dsc.channels == 4);
   dt_mipmap_buffer_t buf;
   dt_mipmap_cache_get(&buf, dev->image_storage.id,
-                      (port && !use_proxy_input) ? DT_MIPMAP_FULL : DT_MIPMAP_F,
+                      (port && (!use_proxy_input || is_float4_scan)) ? DT_MIPMAP_FULL : DT_MIPMAP_F,
                       port ? DT_MIPMAP_BLOCKING : DT_MIPMAP_BEST_EFFORT,
                       'r');
   dev->image_storage.load_status = buf.loader_status;
@@ -747,8 +925,17 @@ void dt_dev_process_image_job(dt_develop_t *dev,
             // completion, which in turn will trigger us again later.
   }
 
-  dt_dev_pixelpipe_set_input(pipe, dev, (float *)buf.buf, buf.width, buf.height,
-                             (port && !use_proxy_input) ? 1.0 : buf.iscale);
+  if(use_proxy_input && is_float4_scan && _dt_dev_ensure_custom_proxy(dev, &buf, dev->image_storage.id))
+  {
+    dt_dev_pixelpipe_set_input(pipe, dev, dev->proxy_edit.buf,
+                               dev->proxy_edit.buf_w, dev->proxy_edit.buf_h,
+                               dev->proxy_edit.buf_iscale);
+  }
+  else
+  {
+    dt_dev_pixelpipe_set_input(pipe, dev, (float *)buf.buf, buf.width, buf.height,
+                               (port && !use_proxy_input) ? 1.0 : buf.iscale);
+  }
 
   // We require calculation of pixelpipe dimensions via dt_dev_pixelpipe_change() in these cases
   gboolean initial_change = pipe->loading || dev->image_force_reload || pipe->input_changed;
@@ -1158,17 +1345,15 @@ void dt_dev_load_image(dt_develop_t *dev,
 
   _dt_dev_load_raw(dev, imgid);
 
-  /* Auto-determine Darkroom Proxy Editing mode based on real-time image pixel count
-   * and GPU class (>=50 MP always auto-proxy; >=20 MP auto-proxy on legacy Intel iGPU). */
+  /* Dynamic hardware-adaptive Darkroom Proxy decision:
+   * evaluates real system RAM, GPU VRAM/class, and CPU cores to pick both the
+   * auto-enable pixel threshold and the target proxy resolution. */
   {
     const uint64_t img_px = (uint64_t)MAX(0, dev->image_storage.width)
                             * (uint64_t)MAX(0, dev->image_storage.height);
-    gboolean legacy_igpu = FALSE;
-#ifdef HAVE_DT_GPU
-    if(darktable.gpu) legacy_igpu = dt_gpu_is_legacy_igpu(darktable.gpu);
-#endif
-    const gboolean auto_proxy = (img_px >= 50000000ULL)
-                                || (legacy_igpu && img_px >= 20000000ULL);
+    uint64_t mp_thresh = 40000000ULL;
+    _dt_dev_proxy_hardware_profile(NULL, &mp_thresh, NULL, NULL, NULL);
+    const gboolean auto_proxy = (img_px >= mp_thresh);
     dev->proxy_edit.enabled = auto_proxy;
     if(dev->gui_attached && dev->proxy_edit.button)
     {
