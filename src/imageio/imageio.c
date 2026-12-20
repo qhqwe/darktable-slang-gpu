@@ -37,8 +37,6 @@
 #ifdef __APPLE__
 #include <mach/mach.h>
 #include <unistd.h>
-#elif defined(_WIN32)
-#include <windows.h>
 #elif defined(__linux__)
 #include <sys/sysinfo.h>
 #endif
