@@ -1150,11 +1150,12 @@ void expose(dt_view_t *self,
   if(dev->full_preview || !darktable.develop->preview_pipe->processed_width)
     return;
 
-  if(dev->full.pipe && dev->full.pipe->status == DT_DEV_PIXELPIPE_VALID)
   {
+    const gboolean full_ready = dev->full.pipe
+                                && dev->full.pipe->status == DT_DEV_PIXELPIPE_VALID;
     const gboolean preview_ready = !dev->preview_pipe
                                    || dev->preview_pipe->status == DT_DEV_PIXELPIPE_VALID;
-    if(preview_ready)
+    if(full_ready && preview_ready)
     {
       dt_imageio_set_load_progress(dev->image_storage.id, -1.0f);
     }

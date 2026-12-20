@@ -3973,6 +3973,14 @@ gboolean dt_dev_pixelpipe_process(dt_dev_pixelpipe_t *pipe,
     dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_PROCESSING);
   pipe->nocache = dt_pipe_is_image(pipe);
   pipe->runs++;
+  if(darktable.gui
+     && (pipe->type & DT_DEV_PIXELPIPE_FULL)
+     && dev
+     && dev->full.pipe == pipe
+     && dt_imageio_get_load_progress(pipe->image.id) < 0.0f)
+  {
+    dt_imageio_set_load_progress(pipe->image.id, 0.05f);
+  }
   pipe->opencl_enabled = dt_opencl_running();
 
   // if devid is a valid CL device we don't lock it as the caller has done so already
