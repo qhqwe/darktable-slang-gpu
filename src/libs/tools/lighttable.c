@@ -558,8 +558,15 @@ void gui_init(dt_lib_module_t *self)
   gtk_scale_set_draw_value(GTK_SCALE(d->zoom), FALSE);
   gtk_range_set_inverted(GTK_RANGE(d->zoom), TRUE);
   gtk_range_set_round_digits(GTK_RANGE(d->zoom), 0);
-  gtk_widget_set_size_request(d->zoom, DT_PIXEL_APPLY_DPI(130), -1);
+  gtk_widget_set_size_request(d->zoom, DT_PIXEL_APPLY_DPI(140), -1);
   gtk_widget_set_valign(d->zoom, GTK_ALIGN_CENTER);
+  /* Lightroom-style discrete tick marks along the top of the slider */
+  static const int _lt_zoom_ticks[] = { 1, 2, 3, 4, 6, 8, 10, 12, 16, 20, 24 };
+  for(size_t ti = 0; ti < G_N_ELEMENTS(_lt_zoom_ticks); ti++)
+  {
+    if(_lt_zoom_ticks[ti] <= DT_LIGHTTABLE_MAX_ZOOM)
+      gtk_scale_add_mark(GTK_SCALE(d->zoom), _lt_zoom_ticks[ti], GTK_POS_TOP, NULL);
+  }
   gtk_range_set_value(GTK_RANGE(d->zoom), d->current_zoom);
   gtk_widget_set_tooltip_text(d->zoom,
                               _("拖动滑块调整光台缩略图大小（往右变大，往左变小）"));
