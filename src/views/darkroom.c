@@ -941,8 +941,10 @@ void expose(dt_view_t *self,
     dev->proxy_edit.switching = FALSE;
     // draw image
     _view_paint_surface(cri, width, height, port, DT_WINDOW_MAIN);
-    // retain current live canvas so proxy <-> full-res switching freezes the exact view
-    dt_presenter_retain(cri);
+    // only retain a clean, fully finished canvas (no progress bar or busy text baked in)
+    if(dev->full.pipe && dev->full.pipe->status == DT_DEV_PIXELPIPE_VALID
+       && (!dev->preview_pipe || dev->preview_pipe->status == DT_DEV_PIXELPIPE_VALID))
+      dt_presenter_retain(cri);
   }
   else
   {
@@ -2395,45 +2397,32 @@ static gboolean _proxy_edit_button_press(GtkWidget *w, GdkEventButton *e, gpoint
   return FALSE;
 }
 
+static void _proxy_edit_update_button_visual(dt_develop_t *dev)
+{
+  if(!dev || !dev->proxy_edit.button) return;
+  gtk_button_set_label(GTK_BUTTON(dev->proxy_edit.button),
+                       dev->proxy_edit.enabled ? _("● 代理: 开") : _("代理: 关"));
+}
+
 static void _proxy_edit_quickbutton_clicked(GtkWidget *w,
                                             gpointer user_data)
 {
   dt_develop_t *dev = (dt_develop_t *)user_data;
-  if(!dev->gui_attached || dev->proxy_edit.updating) return;
+  if(!dev->gui_attached) return;
 
-  dev->proxy_edit.enabled = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(w));
+  const gboolean active = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(w));
+  if(dev->proxy_edit.updating)
+  {
+    _proxy_edit_update_button_visual(dev);
+    return;
+  }
+
+  dev->proxy_edit.enabled = active;
+  _proxy_edit_update_button_visual(dev);
   _proxy_edit_apply_rebuild(dev);
   dt_control_log(dev->proxy_edit.enabled
                  ? _("暗房代理加速已开启（右键「代理」可调代理分辨率，导出仍用完整原图）")
                  : _("暗房代理加速已关闭（已切换为完整原图 1:1 渲染）"));
-}
-
-static void _latescaling_quickbutton_clicked(GtkWidget *w,
-                                             gpointer user_data)
-{
-  dt_develop_t *dev = (dt_develop_t *)user_data;
-  if(!dev->gui_attached) return;
-
-  dev->late_scaling.enabled = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(w));
-  dt_conf_set_bool("darkroom/ui/late_scaling/enabled", dev->late_scaling.enabled);
-
-  // we just toggled off and had one of HQ pipelines running
-  if(!dev->late_scaling.enabled)
-  {
-    dt_dev_pixelpipe_set_shutdown(dev->full.pipe, DT_DEV_PIXELPIPE_STOP_HQ);
-    if(dev->second_wnd)
-      dt_dev_pixelpipe_set_shutdown(dev->preview2.pipe, DT_DEV_PIXELPIPE_STOP_HQ);
-
-    // do it the hard way for safety
-    dt_dev_pixelpipe_rebuild(dev);
-  }
-  else
-  {
-    if(dev->second_wnd)
-      dt_dev_reprocess_all(dev);
-    else
-      dt_dev_reprocess_center(dev, 0);
-  }
 }
 
 /* overlay color */
@@ -3529,9 +3518,42 @@ void gui_init(dt_view_t *self)
     gtk_widget_show_all(vbox);
   }
 
-  /* Live Darkroom Proxy Editing toggle button + right-click settings popover */
-  dev->proxy_edit.button = gtk_toggle_button_new_with_label(_("代理"));
+  /* Live Darkroom Proxy Editing toggle button (visually separated & high-contrast ON/OFF) */
+  dev->proxy_edit.button = gtk_toggle_button_new_with_label(_("代理: 关"));
   gtk_widget_set_name(dev->proxy_edit.button, "darkroom-proxy-edit-button");
+  gtk_widget_set_margin_start(dev->proxy_edit.button, DT_PIXEL_APPLY_DPI(10));
+  gtk_widget_set_margin_end(dev->proxy_edit.button, DT_PIXEL_APPLY_DPI(10));
+  {
+    GtkCssProvider *css = gtk_css_provider_new();
+    gtk_css_provider_load_from_data(css,
+      "#darkroom-proxy-edit-button {"
+      "  background-image: none;"
+      "  background-color: transparent;"
+      "  color: #9a9a9a;"
+      "  border: 1px solid rgba(255,255,255,0.18);"
+      "  border-radius: 4px;"
+      "  padding: 2px 9px;"
+      "  font-weight: normal;"
+      "}"
+      "#darkroom-proxy-edit-button:hover {"
+      "  background-color: rgba(255,255,255,0.08);"
+      "  color: #e0e0e0;"
+      "}"
+      "#darkroom-proxy-edit-button:checked {"
+      "  background-image: none;"
+      "  background-color: #d97706;"
+      "  color: #ffffff;"
+      "  border: 1px solid #fbbf24;"
+      "  font-weight: bold;"
+      "}"
+      "#darkroom-proxy-edit-button:checked:hover {"
+      "  background-color: #ea8812;"
+      "}", -1, NULL);
+    gtk_style_context_add_provider(gtk_widget_get_style_context(dev->proxy_edit.button),
+                                   GTK_STYLE_PROVIDER(css),
+                                   GTK_STYLE_PROVIDER_PRIORITY_USER);
+    g_object_unref(css);
+  }
   gtk_widget_set_tooltip_text(dev->proxy_edit.button,
     _("暗房代理加速模式（左键开关 / 右键调整代理分辨率）：\n"
       "• 自动按当前电脑内存、显存与核心数动态适配档位\n"
@@ -3547,6 +3569,7 @@ void gui_init(dt_view_t *self)
   dev->proxy_edit.updating = TRUE;
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(dev->proxy_edit.button),
                                dev->proxy_edit.enabled);
+  _proxy_edit_update_button_visual(dev);
   dev->proxy_edit.updating = FALSE;
 
   {
@@ -3575,23 +3598,11 @@ void gui_init(dt_view_t *self)
     gtk_box_pack_start(GTK_BOX(vbox), hint, FALSE, FALSE, 0);
   }
 
-  /* Enable late-scaling button */
-  dev->late_scaling.button =
-    dtgtk_togglebutton_new_full(dtgtk_cairo_paint_lt_mode_fullpreview, 0, NULL,
-      &(dtgtk_button_config_t){
-        .tooltip = _("toggle high quality processing."
-          " if activated darktable processes image data as it does while exporting"),
-        .action = sa,
-        .action_label = N_("high quality processing"),
-        .action_def = &dt_action_def_toggle,
-        .clicked_cb = G_CALLBACK(_latescaling_quickbutton_clicked),
-        .clicked_data = dev,
-      });
-  ac = dt_action_widget(dev->late_scaling.button);
-  dt_view_manager_module_toolbox_add(darktable.view_manager,
-                                     dev->late_scaling.button, DT_VIEW_DARKROOM);
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(dev->late_scaling.button),
-                               dt_conf_get_bool("darkroom/ui/late_scaling/enabled"));
+  /* High-quality processing button removed from toolbar (unneeded for film workflow;
+   * keep late_scaling disabled so 480MP scans never accidentally choke in Darkroom). */
+  dev->late_scaling.button = NULL;
+  dev->late_scaling.enabled = FALSE;
+  dt_conf_set_bool("darkroom/ui/late_scaling/enabled", FALSE);
 
   GtkWidget *colorscheme, *mode;
 
