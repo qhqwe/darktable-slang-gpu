@@ -4171,6 +4171,18 @@ restart:
                 pipe->image.filename, pipe->image.id);
   dt_print_mem_usage("after pixelpipe process");
 
+  if(darktable.gui && dev && dt_imageio_get_load_progress(pipe->image.id) >= 0.0f)
+  {
+    const gboolean done_prev = (pipe->type & DT_DEV_PIXELPIPE_PREVIEW) && dev->preview_pipe == pipe;
+    const gboolean done_full = (pipe->type & DT_DEV_PIXELPIPE_FULL) && dev->full.pipe == pipe
+                               && (!dev->preview_pipe || dev->preview_pipe->status == DT_DEV_PIXELPIPE_VALID);
+    if(done_prev || done_full)
+    {
+      dt_imageio_set_load_progress(pipe->image.id, -1.0f);
+      dt_control_queue_redraw_center();
+    }
+  }
+
   return FALSE;
 }
 

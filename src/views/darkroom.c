@@ -1172,8 +1172,10 @@ void expose(dt_view_t *self,
         const double bar_y = yc + DT_PIXEL_APPLY_DPI(12);
         const double r = bar_h * 0.5;
         const int pct = (int)(CLAMP(p, 0.0f, 1.0f) * 100.0f + 0.5f);
-        char *prog_txt = g_strdup_printf("%s  %d%%",
-                                         C_("darkroom", "loading ..."), pct);
+        char *base_txt = g_strdup_printf(C_("darkroom", "loading `%s' ..."),
+                                         dev->image_storage.filename);
+        char *prog_txt = g_strdup_printf("%s  %d%%", base_txt, pct);
+        g_free(base_txt);
         const float fontsize = DT_PIXEL_APPLY_DPI(14);
         PangoRectangle ink;
         PangoFontDescription *desc = dt_gui_get_font();
