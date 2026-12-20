@@ -1968,6 +1968,9 @@ dt_imgid_t dt_image_duplicate_with_version(const dt_imgid_t imgid,
 
 void dt_image_remove(const dt_imgid_t imgid)
 {
+  // Reclaim any persistent Darkroom discrete-pyramid screen frames for this image
+  dt_dev_pixelpipe_screen_cache_clear(imgid);
+
   // if a local copy exists, remove it
 
   if(dt_image_local_copy_reset(imgid)) return;

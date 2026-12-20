@@ -437,8 +437,49 @@ void dt_dev_pixelpipe_set_shutdown(dt_dev_pixelpipe_t *pipe,
       dt_dev_pixelpipe_shutdown_to_str(expected));
 }
 
+/* Persistent 64-slot LRU Discrete Pyramid screen-frame cache for Darkroom full.pipe.
+ * Preserves Fit + high-zoom rendered frames across zoom/pan until the image is edited
+ * (stale content_hash reclaimed immediately), removed (dt_image_remove), or app closes
+ * (dt_dev_pixelpipe_cleanup). Each 8-bit screen frame is ~6-8 MB (~512 MB cap). */
+#define DT_SCREEN_FRAME_CACHE_SLOTS 64
+
+typedef struct _dt_screen_frame_slot_t
+{
+  dt_imgid_t imgid;
+  dt_hash_t hash;
+  dt_hash_t content_hash;
+  int roi_x;
+  int roi_y;
+  int width;
+  int height;
+  float scale;
+  uint64_t last_used;
+  dt_frame_t *frame;
+} _dt_screen_frame_slot_t;
+
+static _dt_screen_frame_slot_t _g_screen_cache[DT_SCREEN_FRAME_CACHE_SLOTS] = { { 0 } };
+static uint64_t _g_screen_cache_clock = 0;
+static GMutex _g_screen_cache_mutex;
+
+void dt_dev_pixelpipe_screen_cache_clear(const dt_imgid_t imgid)
+{
+  g_mutex_lock(&_g_screen_cache_mutex);
+  for(int s = 0; s < DT_SCREEN_FRAME_CACHE_SLOTS; s++)
+  {
+    if(_g_screen_cache[s].frame
+       && (!dt_is_valid_imgid(imgid) || _g_screen_cache[s].imgid == imgid))
+    {
+      dt_frame_unref(_g_screen_cache[s].frame);
+      memset(&_g_screen_cache[s], 0, sizeof(_g_screen_cache[s]));
+    }
+  }
+  g_mutex_unlock(&_g_screen_cache_mutex);
+}
+
 void dt_dev_pixelpipe_cleanup(dt_dev_pixelpipe_t *pipe)
 {
+  if(pipe && (pipe->type & DT_DEV_PIXELPIPE_FULL))
+    dt_dev_pixelpipe_screen_cache_clear(NO_IMGID);
   dt_pthread_mutex_lock(&pipe->backbuf_mutex);
   // blocks while busy and sets shutdown bit:
   dt_dev_pixelpipe_cleanup_nodes(pipe);
@@ -4014,28 +4055,6 @@ gboolean dt_dev_pixelpipe_process(dt_dev_pixelpipe_t *pipe,
   //  go through list of modules from the end:
   const guint pos = g_list_length(pipe->iop);
 
-  /* 8-slot Discrete Pyramid screen-frame cache for Darkroom full.pipe:
-   * - Slot 0 is RESERVED for the lowest-scale (fit-to-window) view of the current image
-   *   so zooming/panning can NEVER evict the fit frame.
-   * - Slots 1..7 hold higher-tier zoomed views in a ring buffer (~8 MB each).
-   * - Matches both exact ROI hits AND Lightroom-style discrete pyramid tier hits
-   *   (same content_hash, adequate scale tier, full viewport coverage) so small zoom
-   *   changes like Fit 4% -> 6% or 100% -> 200% render in <1ms without re-running the pipe! */
-  typedef struct _dt_screen_frame_slot_t
-  {
-    dt_imgid_t imgid;
-    dt_hash_t hash;
-    dt_hash_t content_hash;
-    int roi_x;
-    int roi_y;
-    int width;
-    int height;
-    float scale;
-    dt_frame_t *frame;
-  } _dt_screen_frame_slot_t;
-  static _dt_screen_frame_slot_t _g_screen_cache[8] = { { 0 } };
-  static int _g_screen_cache_next = 1;
-
   dt_hash_t content_hash = 0;
   if(darktable.gui
      && (pipe->type & DT_DEV_PIXELPIPE_FULL)
@@ -4054,9 +4073,9 @@ gboolean dt_dev_pixelpipe_process(dt_dev_pixelpipe_t *pipe,
     const double req_x1 = (scale > 0.0f) ? ((double)(x + width) / (double)scale) : 0.0;
     const double req_y1 = (scale > 0.0f) ? ((double)(y + height) / (double)scale) : 0.0;
 
-    dt_pthread_mutex_lock(&pipe->backbuf_mutex);
+    g_mutex_lock(&_g_screen_cache_mutex);
     /* Pass 1: exact ROI match */
-    for(int s = 0; s < 8; s++)
+    for(int s = 0; s < DT_SCREEN_FRAME_CACHE_SLOTS; s++)
     {
       if(_g_screen_cache[s].frame
          && _g_screen_cache[s].imgid == pipe->image.id
@@ -4064,6 +4083,7 @@ gboolean dt_dev_pixelpipe_process(dt_dev_pixelpipe_t *pipe,
          && _g_screen_cache[s].width == width
          && _g_screen_cache[s].height == height)
       {
+        _g_screen_cache[s].last_used = ++_g_screen_cache_clock;
         hit = dt_frame_ref(_g_screen_cache[s].frame);
         hit_hash = _g_screen_cache[s].hash;
         hit_w = _g_screen_cache[s].width;
@@ -4071,12 +4091,12 @@ gboolean dt_dev_pixelpipe_process(dt_dev_pixelpipe_t *pipe,
         break;
       }
     }
-    /* Pass 2: discrete pyramid tier match (only when only zoom/pan changed and viewport is covered) */
+    /* Pass 2: discrete pyramid tier match (same content_hash, adequate scale tier, full viewport coverage) */
     if(!hit && scale > 0.0f)
     {
       float best_scale_err = 1e9f;
       int best_s = -1;
-      for(int s = 0; s < 8; s++)
+      for(int s = 0; s < DT_SCREEN_FRAME_CACHE_SLOTS; s++)
       {
         const _dt_screen_frame_slot_t *sl = &_g_screen_cache[s];
         if(!sl->frame
@@ -4090,7 +4110,6 @@ gboolean dt_dev_pixelpipe_process(dt_dev_pixelpipe_t *pipe,
           || (scale <= sl->scale * 1.75f && scale >= sl->scale * 0.45f);
         if(!tier_ok) continue;
 
-        /* Check viewport coverage in full-res processed image coordinates (1.5 px tolerance) */
         const double tol = 2.0 / (double)sl->scale;
         const double sl_x0 = (double)sl->roi_x / (double)sl->scale - tol;
         const double sl_y0 = (double)sl->roi_y / (double)sl->scale - tol;
@@ -4108,14 +4127,18 @@ gboolean dt_dev_pixelpipe_process(dt_dev_pixelpipe_t *pipe,
       }
       if(best_s >= 0)
       {
+        _g_screen_cache[best_s].last_used = ++_g_screen_cache_clock;
         hit = dt_frame_ref(_g_screen_cache[best_s].frame);
         hit_hash = _g_screen_cache[best_s].hash;
         hit_w = _g_screen_cache[best_s].width;
         hit_h = _g_screen_cache[best_s].height;
       }
     }
+    g_mutex_unlock(&_g_screen_cache_mutex);
+
     if(hit)
     {
+      dt_pthread_mutex_lock(&pipe->backbuf_mutex);
       dt_frame_t *old = pipe->frame;
       pipe->frame = hit;
       pipe->backbuf_hash = hit_hash;
@@ -4133,7 +4156,6 @@ gboolean dt_dev_pixelpipe_process(dt_dev_pixelpipe_t *pipe,
       }
       return FALSE;
     }
-    dt_pthread_mutex_unlock(&pipe->backbuf_mutex);
   }
   GList *modules = g_list_last(pipe->iop);
   GList *pieces = g_list_last(pipe->nodes);
@@ -4278,32 +4300,38 @@ restart:
        && dev
        && dev->full.pipe == pipe)
     {
+      g_mutex_lock(&_g_screen_cache_mutex);
       int slot = -1;
-      for(int s = 0; s < 8; s++)
+      int free_slot = -1;
+      int lru_slot = 0;
+      uint64_t oldest_use = UINT64_MAX;
+      for(int s = 0; s < DT_SCREEN_FRAME_CACHE_SLOTS; s++)
       {
         if(_g_screen_cache[s].frame
            && _g_screen_cache[s].imgid == pipe->image.id
-           && _g_screen_cache[s].hash == pipe->backbuf_hash)
+           && _g_screen_cache[s].content_hash != content_hash)
+        {
+          /* Image was edited: immediately reclaim stale frames for this image */
+          dt_frame_unref(_g_screen_cache[s].frame);
+          memset(&_g_screen_cache[s], 0, sizeof(_g_screen_cache[s]));
+        }
+        if(!_g_screen_cache[s].frame)
+        {
+          if(free_slot < 0) free_slot = s;
+        }
+        else if(_g_screen_cache[s].imgid == pipe->image.id
+                && _g_screen_cache[s].hash == pipe->backbuf_hash)
         {
           slot = s;
-          break;
+        }
+        else if(_g_screen_cache[s].last_used < oldest_use)
+        {
+          oldest_use = _g_screen_cache[s].last_used;
+          lru_slot = s;
         }
       }
       if(slot < 0)
-      {
-        /* Keep slot 0 dedicated to the lowest-scale (fit) view of the current image */
-        if(!_g_screen_cache[0].frame
-           || _g_screen_cache[0].imgid != pipe->image.id
-           || scale <= _g_screen_cache[0].scale * 1.02f)
-        {
-          slot = 0;
-        }
-        else
-        {
-          slot = _g_screen_cache_next;
-          _g_screen_cache_next = 1 + ((_g_screen_cache_next) % 7);
-        }
-      }
+        slot = (free_slot >= 0) ? free_slot : lru_slot;
       if(_g_screen_cache[slot].frame)
         dt_frame_unref(_g_screen_cache[slot].frame);
       _g_screen_cache[slot].imgid = pipe->image.id;
@@ -4314,7 +4342,9 @@ restart:
       _g_screen_cache[slot].width = width;
       _g_screen_cache[slot].height = height;
       _g_screen_cache[slot].scale = scale;
+      _g_screen_cache[slot].last_used = ++_g_screen_cache_clock;
       _g_screen_cache[slot].frame = dt_frame_ref(frame);
+      g_mutex_unlock(&_g_screen_cache_mutex);
     }
     dt_frame_t *old = pipe->frame;
     pipe->frame = frame;

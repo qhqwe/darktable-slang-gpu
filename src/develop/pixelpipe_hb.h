@@ -485,6 +485,8 @@ void dt_dev_pixelpipe_get_dimensions(dt_dev_pixelpipe_t *pipe,
 
 // destroys all allocated data.
 void dt_dev_pixelpipe_cleanup(dt_dev_pixelpipe_t *pipe);
+// reclaim persistent Darkroom discrete-pyramid screen frames (NO_IMGID = clear all)
+void dt_dev_pixelpipe_screen_cache_clear(const dt_imgid_t imgid);
 
 // wrapper for cleanup_nodes, create_nodes, synch_all and synch_top,
 // decides upon changed event which one to take on. also locks
