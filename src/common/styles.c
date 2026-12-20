@@ -1033,7 +1033,22 @@ static void _styles_apply_to_image_ext(const char *name,
       }
     }
     else
+    {
       newimgid = imgid;
+    }
+
+    dt_undo_lt_history_t *hist = NULL;
+    if(undo)
+    {
+      hist = dt_history_snapshot_item_init();
+      hist->imgid = newimgid;
+      dt_history_snapshot_undo_create
+        (hist->imgid, &hist->before, &hist->before_history_end);
+    }
+
+    /* Always start from a clean image history so switching styles overwrites cleanly */
+    if(dt_is_valid_imgid(newimgid))
+      dt_history_delete_on_image_ext(newimgid, FALSE, TRUE);
 
     // now deal with the history
     GList *modules_used = NULL;
@@ -1135,15 +1150,6 @@ static void _styles_apply_to_image_ext(const char *name,
     g_list_free_full(si_list, dt_style_item_free);
 
     dt_ioppr_check_iop_order(dev_dest, newimgid, "dt_styles_apply_to_image 2");
-
-    dt_undo_lt_history_t *hist = NULL;
-    if(undo)
-    {
-      hist = dt_history_snapshot_item_init();
-      hist->imgid = newimgid;
-      dt_history_snapshot_undo_create
-        (hist->imgid, &hist->before, &hist->before_history_end);
-    }
 
     // write history and forms to db
     dt_dev_write_history_ext(dev_dest, newimgid);

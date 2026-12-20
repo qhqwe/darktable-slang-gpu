@@ -3768,18 +3768,31 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
                                            dt_ioppr_get_scope_profile_info(dev, &pipe->output_encoding));
   }
 
-  /* Update Darkroom canvas loading progress bar (20% -> 98%) as each IOP module finishes */
+  /* Update Darkroom canvas loading progress bar (20% -> 98%) across ENABLED IOP modules only */
   if(darktable.gui
      && (pipe->type & DT_DEV_PIXELPIPE_FULL)
      && dev
      && dev->full.pipe == pipe
+     && piece
+     && piece->enabled
      && pos > 0
      && pipe->nodes)
   {
-    const int total_nodes = (int)g_list_length(pipe->nodes);
-    if(total_nodes > 0)
+    int enabled_total = 0;
+    int enabled_done = 0;
+    int idx = 1;
+    for(GList *n = pipe->nodes; n; n = g_list_next(n), idx++)
     {
-      const float frac = CLAMP((float)pos / (float)total_nodes, 0.0f, 1.0f);
+      const dt_dev_pixelpipe_iop_t *p = (const dt_dev_pixelpipe_iop_t *)n->data;
+      if(p && p->enabled)
+      {
+        enabled_total++;
+        if(idx <= pos) enabled_done++;
+      }
+    }
+    if(enabled_total > 0)
+    {
+      const float frac = CLAMP((float)enabled_done / (float)enabled_total, 0.0f, 1.0f);
       dt_imageio_set_load_progress(pipe->image.id, 0.20f + 0.78f * frac);
     }
   }
