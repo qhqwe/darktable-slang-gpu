@@ -1151,7 +1151,45 @@ void expose(dt_view_t *self,
     return;
 
   if(dev->full.pipe && dev->full.pipe->status == DT_DEV_PIXELPIPE_VALID)
-    dt_imageio_set_load_progress(dev->image_storage.id, -1.0f);
+  {
+    const gboolean preview_ready = !dev->preview_pipe
+                                   || dev->preview_pipe->status == DT_DEV_PIXELPIPE_VALID;
+    if(preview_ready)
+    {
+      dt_imageio_set_load_progress(dev->image_storage.id, -1.0f);
+    }
+    else
+    {
+      const float p = dt_imageio_get_load_progress(dev->image_storage.id);
+      if(p >= 0.0f)
+      {
+        const double bar_w = DT_PIXEL_APPLY_DPI(280);
+        const double bar_h = DT_PIXEL_APPLY_DPI(7);
+        const double xc = width * 0.5;
+        const double bar_x = xc - bar_w * 0.5;
+        const double bar_y = height * 0.88 + DT_PIXEL_APPLY_DPI(2);
+        const double r = bar_h * 0.5;
+        cairo_save(cri);
+        cairo_new_sub_path(cri);
+        cairo_arc(cri, bar_x + bar_w - r, bar_y + r, r, -M_PI * 0.5, M_PI * 0.5);
+        cairo_arc(cri, bar_x + r, bar_y + r, r, M_PI * 0.5, M_PI * 1.5);
+        cairo_close_path(cri);
+        cairo_set_source_rgba(cri, 0.0, 0.0, 0.0, 0.65);
+        cairo_fill_preserve(cri);
+        cairo_set_line_width(cri, 1.0);
+        cairo_set_source_rgba(cri, 1.0, 1.0, 1.0, 0.35);
+        cairo_stroke(cri);
+        const double fill_w = fmax(bar_h, bar_w * CLAMP(p, 0.0f, 1.0f));
+        cairo_new_sub_path(cri);
+        cairo_arc(cri, bar_x + fill_w - r, bar_y + r, r, -M_PI * 0.5, M_PI * 0.5);
+        cairo_arc(cri, bar_x + r, bar_y + r, r, M_PI * 0.5, M_PI * 1.5);
+        cairo_close_path(cri);
+        cairo_set_source_rgba(cri, 0.92, 0.92, 0.92, 0.95);
+        cairo_fill(cri);
+        cairo_restore(cri);
+      }
+    }
+  }
 
   float wd, ht;
   if(!dt_dev_get_preview_size(dev, &wd, &ht)) return;

@@ -3768,34 +3768,43 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
                                            dt_ioppr_get_scope_profile_info(dev, &pipe->output_encoding));
   }
 
-  /* Update Darkroom canvas loading progress bar (20% -> 98%) across ENABLED IOP modules of full pipe only */
+  /* Update Darkroom canvas loading progress bar:
+   * - full.pipe enabled modules: 5% -> 75%
+   * - preview_pipe enabled modules (navigation + histogram): 75% -> 99%
+   */
   if(darktable.gui
-     && (pipe->type & DT_DEV_PIXELPIPE_FULL)
      && dev
-     && dev->full.pipe == pipe
-     && dev->full.pipe->status != DT_DEV_PIXELPIPE_VALID
      && piece
      && piece->enabled
      && pos > 0
      && pipe->nodes)
   {
-    int enabled_total = 0;
-    int enabled_done = 0;
-    int idx = 1;
-    for(GList *n = pipe->nodes; n; n = g_list_next(n), idx++)
+    const gboolean is_full = (pipe->type & DT_DEV_PIXELPIPE_FULL) && dev->full.pipe == pipe
+                             && dev->full.pipe->status != DT_DEV_PIXELPIPE_VALID;
+    const gboolean is_prev = (pipe->type & DT_DEV_PIXELPIPE_PREVIEW) && dev->preview_pipe == pipe
+                             && dev->preview_pipe->status != DT_DEV_PIXELPIPE_VALID
+                             && dt_imageio_get_load_progress(pipe->image.id) >= 0.0f;
+    if(is_full || is_prev)
     {
-      const dt_dev_pixelpipe_iop_t *p = (const dt_dev_pixelpipe_iop_t *)n->data;
-      if(p && p->enabled)
+      int enabled_total = 0;
+      int enabled_done = 0;
+      int idx = 1;
+      for(GList *n = pipe->nodes; n; n = g_list_next(n), idx++)
       {
-        enabled_total++;
-        if(idx <= pos) enabled_done++;
+        const dt_dev_pixelpipe_iop_t *p = (const dt_dev_pixelpipe_iop_t *)n->data;
+        if(p && p->enabled)
+        {
+          enabled_total++;
+          if(idx <= pos) enabled_done++;
+        }
       }
-    }
-    if(enabled_total > 0)
-    {
-      const float lin = CLAMP((float)enabled_done / (float)enabled_total, 0.0f, 1.0f);
-      const float curved = powf(lin, 0.70f);
-      dt_imageio_set_load_progress(pipe->image.id, 0.05f + 0.93f * curved);
+      if(enabled_total > 0)
+      {
+        const float lin = CLAMP((float)enabled_done / (float)enabled_total, 0.0f, 1.0f);
+        const float curved = powf(lin, 0.70f);
+        const float prog = is_full ? (0.05f + 0.70f * curved) : (0.75f + 0.24f * curved);
+        dt_imageio_set_load_progress(pipe->image.id, prog);
+      }
     }
   }
   return FALSE;
