@@ -121,16 +121,37 @@ bool dt_gpu_is_ready(const dt_gpu_ctx_t *ctx)
   return ctx && ctx->vtable && ctx->backend_ctx;
 }
 
+static uint64_t _dt_gpu_simulated_vram_cap_bytes(void)
+{
+  const char *env = getenv("DT_SIMULATE_AVAIL_VRAM_MB");
+  if(env && env[0])
+  {
+    const long mb = atol(env);
+    if(mb > 0) return (uint64_t)mb * 1024ULL * 1024ULL;
+  }
+  return 0;
+}
+
 dt_gpu_status_t dt_gpu_get_device_info(const dt_gpu_ctx_t *ctx, dt_gpu_device_info_t *out_info)
 {
   if(!dt_gpu_is_ready(ctx) || !out_info) return DT_GPU_ERR_INVALID_ARG;
   *out_info = ctx->info;
+  const uint64_t cap = _dt_gpu_simulated_vram_cap_bytes();
+  if(cap > 0)
+  {
+    if(out_info->total_vram > cap) out_info->total_vram = cap;
+    const uint64_t live = (uint64_t)ctx->current_mem_bytes;
+    out_info->available_vram = (cap > live) ? (cap - live) : 0;
+  }
   return DT_GPU_OK;
 }
 
 dt_gpu_buffer_t *dt_gpu_buffer_alloc(dt_gpu_ctx_t *ctx, size_t size_bytes, dt_gpu_memory_mode_t mode)
 {
   if(!dt_gpu_is_ready(ctx) || size_bytes == 0) return NULL;
+  const uint64_t cap = _dt_gpu_simulated_vram_cap_bytes();
+  if(cap > 0 && ((uint64_t)ctx->current_mem_bytes + (uint64_t)size_bytes > cap))
+    return NULL;
   dt_gpu_buffer_t *buf = ctx->vtable->buffer_alloc(ctx->backend_ctx, size_bytes, mode);
   if(buf)
   {

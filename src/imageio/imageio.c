@@ -31,6 +31,80 @@
 #include "develop/imageop.h"
 #include "imageio/imageio_common.h"
 #include "imageio/imageio_module.h"
+#ifdef HAVE_DT_GPU
+#include "common/gpu/gpu.h"
+#endif
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <unistd.h>
+#elif defined(_WIN32)
+#include <windows.h>
+#elif defined(__linux__)
+#include <sys/sysinfo.h>
+#endif
+
+static void _dt_query_available_ram_vram(uint64_t *avail_ram_out, uint64_t *avail_vram_out)
+{
+  uint64_t avail_ram = 0;
+  uint64_t avail_vram = 0;
+
+#ifdef __APPLE__
+  vm_statistics64_data_t vm_stat;
+  mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+  if(host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm_stat, &count) == KERN_SUCCESS)
+  {
+    const long page_sz = sysconf(_SC_PAGESIZE);
+    const uint64_t ps = (page_sz > 0) ? (uint64_t)page_sz : 4096ULL;
+    const uint64_t reclaimable = (uint64_t)vm_stat.free_count
+                                 + (uint64_t)vm_stat.inactive_count
+                                 + (uint64_t)vm_stat.speculative_count;
+    const uint64_t purgeable = (uint64_t)vm_stat.purgeable_count;
+    avail_ram = (reclaimable > purgeable ? (reclaimable - purgeable) : reclaimable) * ps;
+  }
+#elif defined(_WIN32)
+  MEMORYSTATUSEX ms;
+  ms.dwLength = sizeof(ms);
+  if(GlobalMemoryStatusEx(&ms))
+    avail_ram = (uint64_t)ms.ullAvailPhys;
+#elif defined(__linux__)
+  struct sysinfo si;
+  if(sysinfo(&si) == 0)
+    avail_ram = (uint64_t)si.freeram * (uint64_t)si.mem_unit;
+#endif
+
+#ifdef HAVE_DT_GPU
+  if(darktable.gpu)
+  {
+    dt_gpu_device_info_t ginfo;
+    if(dt_gpu_get_device_info(darktable.gpu, &ginfo) == DT_GPU_OK)
+      avail_vram = ginfo.available_vram;
+  }
+#endif
+
+  const char *sim_ram = getenv("DT_SIMULATE_AVAIL_RAM_MB");
+  if(sim_ram && sim_ram[0])
+  {
+    const long mb = atol(sim_ram);
+    if(mb > 0)
+    {
+      const uint64_t cap = (uint64_t)mb * 1024ULL * 1024ULL;
+      avail_ram = (avail_ram == 0 || cap < avail_ram) ? cap : avail_ram;
+    }
+  }
+  const char *sim_vram = getenv("DT_SIMULATE_AVAIL_VRAM_MB");
+  if(sim_vram && sim_vram[0])
+  {
+    const long mb = atol(sim_vram);
+    if(mb > 0)
+    {
+      const uint64_t cap = (uint64_t)mb * 1024ULL * 1024ULL;
+      avail_vram = (avail_vram == 0 || cap < avail_vram) ? cap : avail_vram;
+    }
+  }
+
+  if(avail_ram_out) *avail_ram_out = avail_ram;
+  if(avail_vram_out) *avail_vram_out = avail_vram;
+}
 
 static gint _g_load_prog_imgid = -1;
 static gint _g_load_prog_milli = -1;
@@ -2421,10 +2495,18 @@ gboolean dt_imageio_export_with_flags(const dt_imgid_t imgid,
   const gboolean force_strip = (getenv("DT_FORCE_STRIP_EXPORT") != NULL
                                 && atoi(getenv("DT_FORCE_STRIP_EXPORT")) != 0);
   const size_t total_out_pixels = (size_t)processed_width * (size_t)processed_height;
+  uint64_t avail_ram_bytes = 0, avail_vram_bytes = 0;
+  _dt_query_available_ram_vram(&avail_ram_bytes, &avail_vram_bytes);
+  const uint64_t full_pipe_est_bytes = (uint64_t)total_out_pixels * 48ULL;
+  const gboolean low_mem_strip_trigger =
+    (avail_ram_bytes > 0 && full_pipe_est_bytes > (avail_ram_bytes / 3ULL))
+    || (avail_vram_bytes > 0 && full_pipe_est_bytes > (avail_vram_bytes / 2ULL));
   const gboolean use_strip_export = !thumbnail_export
                                     && !export_masks
                                     && (bpp == 8 || bpp == 16 || bpp == 32)
-                                    && (total_out_pixels > 100000000ULL || (force_strip && processed_height > 512));
+                                    && (total_out_pixels > 100000000ULL
+                                        || (low_mem_strip_trigger && processed_height > 256)
+                                        || (force_strip && processed_height > 256));
 
   uint8_t *outbuf = NULL;
   uint8_t *buf8 = NULL;
@@ -2464,21 +2546,35 @@ gboolean dt_imageio_export_with_flags(const dt_imgid_t imgid,
     }
 
     const size_t row_f4_bytes = (size_t)processed_width * 16u;
-    const int target_strip_h = force_strip
-                               ? 256
-                               : (int)CLAMP((256ULL * 1024ULL * 1024ULL) / MAX(row_f4_bytes, 1u), 256ULL, 2048ULL);
+    const uint64_t ram_strip_budget = (avail_ram_bytes > 0)
+                                      ? (avail_ram_bytes / 8ULL)
+                                      : (256ULL * 1024ULL * 1024ULL);
+    const uint64_t vram_strip_budget = (avail_vram_bytes > 0)
+                                       ? (avail_vram_bytes / 5ULL)
+                                       : ram_strip_budget;
+    const uint64_t dyn_strip_budget =
+      CLAMP(MIN(ram_strip_budget, vram_strip_budget),
+            16ULL * 1024ULL * 1024ULL,
+            256ULL * 1024ULL * 1024ULL);
+    int cur_strip_h = force_strip
+                      ? 256
+                      : (int)CLAMP(dyn_strip_budget / MAX(row_f4_bytes, 1u), 64ULL, 2048ULL);
     const int halo = 64;
+    const int est_strips = (processed_height + cur_strip_h - 1) / MAX(cur_strip_h, 1);
 
-    dt_print(DT_DEBUG_IMAGEIO | DT_DEBUG_PERF,
-             "[strip_export] exporting %dx%d (%d-bit) in %d-row strips (halo=%d) to cut peak RAM",
-             processed_width, processed_height, bpp, target_strip_h, halo);
+    dt_print(DT_DEBUG_ALWAYS,
+             "[strip_export] exporting %dx%d (%d-bit) in ~%d strips (%d rows/strip, halo=%d) | avail RAM=%.0f MB, avail VRAM=%.0f MB, strip_budget=%.0f MB",
+             processed_width, processed_height, bpp, est_strips, cur_strip_h, halo,
+             (double)avail_ram_bytes / (1024.0 * 1024.0),
+             (double)avail_vram_bytes / (1024.0 * 1024.0),
+             (double)dyn_strip_budget / (1024.0 * 1024.0));
     dt_control_log(_("exporting ultra-large image (%dx%d) in low-memory strips..."),
                    processed_width, processed_height);
 
     gboolean strip_ok = TRUE;
-    for(int y0 = 0; y0 < processed_height; y0 += target_strip_h)
+    for(int y0 = 0; y0 < processed_height; )
     {
-      const int y1 = MIN(processed_height, y0 + target_strip_h);
+      const int y1 = MIN(processed_height, y0 + cur_strip_h);
       const int y0_req = MAX(0, y0 - halo);
       const int y1_req = MIN(processed_height, y1 + halo);
       const int h_req = y1_req - y0_req;
@@ -2487,6 +2583,15 @@ gboolean dt_imageio_export_with_flags(const dt_imgid_t imgid,
                                         processed_width, h_req, scale);
       if(!pipe.backbuf)
       {
+        if(cur_strip_h > 64)
+        {
+          cur_strip_h = MAX(64, cur_strip_h / 2);
+          dt_print(DT_DEBUG_ALWAYS,
+                   "[strip_export] OOM on strip y=%d, flushing cache and auto-halving strip height to %d rows",
+                   y0, cur_strip_h);
+          dt_dev_pixelpipe_cache_flush(&pipe);
+          continue;
+        }
         strip_ok = FALSE;
         break;
       }
@@ -2531,6 +2636,13 @@ gboolean dt_imageio_export_with_flags(const dt_imgid_t imgid,
                src_f + (size_t)src_y_off * (size_t)processed_width * 4u,
                copy_bytes);
       }
+
+      /* Under tight memory pressure, flush intermediate pixelpipe cache between strips
+       * so previous strip buffers never accumulate in RAM. */
+      if(avail_ram_bytes > 0 && avail_ram_bytes <= (2ULL * 1024ULL * 1024ULL * 1024ULL))
+        dt_dev_pixelpipe_cache_flush(&pipe);
+
+      y0 = y1;
     }
 
     if(finalscale) finalscale->enabled = TRUE;
