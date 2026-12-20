@@ -3767,6 +3767,22 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
                                            display_profile,
                                            dt_ioppr_get_scope_profile_info(dev, &pipe->output_encoding));
   }
+
+  /* Update Darkroom canvas loading progress bar (20% -> 98%) as each IOP module finishes */
+  if(darktable.gui
+     && (pipe->type & DT_DEV_PIXELPIPE_FULL)
+     && dev
+     && dev->full.pipe == pipe
+     && pos > 0
+     && pipe->nodes)
+  {
+    const int total_nodes = (int)g_list_length(pipe->nodes);
+    if(total_nodes > 0)
+    {
+      const float frac = CLAMP((float)pos / (float)total_nodes, 0.0f, 1.0f);
+      dt_imageio_set_load_progress(pipe->image.id, 0.20f + 0.78f * frac);
+    }
+  }
   return FALSE;
 }
 

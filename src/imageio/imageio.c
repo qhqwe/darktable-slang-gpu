@@ -1992,7 +1992,7 @@ static dt_imageio_retval_t _dt_open_uncompressed_rgbi_dng(dt_image_t *img,
   for(uint32_t y = 0; y < best.height; y++)
   {
     if(show_prog && (y & 255u) == 0)
-      dt_imageio_set_load_progress(img->id, 0.02f + 0.83f * (float)y / (float)best.height);
+      dt_imageio_set_load_progress(img->id, 0.02f + 0.18f * (float)y / (float)best.height);
     const uint32_t strip_idx = y / best.rows_per_strip;
     if(strip_idx >= best.strip_count)
     {
@@ -2061,7 +2061,7 @@ static dt_imageio_retval_t _dt_open_uncompressed_rgbi_dng(dt_image_t *img,
   }
 
   if(show_prog)
-    dt_imageio_set_load_progress(img->id, ok ? 0.90f : -1.0f);
+    dt_imageio_set_load_progress(img->id, ok ? 0.20f : -1.0f);
   free(row_buf);
   free(strips);
   fclose(fp);
