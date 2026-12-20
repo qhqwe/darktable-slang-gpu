@@ -391,7 +391,7 @@ void dt_gui_hist_dialog_init(dt_history_copy_item_t *d)
 {
   d->selops = NULL;
   d->copied_imageid = NO_IMGID;
-  d->copy_iop_order = FALSE;
+  d->copy_iop_order = TRUE;
   d->full_copy = FALSE;
   d->paste_mode = DT_HISTORY_COPY_APPEND;
 }

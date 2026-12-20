@@ -821,10 +821,17 @@ static gboolean _input_specific_copy_allowed(const dt_imgid_t imgid,
   return is_allowed;
 }
 
-static gboolean _skip_copy(const int flags,
+static gboolean _skip_copy(const char *op,
+                           const int flags,
                            const dt_imgid_t imgid,
                            const dt_imgid_t dest_imgid)
 {
+  if(op && imgid != dest_imgid
+     && (g_strcmp0(op, "crop") == 0
+         || g_strcmp0(op, "clipping") == 0
+         || g_strcmp0(op, "ashift") == 0
+         || g_strcmp0(op, "flip") == 0))
+    return TRUE;
   return dt_history_module_skip_copy(flags)
     || ((flags & IOP_FLAGS_INPUT_SPECIFIC_COPY)
         && !_input_specific_copy_allowed(imgid, dest_imgid));
@@ -944,7 +951,7 @@ static gboolean _history_copy_and_paste_on_image_merge(const dt_imgid_t imgid,
               && !memcmp(mod_src->params, mod_src->default_params, mod_src->params_size)
               // it's not a enabled by default module with unmodified settings
               && !dt_iop_is_hidden(mod_src))
-         && (copy_full || !_skip_copy(mod_src->flags(), imgid, dest_imgid))
+         && (copy_full || !_skip_copy(mod_src->op, mod_src->flags(), imgid, dest_imgid))
         )
       {
         const gboolean autoinit = FALSE;
@@ -1044,7 +1051,7 @@ static gboolean _history_copy_and_paste_on_image_overwrite(const dt_imgid_t imgi
       {
         dt_iop_module_so_t *module = modules->data;
 
-        if(_skip_copy(module->flags(), imgid, dest_imgid))
+        if(_skip_copy(module->op, module->flags(), imgid, dest_imgid))
         {
           if(skip_modules)
             dt_util_str_cat(&skip_modules, ",");

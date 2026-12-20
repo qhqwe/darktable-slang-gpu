@@ -3770,9 +3770,10 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
 
   /* Update Darkroom canvas loading progress bar (20% -> 98%) across ENABLED IOP modules only */
   if(darktable.gui
-     && (pipe->type & DT_DEV_PIXELPIPE_FULL)
+     && (pipe->type & (DT_DEV_PIXELPIPE_FULL | DT_DEV_PIXELPIPE_PREVIEW))
      && dev
-     && dev->full.pipe == pipe
+     && (dev->full.pipe == pipe || dev->preview_pipe == pipe)
+     && (!dev->full.pipe || dev->full.pipe->status != DT_DEV_PIXELPIPE_VALID)
      && piece
      && piece->enabled
      && pos > 0
@@ -3792,8 +3793,10 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
     }
     if(enabled_total > 0)
     {
-      const float frac = CLAMP((float)enabled_done / (float)enabled_total, 0.0f, 1.0f);
-      dt_imageio_set_load_progress(pipe->image.id, 0.20f + 0.78f * frac);
+      const float lin = CLAMP((float)enabled_done / (float)enabled_total, 0.0f, 1.0f);
+      /* Concave curve so early heavy modules (irdust/cacorrect/diffuse) advance smoothly toward 98% */
+      const float curved = powf(lin, 0.55f);
+      dt_imageio_set_load_progress(pipe->image.id, 0.20f + 0.78f * curved);
     }
   }
   return FALSE;

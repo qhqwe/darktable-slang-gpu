@@ -1066,8 +1066,8 @@ void expose(dt_view_t *self,
       }
       dt_mipmap_cache_release(&preview_mbuf);
 
-      const float load_prog = dt_imageio_get_load_progress(dev->image_storage.id);
-      if(load_prog >= 0.0f)
+      const float raw_prog = dt_imageio_get_load_progress(dev->image_storage.id);
+      const float load_prog = (raw_prog >= 0.0f) ? raw_prog : 0.05f;
       {
         const int pct = (int)(CLAMP(load_prog, 0.0f, 1.0f) * 100.0f + 0.5f);
         char *with_pct = g_strdup_printf("%s  %d%%", load_txt, pct);
@@ -1149,6 +1149,9 @@ void expose(dt_view_t *self,
   /* if we are in full preview mode, we don"t want anything else than the image */
   if(dev->full_preview || !darktable.develop->preview_pipe->processed_width)
     return;
+
+  if(dev->full.pipe && dev->full.pipe->status == DT_DEV_PIXELPIPE_VALID)
+    dt_imageio_set_load_progress(dev->image_storage.id, -1.0f);
 
   float wd, ht;
   if(!dt_dev_get_preview_size(dev, &wd, &ht)) return;
