@@ -939,10 +939,18 @@ void expose(dt_view_t *self,
   if(expose_full)
   {
     dev->proxy_edit.switching = FALSE;
-    // draw clean image (no progress bar or busy text on cri yet)
+    // draw image
     _view_paint_surface(cri, width, height, port, DT_WINDOW_MAIN);
-    // always retain the clean live canvas for seamless proxy <-> full-res freeze
-    dt_presenter_retain(cri);
+    // dt_presenter_retain() snapshots the ENTIRE frame AFTER expose finishes!
+    // Only retain when both pipes are valid and no progress bar / busy text will be drawn,
+    // so the frozen snapshot is ALWAYS 100% pure image with zero baked-in progress bar.
+    const gboolean clean_frame =
+      dev->full.pipe && dev->full.pipe->status == DT_DEV_PIXELPIPE_VALID
+      && (!dev->preview_pipe || dev->preview_pipe->status == DT_DEV_PIXELPIPE_VALID)
+      && !dt_imageio_has_active_load_progress()
+      && darktable.control->busy == 0;
+    if(clean_frame)
+      dt_presenter_retain(cri);
   }
   else
   {
@@ -2366,7 +2374,7 @@ static void _proxy_edit_apply_rebuild(dt_develop_t *dev)
     dt_pthread_mutex_unlock(&dev->full.pipe->backbuf_mutex);
     dt_frame_unref(old_f);
   }
-  dt_imageio_set_load_progress(dev->image_storage.id, -1.0f);
+  dt_imageio_set_load_progress(dev->image_storage.id, 0.05f);
   dev->image_force_reload = TRUE;
   dt_dev_pixelpipe_rebuild(dev);
 }
@@ -2419,9 +2427,6 @@ static void _proxy_edit_quickbutton_clicked(GtkWidget *w,
   dev->proxy_edit.enabled = active;
   _proxy_edit_update_button_visual(dev);
   _proxy_edit_apply_rebuild(dev);
-  dt_control_log(dev->proxy_edit.enabled
-                 ? _("暗房代理加速已开启（右键「代理」可调代理分辨率，导出仍用完整原图）")
-                 : _("暗房代理加速已关闭（已切换为完整原图 1:1 渲染）"));
 }
 
 /* overlay color */
@@ -3525,27 +3530,32 @@ void gui_init(dt_view_t *self)
   {
     GtkCssProvider *css = gtk_css_provider_new();
     gtk_css_provider_load_from_data(css,
-      "#darkroom-proxy-edit-button {"
+      "button#darkroom-proxy-edit-button {"
+      "  background: transparent;"
       "  background-image: none;"
       "  background-color: transparent;"
-      "  color: #9a9a9a;"
-      "  border: 1px solid rgba(255,255,255,0.18);"
+      "  color: #909090;"
+      "  border: 1px solid rgba(255,255,255,0.16);"
       "  border-radius: 4px;"
       "  padding: 2px 9px;"
       "  font-weight: normal;"
+      "  box-shadow: none;"
       "}"
-      "#darkroom-proxy-edit-button:hover {"
-      "  background-color: rgba(255,255,255,0.08);"
+      "button#darkroom-proxy-edit-button:hover {"
+      "  background: rgba(255,255,255,0.08);"
       "  color: #e0e0e0;"
       "}"
-      "#darkroom-proxy-edit-button:checked {"
+      "button#darkroom-proxy-edit-button:checked {"
+      "  background: #d97706;"
       "  background-image: none;"
       "  background-color: #d97706;"
       "  color: #ffffff;"
       "  border: 1px solid #fbbf24;"
       "  font-weight: bold;"
+      "  box-shadow: none;"
       "}"
-      "#darkroom-proxy-edit-button:checked:hover {"
+      "button#darkroom-proxy-edit-button:checked:hover {"
+      "  background: #ea8812;"
       "  background-color: #ea8812;"
       "}", -1, NULL);
     gtk_style_context_add_provider(gtk_widget_get_style_context(dev->proxy_edit.button),
