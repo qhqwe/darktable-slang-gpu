@@ -2348,6 +2348,21 @@ static void _proxy_edit_quickbutton_clicked(GtkWidget *w,
 
   dev->proxy_edit.enabled = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(w));
   dt_dev_pixelpipe_screen_cache_clear(dev->image_storage.id);
+
+  /* Immediately interrupt any running full.pipe job and drop the old mismatched-scale
+   * frame so switching between Proxy (iscale>1) and Full-Res (iscale=1) never draws
+   * a tiny miniature frame in the center of the preview fallback. */
+  if(dev->full.pipe)
+  {
+    dt_dev_pixelpipe_set_shutdown(dev->full.pipe, DT_DEV_PIXELPIPE_STOP_NODES);
+    dt_pthread_mutex_lock(&dev->full.pipe->backbuf_mutex);
+    dt_frame_t *old_f = dev->full.pipe->frame;
+    dev->full.pipe->frame = NULL;
+    dev->full.pipe->output_imgid = NO_IMGID;
+    dt_pthread_mutex_unlock(&dev->full.pipe->backbuf_mutex);
+    dt_frame_unref(old_f);
+  }
+  dt_imageio_set_load_progress(dev->image_storage.id, -1.0f);
   dev->image_force_reload = TRUE;
   dt_dev_pixelpipe_rebuild(dev);
   dt_dev_zoom_move(&dev->full, DT_ZOOM_FIT, 0.0f, 0, 0.0f, 0.0f, TRUE);
