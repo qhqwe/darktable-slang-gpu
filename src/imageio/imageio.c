@@ -1828,6 +1828,12 @@ static float *_dt_try_load_fast_rgb_thumb_proxy(dt_image_t *img,
       const double *wb = m_src->has_wb ? m_src->wb : best.wb;
       for(int k = 0; k < 4; k++) img->wb_coeffs[k] = wb[k];
     }
+    else
+    {
+      /* scanner Linear DNGs without AsShotNeutral (e.g. VueScan / Epson V700) are already
+         neutral: never let "as shot" fall back to a colour-matrix derived guess */
+      for(int k = 0; k < 4; k++) img->wb_coeffs[k] = 1.0;
+    }
   }
   else
   {
@@ -2001,6 +2007,14 @@ static dt_imageio_retval_t _dt_open_uncompressed_rgbi_dng(dt_image_t *img,
   {
     const double *wb = m_src->has_wb ? m_src->wb : best.wb;
     for(int k = 0; k < 4; k++) img->wb_coeffs[k] = wb[k];
+  }
+  else
+  {
+    /* No AsShotNeutral (VueScan / Epson V700/V800 Linear DNGs): the scanner data is already
+       neutral. Without this, temperature's "as shot" falls back to a "bogus daylight" WB
+       derived from whatever colour matrix is cached for the image (possibly a stale one in
+       the library database on Windows) and the scan renders strongly green. */
+    for(int k = 0; k < 4; k++) img->wb_coeffs[k] = 1.0;
   }
 
   dt_exif_img_check_additional_tags(img, filename);

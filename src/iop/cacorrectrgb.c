@@ -264,7 +264,7 @@ static void normalize_manifolds(const float *const restrict blurred_in,
 }
 
 #define DT_CACORRECTRGB_MAX_EV_DIFF 2.0f
-static void get_manifolds(const float* const restrict in, const size_t width, const size_t height,
+static gboolean get_manifolds(const float* const restrict in, const size_t width, const size_t height,
                           const float sigma, const float sigma2,
                           const dt_iop_cacorrectrgb_guide_channel_t guide,
                           float* const restrict manifolds, gboolean refine_manifolds)
@@ -274,6 +274,16 @@ static void get_manifolds(const float* const restrict in, const size_t width, co
   float *const restrict manifold_lower = dt_alloc_align_float(width * height * 4);
   float *const restrict blurred_manifold_higher = dt_alloc_align_float(width * height * 4);
   float *const restrict blurred_manifold_lower = dt_alloc_align_float(width * height * 4);
+  if(!blurred_in || !manifold_higher || !manifold_lower || !blurred_manifold_higher || !blurred_manifold_lower)
+  {
+    // out of memory on ultra-large scans: fail cleanly instead of crashing
+    dt_free_align(blurred_in);
+    dt_free_align(manifold_higher);
+    dt_free_align(manifold_lower);
+    dt_free_align(blurred_manifold_higher);
+    dt_free_align(blurred_manifold_lower);
+    return FALSE;
+  }
 
   dt_aligned_pixel_t max = {FLT_MAX, FLT_MAX, FLT_MAX, FLT_MAX};
   dt_aligned_pixel_t min = {-FLT_MAX, -FLT_MAX, -FLT_MAX, 0.0f};
@@ -281,7 +291,15 @@ static void get_manifolds(const float* const restrict in, const size_t width, co
   // later on
   const float blur_size = refine_manifolds ? sigma2 : sigma;
   dt_gaussian_t *g = dt_gaussian_init(width, height, 4, max, min, blur_size, 0);
-  if(!g) return;
+  if(!g)
+  {
+    dt_free_align(blurred_in);
+    dt_free_align(manifold_higher);
+    dt_free_align(manifold_lower);
+    dt_free_align(blurred_manifold_higher);
+    dt_free_align(blurred_manifold_lower);
+    return FALSE;
+  }
   dt_gaussian_blur_4c(g, in, blurred_in);
 
   // construct the manifolds
@@ -347,7 +365,15 @@ static void get_manifolds(const float* const restrict in, const size_t width, co
   if(refine_manifolds)
   {
     g = dt_gaussian_init(width, height, 4, max, min, sigma, 0);
-    if(!g) return;
+    if(!g)
+    {
+      dt_free_align(blurred_in);
+      dt_free_align(manifold_higher);
+      dt_free_align(manifold_lower);
+      dt_free_align(blurred_manifold_higher);
+      dt_free_align(blurred_manifold_lower);
+      return FALSE;
+    }
     dt_gaussian_blur_4c(g, in, blurred_in);
 
     // refine the manifolds
@@ -507,6 +533,7 @@ static void get_manifolds(const float* const restrict in, const size_t width, co
   dt_free_align(blurred_in);
   dt_free_align(blurred_manifold_lower);
   dt_free_align(blurred_manifold_higher);
+  return TRUE;
 }
 #undef DT_CACORRECTRGB_MAX_EV_DIFF
 
@@ -589,6 +616,14 @@ static void reduce_artifacts(const float* const restrict in,
   // in_out contains the 2 guided channels of in, and the 2 guided channels of out
   // it allows to blur all channels in one 4-channel gaussian blur instead of 2
   float *const restrict in_out = dt_alloc_align_float(width * height * 4);
+  float *const restrict blurred_in_out = dt_alloc_align_float(width * height * 4);
+  if(!in_out || !blurred_in_out)
+  {
+    // out of memory: keep the corrected output without artifact reduction
+    dt_free_align(in_out);
+    dt_free_align(blurred_in_out);
+    return;
+  }
   DT_OMP_FOR()
   for(size_t k = 0; k < width * height; k++)
   {
@@ -600,11 +635,15 @@ static void reduce_artifacts(const float* const restrict in,
     }
   }
 
-  float *const restrict blurred_in_out = dt_alloc_align_float(width * height * 4);
   const dt_aligned_pixel_t max = {FLT_MAX, FLT_MAX, FLT_MAX, FLT_MAX};
   const dt_aligned_pixel_t min = {0.0f, 0.0f, 0.0f, 0.0f};
   dt_gaussian_t *g = dt_gaussian_init(width, height, 4, max, min, sigma, 0);
-  if(!g) return;
+  if(!g)
+  {
+    dt_free_align(in_out);
+    dt_free_align(blurred_in_out);
+    return;
+  }
   dt_gaussian_blur_4c(g, in_out, blurred_in_out);
   dt_gaussian_free(g);
   dt_free_align(in_out);
@@ -654,15 +693,32 @@ static void reduce_chromatic_aberrations(const float* const restrict in,
   // we use only one variable for both higher and lower manifolds in order
   // to save time by doing only one bilinear interpolation instead of 2.
   float *const restrict ds_manifolds = dt_alloc_align_float(ds_width * ds_height * 6);
+  if(!ds_in || !ds_manifolds)
+  {
+    dt_free_align(ds_in);
+    dt_free_align(ds_manifolds);
+    goto passthrough;
+  }
   // Downsample the image for speed-up
   interpolate_bilinear(in, width, height, ds_in, ds_width, ds_height, 4);
 
   // Compute manifolds
-  get_manifolds(ds_in, ds_width, ds_height, sigma / downsize, sigma2 / downsize, guide, ds_manifolds, refine_manifolds);
+  const gboolean got = get_manifolds(ds_in, ds_width, ds_height, sigma / downsize, sigma2 / downsize,
+                                     guide, ds_manifolds, refine_manifolds);
   dt_free_align(ds_in);
+  if(!got)
+  {
+    dt_free_align(ds_manifolds);
+    goto passthrough;
+  }
 
   // upscale manifolds
   float *const restrict manifolds = dt_alloc_align_float(width * height * 6);
+  if(!manifolds)
+  {
+    dt_free_align(ds_manifolds);
+    goto passthrough;
+  }
   interpolate_bilinear(ds_manifolds, ds_width, ds_height, manifolds, width, height, 6);
   dt_free_align(ds_manifolds);
 
@@ -670,6 +726,13 @@ static void reduce_chromatic_aberrations(const float* const restrict in,
   dt_free_align(manifolds);
 
   reduce_artifacts(in, width, height, sigma, guide, safety, out);
+  return;
+
+passthrough:
+  /* Not enough RAM for this ultra-large scan (e.g. 16 GB machines with 400 MP+ images):
+     leave the pixels uncorrected instead of dereferencing a NULL buffer and crashing. */
+  dt_print(DT_DEBUG_ALWAYS, "[cacorrectrgb] out of memory for %zux%zu, skipping correction", width, height);
+  dt_iop_image_copy(out, in, width * height * 4);
 }
 
 void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const ivoid, void *const ovoid,
