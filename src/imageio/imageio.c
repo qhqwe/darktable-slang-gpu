@@ -41,7 +41,7 @@
 #include <sys/sysinfo.h>
 #endif
 
-static void _dt_query_available_ram_vram(uint64_t *avail_ram_out, uint64_t *avail_vram_out)
+void dt_imageio_query_available_ram_vram(uint64_t *avail_ram_out, uint64_t *avail_vram_out)
 {
   uint64_t avail_ram = 0;
   uint64_t avail_vram = 0;
@@ -2514,7 +2514,7 @@ gboolean dt_imageio_export_with_flags(const dt_imgid_t imgid,
                                 && atoi(getenv("DT_FORCE_STRIP_EXPORT")) != 0);
   const size_t total_out_pixels = (size_t)processed_width * (size_t)processed_height;
   uint64_t avail_ram_bytes = 0, avail_vram_bytes = 0;
-  _dt_query_available_ram_vram(&avail_ram_bytes, &avail_vram_bytes);
+  dt_imageio_query_available_ram_vram(&avail_ram_bytes, &avail_vram_bytes);
   const uint64_t full_pipe_est_bytes = (uint64_t)total_out_pixels * 48ULL;
   const gboolean low_mem_strip_trigger =
     (avail_ram_bytes > 0 && full_pipe_est_bytes > (avail_ram_bytes / 3ULL))

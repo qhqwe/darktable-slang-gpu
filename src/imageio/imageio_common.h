@@ -186,6 +186,8 @@ cairo_surface_t *dt_imageio_preview(const dt_imgid_t imgid,
 void dt_imageio_set_load_progress(const dt_imgid_t imgid, const float progress);
 float dt_imageio_get_load_progress(const dt_imgid_t imgid);
 gboolean dt_imageio_has_active_load_progress(void);
+/* live available system RAM / GPU VRAM in bytes (0 = unknown) */
+void dt_imageio_query_available_ram_vram(uint64_t *avail_ram_out, uint64_t *avail_vram_out);
 
 G_END_DECLS
 

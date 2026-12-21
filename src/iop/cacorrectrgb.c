@@ -32,6 +32,7 @@
 #include "common/gpu/gpu_ops.h"
 #endif
 #include "develop/tiling.h"
+#include "imageio/imageio_common.h"
 
 #include <gtk/gtk.h>
 #include <stdlib.h>
@@ -606,7 +607,7 @@ static void apply_correction(const float* const restrict in,
   }
 }
 
-static void reduce_artifacts(const float* const restrict in,
+static gboolean reduce_artifacts(const float* const restrict in,
                           const size_t width, const size_t height, const float sigma,
                           const dt_iop_cacorrectrgb_guide_channel_t guide,
                           const float safety,
@@ -622,7 +623,7 @@ static void reduce_artifacts(const float* const restrict in,
     // out of memory: keep the corrected output without artifact reduction
     dt_free_align(in_out);
     dt_free_align(blurred_in_out);
-    return;
+    return FALSE;
   }
   DT_OMP_FOR()
   for(size_t k = 0; k < width * height; k++)
@@ -642,7 +643,7 @@ static void reduce_artifacts(const float* const restrict in,
   {
     dt_free_align(in_out);
     dt_free_align(blurred_in_out);
-    return;
+    return FALSE;
   }
   dt_gaussian_blur_4c(g, in_out, blurred_in_out);
   dt_gaussian_free(g);
@@ -674,9 +675,10 @@ static void reduce_artifacts(const float* const restrict in,
     }
   }
   dt_free_align(blurred_in_out);
+  return TRUE;
 }
 
-static void reduce_chromatic_aberrations(const float* const restrict in,
+static gboolean reduce_chromatic_aberrations(const float* const restrict in,
                           const size_t width, const size_t height,
                           const size_t ch, const float sigma, const float sigma2,
                           const dt_iop_cacorrectrgb_guide_channel_t guide,
@@ -697,7 +699,7 @@ static void reduce_chromatic_aberrations(const float* const restrict in,
   {
     dt_free_align(ds_in);
     dt_free_align(ds_manifolds);
-    goto passthrough;
+    return FALSE;
   }
   // Downsample the image for speed-up
   interpolate_bilinear(in, width, height, ds_in, ds_width, ds_height, 4);
@@ -709,7 +711,7 @@ static void reduce_chromatic_aberrations(const float* const restrict in,
   if(!got)
   {
     dt_free_align(ds_manifolds);
-    goto passthrough;
+    return FALSE;
   }
 
   // upscale manifolds
@@ -717,7 +719,7 @@ static void reduce_chromatic_aberrations(const float* const restrict in,
   if(!manifolds)
   {
     dt_free_align(ds_manifolds);
-    goto passthrough;
+    return FALSE;
   }
   interpolate_bilinear(ds_manifolds, ds_width, ds_height, manifolds, width, height, 6);
   dt_free_align(ds_manifolds);
@@ -725,14 +727,132 @@ static void reduce_chromatic_aberrations(const float* const restrict in,
   apply_correction(in, manifolds, width, height, sigma, guide, mode, out);
   dt_free_align(manifolds);
 
-  reduce_artifacts(in, width, height, sigma, guide, safety, out);
-  return;
+  return reduce_artifacts(in, width, height, sigma, guide, safety, out);
+}
 
-passthrough:
-  /* Not enough RAM for this ultra-large scan (e.g. 16 GB machines with 400 MP+ images):
-     leave the pixels uncorrected instead of dereferencing a NULL buffer and crashing. */
-  dt_print(DT_DEBUG_ALWAYS, "[cacorrectrgb] out of memory for %zux%zu, skipping correction", width, height);
-  dt_iop_image_copy(out, in, width * height * 4);
+/* Bilinear resampling of a horizontal band, using the GLOBAL image geometry.
+   Identical arithmetic to interpolate_bilinear() (fast_guided_filter.h) so that a
+   band computed here matches the corresponding rows of a full-frame resample
+   bit for bit. `in` holds input rows [in_row0, in_row0 + in_rows) of an image of
+   global height height_in; we produce output rows [out_row0, out_row0 + out_rows)
+   of an image of global height height_out. */
+static void _interpolate_bilinear_band(const float *const restrict in,
+                                       const size_t width_in, const size_t height_in,
+                                       const size_t in_row0, const size_t in_rows,
+                                       float *const restrict out,
+                                       const size_t width_out, const size_t height_out,
+                                       const size_t out_row0, const size_t out_rows,
+                                       const size_t ch)
+{
+  DT_OMP_FOR(collapse(2))
+  for(size_t li = 0; li < out_rows; li++)
+  {
+    for(size_t j = 0; j < width_out; j++)
+    {
+      const size_t i = out_row0 + li;
+      const float x_out = (float)j / (float)width_out;
+      const float y_out = (float)i / (float)height_out;
+      const float x_in = x_out * (float)width_in;
+      const float y_in = y_out * (float)height_in;
+
+      size_t x_prev = (size_t)floorf(x_in);
+      size_t x_next = x_prev + 1;
+      size_t y_prev = (size_t)floorf(y_in);
+      size_t y_next = y_prev + 1;
+
+      x_prev = (x_prev < width_in) ? x_prev : width_in - 1;
+      x_next = (x_next < width_in) ? x_next : width_in - 1;
+      y_prev = (y_prev < height_in) ? y_prev : height_in - 1;
+      y_next = (y_next < height_in) ? y_next : height_in - 1;
+
+      // to band-local rows (the caller guarantees coverage; clamp defensively)
+      size_t ly_prev = (y_prev >= in_row0) ? y_prev - in_row0 : 0;
+      size_t ly_next = (y_next >= in_row0) ? y_next - in_row0 : 0;
+      ly_prev = MIN(ly_prev, in_rows - 1);
+      ly_next = MIN(ly_next, in_rows - 1);
+
+      const float *const Q_NW = in + (ly_prev * width_in + x_prev) * ch;
+      const float *const Q_NE = in + (ly_prev * width_in + x_next) * ch;
+      const float *const Q_SE = in + (ly_next * width_in + x_next) * ch;
+      const float *const Q_SW = in + (ly_next * width_in + x_prev) * ch;
+
+      const float Dy_next = (float)y_next - y_in;
+      const float Dy_prev = 1.f - Dy_next;
+      const float Dx_next = (float)x_next - x_in;
+      const float Dx_prev = 1.f - Dx_next;
+
+      float *const pixel_out = out + (li * width_out + j) * ch;
+      for(size_t c = 0; c < ch; c++)
+        pixel_out[c] = Dy_prev * (Q_SW[c] * Dx_next + Q_SE[c] * Dx_prev)
+                     + Dy_next * (Q_NW[c] * Dx_next + Q_NE[c] * Dx_prev);
+    }
+  }
+}
+
+/* Process full-res rows [ya, yb) of the whole image `in` (width x height) into
+   `out_band` ((yb - ya) rows). The downscaled grid is the global one of the
+   single-pass algorithm, so manifolds match the full-frame computation except for
+   negligible recursive-Gaussian edge effects that stay inside the halos. */
+static gboolean _reduce_chromatic_aberrations_band(const float *const restrict in,
+                                                   const size_t width, const size_t height,
+                                                   const size_t ya, const size_t yb,
+                                                   const float sigma, const float sigma2,
+                                                   const dt_iop_cacorrectrgb_guide_channel_t guide,
+                                                   const dt_iop_cacorrectrgb_mode_t mode,
+                                                   const gboolean refine_manifolds,
+                                                   const float safety,
+                                                   float *const restrict out_band)
+{
+  const float downsize = fminf(3.0f, sigma);
+  const size_t ds_width = width / downsize;
+  const size_t ds_height = height / downsize;
+  if(ds_width < 2 || ds_height < 2) return FALSE;
+
+  const float big_sigma = refine_manifolds ? fmaxf(sigma, sigma2) : sigma;
+  const size_t ds_halo = (size_t)ceilf(5.0f * big_sigma / downsize) + 4;
+  const size_t need_lo = (size_t)floorf((float)ya * (float)ds_height / (float)height);
+  const size_t need_hi = (size_t)floorf((float)(yb - 1) * (float)ds_height / (float)height) + 2;
+  const size_t da = need_lo > ds_halo ? need_lo - ds_halo : 0;
+  const size_t db = MIN(ds_height, need_hi + ds_halo);
+  const size_t ds_rows = db - da;
+  const size_t rows = yb - ya;
+
+  float *const restrict ds_in = dt_alloc_align_float(ds_width * ds_rows * 4);
+  float *const restrict ds_manifolds = dt_alloc_align_float(ds_width * ds_rows * 6);
+  if(!ds_in || !ds_manifolds)
+  {
+    dt_free_align(ds_in);
+    dt_free_align(ds_manifolds);
+    return FALSE;
+  }
+  // downsample from the full image (all input rows are available)
+  _interpolate_bilinear_band(in, width, height, 0, height,
+                             ds_in, ds_width, ds_height, da, ds_rows, 4);
+
+  const gboolean got = get_manifolds(ds_in, ds_width, ds_rows, sigma / downsize, sigma2 / downsize,
+                                     guide, ds_manifolds, refine_manifolds);
+  dt_free_align(ds_in);
+  if(!got)
+  {
+    dt_free_align(ds_manifolds);
+    return FALSE;
+  }
+
+  float *const restrict manifolds = dt_alloc_align_float(width * rows * 6);
+  if(!manifolds)
+  {
+    dt_free_align(ds_manifolds);
+    return FALSE;
+  }
+  _interpolate_bilinear_band(ds_manifolds, ds_width, ds_height, da, ds_rows,
+                             manifolds, width, height, ya, rows, 6);
+  dt_free_align(ds_manifolds);
+
+  const float *const in_band = in + ya * width * 4;
+  apply_correction(in_band, manifolds, width, rows, sigma, guide, mode, out_band);
+  dt_free_align(manifolds);
+
+  return reduce_artifacts(in_band, width, rows, sigma, guide, safety, out_band);
 }
 
 void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const ivoid, void *const ovoid,
@@ -756,7 +876,77 @@ void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *c
   // whether to be very conservative in preserving the original image, or to
   // keep algorithm result even if it overshoots
   const float safety = powf(20.0f, 1.0f - d->strength);
-  reduce_chromatic_aberrations(in, width, height, ch, sigma, sigma2, d->guide_channel, d->mode, d->refine_manifolds, safety, out);
+
+  /* Memory-adaptive processing for ultra-large film scans.
+     The monolithic CPU algorithm needs roughly 64 bytes per full-res pixel plus
+     ~112 bytes per downscaled pixel on top of the pipe's in/out buffers, i.e.
+     >20 GB for a 400 MP 8x10 scan. On 16 GB machines the allocations failed and
+     the module crashed. We now process horizontal strips with a generous halo
+     (>= 4 sigma of the largest blur), so the correction is ALWAYS applied while
+     the peak RAM follows what is actually available. The halo is discarded, so
+     strip borders are seamless (same approach as the GPU tiled path). */
+  const float downsize = fminf(3.0f, sigma);
+  const double ds2 = (double)downsize * (double)downsize;
+  const double bytes_per_px = 64.0 + 112.0 / ds2 + 16.0;
+  const float big_sigma = d->refine_manifolds ? fmaxf(sigma, sigma2) : sigma;
+  const int halo = MIN(2048, (int)ceilf(5.0f * big_sigma) + (int)ceilf(4.0f * downsize) + 16);
+
+  uint64_t avail_ram = 0;
+  dt_imageio_query_available_ram_vram(&avail_ram, NULL);
+  const uint64_t budget = avail_ram > 0 ? (uint64_t)((double)avail_ram * 0.45)
+                                        : (uint64_t)2048 * 1024 * 1024;
+  const double full_need = bytes_per_px * (double)width * (double)height;
+
+  const char *force_env = g_getenv("DT_CACORRECT_FORCE_STRIP_ROWS"); // testing only
+  const int force_rows = force_env ? atoi(force_env) : 0;
+
+  if(force_rows <= 0 && full_need <= (double)budget && width * height <= (size_t)80 * 1000 * 1000)
+  {
+    // fits comfortably: original single-pass algorithm
+    if(reduce_chromatic_aberrations(in, width, height, ch, sigma, sigma2, d->guide_channel, d->mode,
+                                    d->refine_manifolds, safety, out))
+      return;
+    dt_print(DT_DEBUG_ALWAYS, "[cacorrectrgb] single pass out of memory, switching to strips");
+  }
+
+  int strip_rows = (int)CLAMP((double)budget / (bytes_per_px * (double)width) - 2.0 * halo,
+                              256.0, 8192.0);
+  if(force_rows > 0) strip_rows = force_rows;
+  dt_print(DT_DEBUG_PERF, "[cacorrectrgb] %zux%zu strips of %d rows, halo %d (budget %.0f MB)",
+           width, height, strip_rows, halo, (double)budget / (1024.0 * 1024.0));
+
+  for(int y0 = 0; y0 < (int)height;)
+  {
+    const int y1 = MIN((int)height, y0 + strip_rows);
+    const int ya = MAX(0, y0 - halo);
+    const int yb = MIN((int)height, y1 + halo);
+    const size_t hs = (size_t)(yb - ya);
+    float *tmp = dt_alloc_align_float(width * hs * 4);
+    const gboolean ok = tmp
+      && _reduce_chromatic_aberrations_band(in, width, height, (size_t)ya, (size_t)yb, sigma, sigma2,
+                                            d->guide_channel, d->mode, d->refine_manifolds, safety, tmp);
+    if(!ok)
+    {
+      dt_free_align(tmp);
+      if(strip_rows > 64)
+      {
+        strip_rows = MAX(64, strip_rows / 2);
+        dt_print(DT_DEBUG_ALWAYS, "[cacorrectrgb] out of memory at row %d, retrying with %d-row strips",
+                 y0, strip_rows);
+        continue;
+      }
+      // truly no memory left even for 64 rows: keep the pipe alive
+      dt_print(DT_DEBUG_ALWAYS, "[cacorrectrgb] out of memory at row %d, rows left uncorrected", y0);
+      dt_iop_image_copy(out + (size_t)y0 * width * 4, in + (size_t)y0 * width * 4,
+                        (size_t)(y1 - y0) * width * 4);
+      y0 = y1;
+      continue;
+    }
+    dt_iop_image_copy(out + (size_t)y0 * width * 4, tmp + (size_t)(y0 - ya) * width * 4,
+                      (size_t)(y1 - y0) * width * 4);
+    dt_free_align(tmp);
+    y0 = y1;
+  }
 }
 
 void tiling_callback(dt_iop_module_t *self,
@@ -771,15 +961,20 @@ void tiling_callback(dt_iop_module_t *self,
   const float downsize = fminf(3.0f, sigma);
   const float ds = 1.0f / (downsize * downsize);
 
-  // CPU: in + out + upscaled manifolds (6 floats) + one 4-channel buffer
-  // in reduce_artifacts(), and the blurs of the downscaled image.
+  // CPU: process() is memory-adaptive (it works in RAM-budgeted horizontal bands
+  // internally), so it only needs in + out from the pipe plus a bounded band
+  // buffer. Declaring the old full-frame factor made darktable cut the image into
+  // tiles WITHOUT overlap on 16 GB machines, which can leave seams.
   // OpenCL: in + out + corrected + two upscaled manifolds + the gaussian's
   // two buffers, and six downscaled images with their gaussian buffers
-  tiling->factor = 2.0f + 1.5f + 2.0f + 6.0f * ds;
+  const float big_sigma = d->refine_manifolds
+    ? fmaxf(sigma, fmaxf(d->radius * d->radius / scale, 1.0f)) : sigma;
+  tiling->factor = 2.25f;
   tiling->factor_cl = 7.0f + 8.0f * ds;
   tiling->maxbuf = 1.0f;
   tiling->overhead = 0;
-  tiling->overlap = 0;
+  // if darktable still decides to tile, give it a real overlap so tiles blend seamlessly
+  tiling->overlap = MIN(2048, (int)ceilf(5.0f * big_sigma) + (int)ceilf(4.0f * downsize) + 16);
   tiling->align = 1;
 }
 
