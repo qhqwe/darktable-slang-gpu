@@ -344,7 +344,9 @@ gboolean dt_dev_pixelpipe_cache_get(dt_dev_pixelpipe_t *pipe,
          reclaim all other non-active cache lines and retry once before failing cleanly. */
       for(int j = 0; j < cache->entries; j++)
       {
-        if(j == cline || !cache->data[j]) continue;
+        /* never free the buffer the requesting module is about to read from:
+           freeing it caused use-after-free access violations (temperature.c) */
+        if(j == cline || !cache->data[j] || cache->data[j] == cache->keep_data) continue;
         dt_free_align(cache->data[j]);
         cache->data[j] = NULL;
         cache->allmem -= cache->size[j];

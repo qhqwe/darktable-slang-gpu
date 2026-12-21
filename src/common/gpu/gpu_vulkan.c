@@ -148,7 +148,11 @@ static bool _vk_load_library(dt_vk_ctx_t *v)
   v->fn.vkGetInstanceProcAddr =
       (PFN_vkGetInstanceProcAddr)GetProcAddress(v->loader_lib, "vkGetInstanceProcAddr");
 #elif defined(__APPLE__)
-  v->loader_lib = dlopen("libvulkan.1.dylib", RTLD_NOW | RTLD_LOCAL);
+  {
+    const char *lib_env = getenv("DT_VULKAN_LIBRARY");
+    if(lib_env && lib_env[0]) v->loader_lib = dlopen(lib_env, RTLD_NOW | RTLD_LOCAL);
+  }
+  if(!v->loader_lib) v->loader_lib = dlopen("libvulkan.1.dylib", RTLD_NOW | RTLD_LOCAL);
   if(!v->loader_lib) v->loader_lib = dlopen("libMoltenVK.dylib", RTLD_NOW | RTLD_LOCAL);
   if(!v->loader_lib) return false;
   v->fn.vkGetInstanceProcAddr =

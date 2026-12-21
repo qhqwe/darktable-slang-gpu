@@ -2780,8 +2780,10 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
                                 && !memcmp(&roi_in, roi_out, sizeof(struct dt_iop_roi_t));
 
   // reserve new cache line for output
+  pipe->cache.keep_data = input;
   dt_dev_pixelpipe_cache_get(pipe, hash, bufsize,
                              output, out_format, module, important_out && !visualize_mask);
+  pipe->cache.keep_data = NULL;
   if(!*output)
   {
     dt_print(DT_DEBUG_ALWAYS,

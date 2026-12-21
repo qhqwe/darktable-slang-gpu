@@ -124,7 +124,8 @@ if(SLANGC_EXECUTABLE)
         )
         list(APPEND DT_COMPILED_SHADERS "${out_base}.metallib")
       endif()
-    else()
+    endif()
+    if(NOT APPLE OR DT_GPU_VULKAN_ON_APPLE)
       add_custom_command(
         OUTPUT "${out_base}.spv"
         COMMAND "${SLANGC_EXECUTABLE}" "${src_file}"

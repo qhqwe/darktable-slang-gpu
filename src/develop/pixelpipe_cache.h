@@ -44,6 +44,9 @@ typedef struct dt_dev_pixelpipe_cache_t
   int32_t *ioporder;
   uint64_t calls;
   int32_t lastline;
+  // buffer that must survive an OOM reclaim (the input of the module that is
+  // currently requesting its output line)
+  const void *keep_data;
   // profiling
   uint64_t tests;
   uint64_t hits;

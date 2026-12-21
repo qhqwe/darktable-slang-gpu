@@ -2418,7 +2418,12 @@ int dt_init(int argc,
     char shaderdir[PATH_MAX] = { 0 };
     dt_loc_get_datadir(shaderdir, sizeof(shaderdir));
     g_strlcat(shaderdir, "/shaders", sizeof(shaderdir));
-    darktable.gpu = dt_gpu_init(shaderdir, DT_GPU_BACKEND_AUTO);
+    dt_gpu_backend_type_t gpu_pref = DT_GPU_BACKEND_AUTO;
+    const char *gpu_env = g_getenv("DT_GPU_BACKEND");
+    if(gpu_env && !g_ascii_strcasecmp(gpu_env, "vulkan")) gpu_pref = DT_GPU_BACKEND_VULKAN;
+    else if(gpu_env && !g_ascii_strcasecmp(gpu_env, "metal")) gpu_pref = DT_GPU_BACKEND_METAL;
+    else if(gpu_env && !g_ascii_strcasecmp(gpu_env, "none")) gpu_pref = DT_GPU_BACKEND_NONE;
+    darktable.gpu = dt_gpu_init(shaderdir, gpu_pref);
     if(darktable.gpu)
     {
       dt_gpu_device_info_t ginfo;

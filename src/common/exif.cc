@@ -81,6 +81,58 @@ using namespace std;
 #include "imageio/imageio_common.h"
 #include "imageio/imageio_jpeg.h"
 
+/* Unicode-safe, read-only Exiv2 image opening.
+
+   On Windows, Exiv2 0.28 (MSYS2 build, no EXV_UNICODE_PATH) opens files with the
+   narrow ANSI fopen(): any UTF-8 path containing Chinese (or other non-ASCII)
+   characters such as "D:\摄影\扫描胶片\x.dng" fails to open. darktable then loses
+   ALL embedded metadata of the image (colour matrices with chromatic adaptation,
+   embedded ICC, white balance, DNG opcodes, ...) which made scans render pure
+   green on Windows while the same file worked on macOS.
+
+   For read-only access we memory-map the file through the UTF-16 Win32 API and
+   hand the mapping to Exiv2 as a (non-copying) MemIo, so even 4 GB+ 8x10 scans
+   cost no RAM: only the header/IFD pages Exiv2 touches are ever paged in.
+   The mapping must outlive the Exiv2 image: declare the holder BEFORE the
+   image so C++ destroys the image first. */
+struct _dt_exiv2_src_t
+{
+  GMappedFile *map = NULL;
+  ~_dt_exiv2_src_t()
+  {
+    if(map) g_mapped_file_unref(map);
+  }
+};
+
+static gboolean _dt_exiv2_path_is_ascii(const char *path)
+{
+  for(const unsigned char *c = (const unsigned char *)path; c && *c; c++)
+    if(*c >= 0x80) return FALSE;
+  return TRUE;
+}
+
+static decltype(Exiv2::ImageFactory::open(std::string()))
+_dt_exiv2_open_read(const char *path, _dt_exiv2_src_t &src)
+{
+  if(g_getenv("DT_SIMULATE_EXIV2_UNICODE_FAIL") && !_dt_exiv2_path_is_ascii(path))
+    return Exiv2::ImageFactory::open(std::string("/nonexistent/dt_exiv2_simulated_fail"));
+#ifdef _WIN32
+  const gboolean use_map = !_dt_exiv2_path_is_ascii(path);
+#else
+  const gboolean use_map = g_getenv("DT_EXIV2_FORCE_MMAP") != NULL;
+#endif
+  if(use_map)
+  {
+    // GMappedFile opens UTF-8 paths through the UTF-16 API on Windows and maps
+    // the file read-only (CreateFileMapping / mmap): no RAM copy even for 4 GB+
+    src.map = g_mapped_file_new(path, FALSE, NULL);
+    if(src.map && g_mapped_file_get_length(src.map) > 0)
+      return Exiv2::ImageFactory::open((const Exiv2::byte *)g_mapped_file_get_contents(src.map),
+                                       g_mapped_file_get_length(src.map));
+  }
+  return Exiv2::ImageFactory::open(WIDEN(path));
+}
+
 // bump 4->5 introduced GTimeSpan for all timestamps
 #define DT_XMP_EXIF_VERSION 5
 
@@ -2307,7 +2359,8 @@ void dt_exif_img_check_additional_tags(dt_image_t *img,
 
   try
   {
-    std::unique_ptr<Exiv2::Image> image(Exiv2::ImageFactory::open(WIDEN(filename)));
+    _dt_exiv2_src_t exiv2_src;
+    std::unique_ptr<Exiv2::Image> image(_dt_exiv2_open_read(filename, exiv2_src));
     assert(image.get() != 0);
     read_metadata_threadsafe(image);
     Exiv2::ExifData &exifData = image->exifData();
@@ -3289,7 +3342,8 @@ gboolean dt_exif_get_thumbnail(const char *path,
 {
   try
   {
-    std::unique_ptr<Exiv2::Image> image(Exiv2::ImageFactory::open(WIDEN(path)));
+    _dt_exiv2_src_t exiv2_src;
+    std::unique_ptr<Exiv2::Image> image(_dt_exiv2_open_read(path, exiv2_src));
     assert(image.get() != 0);
     read_metadata_threadsafe(image);
 
@@ -3360,7 +3414,8 @@ gboolean dt_exif_read(dt_image_t *img,
 
   try
   {
-    std::unique_ptr<Exiv2::Image> image(Exiv2::ImageFactory::open(WIDEN(path)));
+    _dt_exiv2_src_t exiv2_src;
+    std::unique_ptr<Exiv2::Image> image(_dt_exiv2_open_read(path, exiv2_src));
     assert(image.get() != 0);
     read_metadata_threadsafe(image);
     bool res = true;
@@ -3425,7 +3480,8 @@ gboolean dt_exif_get_dimensions(const char *path, int *width, int *height)
 {
   try
   {
-    std::unique_ptr<Exiv2::Image> image(Exiv2::ImageFactory::open(WIDEN(path)));
+    _dt_exiv2_src_t exiv2_src;
+    std::unique_ptr<Exiv2::Image> image(_dt_exiv2_open_read(path, exiv2_src));
     if(!image.get()) return FALSE;
     read_metadata_threadsafe(image);
     const int w = (int)image->pixelWidth();
@@ -3556,7 +3612,8 @@ int dt_exif_read_blob(uint8_t **buf,
   *buf = NULL;
   try
   {
-    std::unique_ptr<Exiv2::Image> image(Exiv2::ImageFactory::open(WIDEN(path)));
+    _dt_exiv2_src_t exiv2_src;
+    std::unique_ptr<Exiv2::Image> image(_dt_exiv2_open_read(path, exiv2_src));
     assert(image.get() != 0);
     read_metadata_threadsafe(image);
     Exiv2::ExifData &exifData = image->exifData();
@@ -6686,8 +6743,9 @@ gboolean dt_exif_xmp_attach_export(const dt_imgid_t imgid,
     try
     {
       // Initialize XMP and IPTC data with the one from the original file.
+      _dt_exiv2_src_t exiv2_src;
       std::unique_ptr<Exiv2::Image> input_image
-        (Exiv2::ImageFactory::open(WIDEN(input_filename)));
+        (_dt_exiv2_open_read(input_filename, exiv2_src));
       if(input_image.get() != 0)
       {
         read_metadata_threadsafe(input_image);

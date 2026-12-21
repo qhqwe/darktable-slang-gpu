@@ -881,6 +881,13 @@ if(USE_SLANG_GPU)
     find_library(METAL_FRAMEWORK Metal REQUIRED)
     find_library(FOUNDATION_FRAMEWORK Foundation REQUIRED)
     list(APPEND LIBS ${METAL_FRAMEWORK} ${FOUNDATION_FRAMEWORK})
+    # Developer-only: also build the Vulkan backend on macOS (via MoltenVK) so the
+    # Windows/Linux Vulkan code path can be verified locally (DT_GPU_BACKEND=vulkan).
+    if(DT_GPU_VULKAN_ON_APPLE)
+      add_definitions("-DDT_GPU_ENABLE_VULKAN")
+      list(APPEND SOURCES "common/gpu/gpu_vulkan.c")
+      include_directories(SYSTEM "${DT_GPU_VULKAN_INCLUDE_DIR}")
+    endif()
   else()
     add_definitions("-DDT_GPU_ENABLE_VULKAN")
     list(APPEND SOURCES "common/gpu/gpu_vulkan.c")
