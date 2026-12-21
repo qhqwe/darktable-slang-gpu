@@ -2657,7 +2657,8 @@ gboolean dt_imageio_export_with_flags(const dt_imgid_t imgid,
 
       /* Under tight memory pressure, flush intermediate pixelpipe cache between strips
        * so previous strip buffers never accumulate in RAM. */
-      if(avail_ram_bytes > 0 && avail_ram_bytes <= (2ULL * 1024ULL * 1024ULL * 1024ULL))
+      if((avail_ram_bytes > 0 && avail_ram_bytes <= (2ULL * 1024ULL * 1024ULL * 1024ULL))
+         || total_out_pixels > 200000000ULL)
         dt_dev_pixelpipe_cache_flush(&pipe);
 
       y0 = y1;
@@ -2667,6 +2668,11 @@ gboolean dt_imageio_export_with_flags(const dt_imgid_t imgid,
 
     if(!strip_ok)
     {
+      dt_print(DT_DEBUG_ALWAYS,
+               "[strip_export] pixelpipe produced no output even with 64-row strips for `%s' "
+               "(system memory exhausted?)", img->filename);
+      dt_control_log(_("not enough memory to export this ultra-large image, "
+                       "please close other programs or the darkroom image and try again"));
       dt_free_align(strip_outbuf);
       strip_outbuf = NULL;
       goto error;

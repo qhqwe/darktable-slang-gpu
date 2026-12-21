@@ -218,6 +218,20 @@ static gboolean _dev_pixelpipe_init_cached(dt_dev_pixelpipe_t *pipe,
                                            const int32_t entries,
                                            const int32_t fraction,
                                            const uint32_t delay);
+/* Size of the two pre-allocated cache lines of export / thumbnail pipes.
+   Upstream reserves 2 x (16 bytes x width x height) up front. For a 400 MP scan that is
+   2 x 6.5 GB. Linux/macOS only commit those pages when touched, but Windows commits
+   (charges against RAM + pagefile) the whole block immediately, so the export of a
+   large scan on a 16 GB PC ran out of memory before it even started ("could not export
+   to file"). Cache lines grow on demand (dt_dev_pixelpipe_cache_get), so cap the
+   up-front reservation. */
+static size_t _prealloc_cache_size(const int32_t width, const int32_t height)
+{
+  const size_t full = sizeof(float) * 4 * (size_t)width * (size_t)height;
+  const size_t cap = (size_t)128 * 1024 * 1024;
+  return MIN(full, cap);
+}
+
 gboolean dt_dev_pixelpipe_init_export(dt_dev_pixelpipe_t *pipe,
                                       const int32_t width,
                                       const int32_t height,
@@ -225,7 +239,7 @@ gboolean dt_dev_pixelpipe_init_export(dt_dev_pixelpipe_t *pipe,
                                       const gboolean store_masks)
 {
   const gboolean res =
-    _dev_pixelpipe_init_cached(pipe, sizeof(float) * 4 * width * height, DT_PIPECACHE_MIN, 0, 1);
+    _dev_pixelpipe_init_cached(pipe, _prealloc_cache_size(width, height), DT_PIPECACHE_MIN, 0, 1);
   pipe->type = DT_DEV_PIXELPIPE_EXPORT;
   pipe->levels = levels;
   pipe->store_all_raster_masks = store_masks;
@@ -237,7 +251,7 @@ gboolean dt_dev_pixelpipe_init_thumbnail(dt_dev_pixelpipe_t *pipe,
                                          const int32_t height)
 {
   const gboolean res =
-    _dev_pixelpipe_init_cached(pipe, sizeof(float) * 4 * width * height, DT_PIPECACHE_MIN, 0, 1);
+    _dev_pixelpipe_init_cached(pipe, _prealloc_cache_size(width, height), DT_PIPECACHE_MIN, 0, 1);
   pipe->type = DT_DEV_PIXELPIPE_THUMBNAIL;
   return res;
 }
