@@ -195,7 +195,7 @@ jobs:
       - name: Upload Apple Silicon 13+ DMG
         uses: actions/upload-artifact@v7
         with:
-          name: 玻璃王魔改版1.0.7_test-macos13-arm64
+          name: 玻璃王魔改版1.0.8_test-macos13-arm64
           path: ${{ env.INSTALL_PREFIX }}/*.dmg
           retention-days: 14
 
@@ -384,7 +384,7 @@ jobs:
       - name: Upload Intel 10.15+ DMG
         uses: actions/upload-artifact@v7
         with:
-          name: 玻璃王魔改版1.0.7_test-macos10.15-intel
+          name: 玻璃王魔改版1.0.8_test-macos10.15-intel
           path: ${{ env.INSTALL_PREFIX }}/*.dmg
           retention-days: 14
 
@@ -506,7 +506,7 @@ jobs:
           $ins = "${{ env.INSTALL_PREFIX }}"
           $bld = "${{ env.BUILD_DIR }}"
           $src = "${{ env.SRC_DIR }}"
-          $ver = if (Test-Path "$src\BOLIKING_VERSION") { (Get-Content "$src\BOLIKING_VERSION" -TotalCount 1 -Encoding UTF8).Trim() } else { "玻璃王魔改版1.0.7_test" }
+          $ver = if (Test-Path "$src\BOLIKING_VERSION") { (Get-Content "$src\BOLIKING_VERSION" -TotalCount 1 -Encoding UTF8).Trim() } else { "玻璃王魔改版1.0.8_test" }
           Compress-Archive -Path "$ins\*" -DestinationPath "$bld\$ver-slang-vulkan-windows-x64-portable.zip" -Force
           if (Test-Path "$bld\darktable.iss") {
             choco install innosetup --no-progress -y
@@ -521,7 +521,7 @@ jobs:
       - name: Upload Windows Installer & Portable ZIP
         uses: actions/upload-artifact@v7
         with:
-          name: 玻璃王魔改版1.0.7_test-windows-x64
+          name: 玻璃王魔改版1.0.8_test-windows-x64
           path: |
             ${{ env.BUILD_DIR }}/*.exe
             ${{ env.BUILD_DIR }}/*-portable.zip
