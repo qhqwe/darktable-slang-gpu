@@ -44359,6 +44359,37 @@ msgstr "Cineon"
 msgid "inversion engine"
 msgstr "反相与去色罩引擎"
 
+msgid "scanner light source"
+msgstr "扫描仪光源"
+
+msgid "auto-detect (EXIF)"
+msgstr "自动识别（EXIF）"
+
+msgid "off (other scanners)"
+msgstr "关闭（其他扫描仪）"
+
+msgid "Epson V700 / V750 (CCFL)"
+msgstr "爱普生 V700 / V750（CCFL）"
+
+msgid "Epson V800 / V850 (LED)"
+msgstr "爱普生 V800 / V850（LED）"
+
+msgid "scanner light & dye de-crosstalk (EXIF: V700/V750 CCFL)"
+msgstr "扫描仪光源去串扰（已识别：V700/V750）"
+
+msgid "scanner light & dye de-crosstalk (EXIF: V800/V850 LED)"
+msgstr "扫描仪光源去串扰（已识别：V800/V850）"
+
+msgid "scanner light & dye de-crosstalk (other scanner, off)"
+msgstr "扫描仪光源去串扰（其他设备·未启用）"
+
+msgid ""
+"automatically detect Epson V700/V750 (tri-band CCFL) or V800/V850 (white LED)\n"
+"from image EXIF and apply its dedicated de-crosstalk model; disabled for other scanners."
+msgstr ""
+"根据图像 EXIF 自动识别爱普生 V700/V750（三基色 CCFL 荧光灯）或 V800/V850（白光 LED）\n"
+"并启用对应理论去串扰模型；其他扫描仪或无 EXIF 默认关闭（亦可手动指定）。"
+
 msgid "Epson light RGB de-crosstalk"
 msgstr "爱普生光源去串扰"
 
@@ -44440,3 +44471,13 @@ msgid ""
 msgstr ""
 "可在“柯达 Cineon（直观反差+曝光，以 20% 中灰为支点单滑块直调反差与曝光）”\n"
 "与“经典相纸模拟（原版 negadoctor 默认黑度+伽马）”之间随时切换。"
+
+msgid "enable Epson V700/V800 spectral de-crosstalk"
+msgstr "启用爱普生 V700/V800 光源去串扰优化"
+
+msgid ""
+"automatically detect Epson V700/V750 (CCFL) and V800/V850 (LED) scans via EXIF in negadoctor, enabling spectral de-crosstalk and displaying its controls.\n"
+"for other scanners or when disabled, de-crosstalk is turned off and its controls remain hidden."
+msgstr ""
+"在负片处理模块中自动通过 EXIF 识别爱普生 V700/V750（CCFL）与 V800/V850（LED）扫描底片，自动启用光源去串扰并显示对应选项。\n"
+"其他扫描仪或关闭此开关时，去串扰自动关闭且相关选项保持隐藏。"

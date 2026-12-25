@@ -55,7 +55,7 @@
 #define DT_NEGADOCTOR_HIGH_PCT  0.995
 
 
-DT_MODULE_INTROSPECTION(3, dt_iop_negadoctor_params_t)
+DT_MODULE_INTROSPECTION(4, dt_iop_negadoctor_params_t)
 
 
 typedef enum dt_iop_negadoctor_filmstock_t
@@ -70,6 +70,15 @@ typedef enum dt_iop_negadoctor_engine_t
   DT_NEGADOCTOR_ENGINE_CLASSIC = 0, // $DESCRIPTION: "classic paper simulation"
   DT_NEGADOCTOR_ENGINE_CINEON  = 1  // $DESCRIPTION: "Kodak Cineon (direct contrast + exposure)"
 } dt_iop_negadoctor_engine_t;
+
+
+typedef enum dt_iop_negadoctor_scanner_t
+{
+  DT_NEGADOCTOR_SCANNER_AUTO = 0, // $DESCRIPTION: "auto-detect (EXIF)"
+  DT_NEGADOCTOR_SCANNER_OFF  = 1, // $DESCRIPTION: "off (other scanners)"
+  DT_NEGADOCTOR_SCANNER_V700 = 2, // $DESCRIPTION: "Epson V700 / V750 (CCFL)"
+  DT_NEGADOCTOR_SCANNER_V800 = 3  // $DESCRIPTION: "Epson V800 / V850 (LED)"
+} dt_iop_negadoctor_scanner_t;
 
 
 typedef struct dt_iop_negadoctor_params_t
@@ -99,6 +108,8 @@ typedef struct dt_iop_negadoctor_params_t
                                                $MIN: 0.0 $MAX: 1.5 $DEFAULT: 1.0 $DESCRIPTION: "Epson light RGB de-crosstalk" */
   float highlight_desat;                    /* highlight roll-off clean white desaturation
                                                $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.50 $DESCRIPTION: "highlight clean white (anti-cyan-green)" */
+  dt_iop_negadoctor_scanner_t scanner_profile; /* EXIF scanner light source profile
+                                                  $DEFAULT: DT_NEGADOCTOR_SCANNER_AUTO $DESCRIPTION: "scanner light source" */
 } dt_iop_negadoctor_params_t;
 
 
@@ -133,6 +144,7 @@ typedef struct dt_iop_negadoctor_gui_data_t
   GtkWidget *engine;
   GtkWidget *Dmin_R, *Dmin_G, *Dmin_B;
   GtkWidget *crosstalk_section;
+  GtkWidget *scanner_profile;
   GtkWidget *crosstalk;
   GtkWidget *highlight_desat;
   GtkWidget *wb_high_R, *wb_high_G, *wb_high_B;
@@ -214,15 +226,60 @@ static inline float _cineon_hd_base(const float u)
   return (1.6936416f * w) / (w + 0.720f);
 }
 
+static dt_iop_negadoctor_scanner_t _negadoctor_detect_scanner_from_image(const dt_image_t *const img)
+{
+  if(!img) return DT_NEGADOCTOR_SCANNER_OFF;
+
+  char combined[512];
+  g_snprintf(combined, sizeof(combined), "%s %s %s %s",
+             img->exif_maker, img->exif_model, img->camera_maker, img->camera_model);
+  gchar *low = g_ascii_strdown(combined, -1);
+  if(!low) return DT_NEGADOCTOR_SCANNER_OFF;
+
+  dt_iop_negadoctor_scanner_t detected = DT_NEGADOCTOR_SCANNER_OFF;
+  if(strstr(low, "v800") || strstr(low, "v850") || strstr(low, "gt-x980") || strstr(low, "gtx980"))
+    detected = DT_NEGADOCTOR_SCANNER_V800;
+  else if(strstr(low, "v700") || strstr(low, "v750")
+          || strstr(low, "gt-x900") || strstr(low, "gtx900")
+          || strstr(low, "gt-x970") || strstr(low, "gtx970"))
+    detected = DT_NEGADOCTOR_SCANNER_V700;
+
+  g_free(low);
+  return detected;
+}
+
+static inline dt_iop_negadoctor_scanner_t _negadoctor_resolve_scanner(const dt_iop_negadoctor_params_t *const p,
+                                                                      const dt_image_t *const img)
+{
+  if(!p) return DT_NEGADOCTOR_SCANNER_OFF;
+  if(!dt_conf_get_bool("plugins/darkroom/negadoctor/epson_decrosstalk"))
+    return DT_NEGADOCTOR_SCANNER_OFF;
+  if(p->scanner_profile == DT_NEGADOCTOR_SCANNER_AUTO)
+    return _negadoctor_detect_scanner_from_image(img);
+  return p->scanner_profile;
+}
+
+/* Spectral-physics-informed RGB de-crosstalk models differentiated by scanner light source:
+   - V700/V750 (Tri-band Rare-Earth CCFL: 436nm Blue / 546nm narrow Tb3+ Green / 611nm Eu3+ Red):
+     Narrow 546nm green peak with spectral valleys -> lower G crosstalk; shorter 611nm red peak
+     overlaps Magenta tail -> stronger R<-G unmixing but gentler Red slope boost (no >685nm tail).
+   - V800/V850 (Blue-pumped Broadband White Phosphor LED: 450nm Blue + 500-720nm continuous dome):
+     Broad 80-100nm effective G/R bands without valleys -> stronger G unmixing & stronger Red
+     slope recovery against >685nm Cyan-transparent phosphor tail.
+   - Other scanners (OFF): strict identity matrix M = I3. */
 static inline void _build_epson_crosstalk_model(const float Dmin[4],
                                                 const dt_iop_negadoctor_filmstock_t film_stock,
+                                                const dt_iop_negadoctor_scanner_t scanner,
                                                 const float crosstalk,
                                                 dt_aligned_pixel_t r0,
                                                 dt_aligned_pixel_t r1,
                                                 dt_aligned_pixel_t r2,
                                                 float *const out_red_tail_eps)
 {
-  if(film_stock != DT_FILMSTOCK_COLOR || crosstalk <= 1e-5f)
+  if(film_stock != DT_FILMSTOCK_COLOR
+     || scanner == DT_NEGADOCTOR_SCANNER_OFF
+     || scanner == DT_NEGADOCTOR_SCANNER_AUTO
+     || crosstalk <= 1e-5f)
   {
     r0[0] = 1.0f; r0[1] = 0.0f; r0[2] = 0.0f; r0[3] = 0.0f;
     r1[0] = 0.0f; r1[1] = 1.0f; r1[2] = 0.0f; r1[3] = 0.0f;
@@ -241,32 +298,47 @@ static inline void _build_epson_crosstalk_model(const float Dmin[4],
   const float mask_gate = CLAMP(mask_dB / 0.20f, 0.0f, 1.0f);
   const float a = crosstalk * mask_gate;
   const float s = CLAMP((mask_dB - 0.45f) / 0.18f, 0.0f, 1.15f);
-  /* Low-transmittance dense-base scans (Dmin_R < 0.45, e.g. un-gained Epson raw DNGs) suffer
-     stronger broadband Red floor compression than high-transmittance light-base scans (>= 0.48). */
   const float dense_base = CLAMP((0.45f - dR_min) / 0.19f, 0.0f, 1.0f);
 
-  const float r_boost = CLAMP(0.048f + 0.068f * s + 0.068f * dense_base + 0.022f * fmaxf(0.0f, mask_RG - 0.36f), 0.0f, 0.200f);
-  const float g_cut   = CLAMP(0.016f + 0.022f * s + 0.018f * dense_base, 0.0f, 0.065f);
-  const float b_cut   = CLAMP(0.015f + 0.022f * s + 0.018f * dense_base - 0.008f * fmaxf(0.0f, 0.14f - mask_GB), 0.0f, 0.065f);
+  float r_boost, g_cut, b_cut;
+  float u00, u01, u02, u10, u11, u12, u20, u21, u22;
+
+  if(scanner == DT_NEGADOCTOR_SCANNER_V700)
+  {
+    /* V700 / V750 (Tri-band Rare-Earth CCFL: 436 / 546 / 611 nm) */
+    r_boost = CLAMP(0.038f + 0.056f * s + 0.056f * dense_base + 0.018f * fmaxf(0.0f, mask_RG - 0.36f), 0.0f, 0.170f);
+    g_cut   = CLAMP(0.013f + 0.018f * s + 0.014f * dense_base, 0.0f, 0.052f);
+    b_cut   = CLAMP(0.012f + 0.018f * s + 0.014f * dense_base - 0.006f * fmaxf(0.0f, 0.14f - mask_GB), 0.0f, 0.052f);
+
+    u00 = 1.0f + 0.088f * a; u01 =       -0.088f * a; u02 =        0.000f * a;
+    u10 =       -0.052f * a; u11 = 1.0f + 0.088f * a; u12 =       -0.036f * a;
+    u20 =       -0.008f * a; u21 =       -0.072f * a; u22 = 1.0f + 0.080f * a;
+  }
+  else
+  {
+    /* V800 / V850 (Broadband White Phosphor LED: 450 nm + 500-720 nm continuous dome) */
+    r_boost = CLAMP(0.058f + 0.078f * s + 0.075f * dense_base + 0.025f * fmaxf(0.0f, mask_RG - 0.36f), 0.0f, 0.220f);
+    g_cut   = CLAMP(0.020f + 0.026f * s + 0.020f * dense_base, 0.0f, 0.075f);
+    b_cut   = CLAMP(0.018f + 0.024f * s + 0.018f * dense_base - 0.008f * fmaxf(0.0f, 0.14f - mask_GB), 0.0f, 0.075f);
+
+    u00 = 1.0f + 0.068f * a; u01 =       -0.068f * a; u02 =        0.000f * a;
+    u10 =       -0.092f * a; u11 = 1.0f + 0.160f * a; u12 =       -0.068f * a;
+    u20 =       -0.015f * a; u21 =       -0.105f * a; u22 = 1.0f + 0.120f * a;
+  }
 
   const float gR = 1.0f + a * r_boost;
   const float gG = 1.0f - a * g_cut;
   const float gB = 1.0f - a * b_cut;
 
-  const float u00 = 1.0f + 0.065f * a, u01 =       -0.065f * a, u02 =        0.000f * a;
-  const float u10 =       -0.078f * a, u11 = 1.0f + 0.130f * a, u12 =       -0.052f * a;
-  const float u20 =       -0.012f * a, u21 =       -0.092f * a, u22 = 1.0f + 0.104f * a;
-
   r0[0] = u00 * gR; r0[1] = u01 * gG; r0[2] = u02 * gB; r0[3] = 0.0f;
   r1[0] = u10 * gR; r1[1] = u11 * gG; r1[2] = u12 * gB; r1[3] = 0.0f;
   r2[0] = u20 * gR; r2[1] = u21 * gG; r2[2] = u22 * gB; r2[3] = 0.0f;
 
-  /* Do not apply nonlinear 1/(tR+eps) pole boost: dense skies (tR < 0.12) otherwise suffer
-     artificial Red density inflation (magenta/pink highlights and inflated auto D_max). */
   *out_red_tail_eps = 0.0f;
 }
 
 static inline void _negadoctor_compute_density(const dt_iop_negadoctor_params_t *const p,
+                                               const dt_iop_negadoctor_scanner_t scanner,
                                                const float sample_rgb[4],
                                                dt_aligned_pixel_t corr_d)
 {
@@ -281,7 +353,7 @@ static inline void _negadoctor_compute_density(const dt_iop_negadoctor_params_t 
 
   dt_aligned_pixel_t r0, r1, r2;
   float red_tail_eps = 0.0f;
-  _build_epson_crosstalk_model(p->Dmin, p->film_stock, p->crosstalk, r0, r1, r2, &red_tail_eps);
+  _build_epson_crosstalk_model(p->Dmin, p->film_stock, scanner, p->crosstalk, r0, r1, r2, &red_tail_eps);
 
   dt_aligned_pixel_t d_raw = { 0 };
   for(int c = 0; c < 3; c++)
@@ -406,6 +478,7 @@ int legacy_params(dt_iop_module_t *self,
       n->engine = DT_NEGADOCTOR_ENGINE_CINEON;
       n->crosstalk = 1.0f;
       n->highlight_desat = 0.50f;
+      n->scanner_profile = DT_NEGADOCTOR_SCANNER_AUTO;
     }
     else
     {
@@ -418,11 +491,43 @@ int legacy_params(dt_iop_module_t *self,
       n->engine = DT_NEGADOCTOR_ENGINE_CLASSIC;
       n->crosstalk = 0.0f;
       n->highlight_desat = 0.0f;
+      n->scanner_profile = DT_NEGADOCTOR_SCANNER_OFF;
     }
 
     *new_params = n;
     *new_params_size = sizeof(dt_iop_negadoctor_params_t);
-    *new_version = 3;
+    *new_version = 4;
+    return 0;
+  }
+  else if(old_version == 3)
+  {
+    typedef struct dt_iop_negadoctor_params_v3_t
+    {
+      dt_iop_negadoctor_filmstock_t film_stock;
+      float Dmin[4];
+      float wb_high[4];
+      float wb_low[4];
+      float D_max;
+      float offset;
+      float black;
+      float gamma;
+      float soft_clip;
+      float exposure;
+      dt_iop_negadoctor_engine_t engine;
+      float crosstalk;
+      float highlight_desat;
+    } dt_iop_negadoctor_params_v3_t;
+
+    const dt_iop_negadoctor_params_v3_t *o = (const dt_iop_negadoctor_params_v3_t *)old_params;
+    dt_iop_negadoctor_params_t *n = malloc(sizeof(dt_iop_negadoctor_params_t));
+    memcpy(n, o, sizeof(dt_iop_negadoctor_params_v3_t));
+    n->scanner_profile = (n->engine != DT_NEGADOCTOR_ENGINE_CLASSIC)
+                           ? DT_NEGADOCTOR_SCANNER_AUTO
+                           : DT_NEGADOCTOR_SCANNER_OFF;
+
+    *new_params = n;
+    *new_params_size = sizeof(dt_iop_negadoctor_params_t);
+    *new_version = 4;
     return 0;
   }
   return 1;
@@ -454,7 +559,9 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
     d->is_color = 0;
   }
 
-  _build_epson_crosstalk_model(d->Dmin, p->film_stock, p->crosstalk,
+  const dt_image_t *const img = pipe ? &pipe->image : (self->dev ? &self->dev->image_storage : NULL);
+  const dt_iop_negadoctor_scanner_t eff_scanner = _negadoctor_resolve_scanner(p, img);
+  _build_epson_crosstalk_model(d->Dmin, p->film_stock, eff_scanner, p->crosstalk,
                                d->mat_r0, d->mat_r1, d->mat_r2, &d->red_tail_eps);
 
   /* Treat any non-zero engine value (including earlier test value 2) as Cineon direct Contrast+Exposure */
@@ -463,7 +570,10 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
      on screen, keeping only a subtle 92% top-end knee against harsh digital RGB clipping. */
   d->soft_clip = (d->engine != 0) ? 0.92f : p->soft_clip;
   d->soft_clip_comp = fmaxf(1.0f - d->soft_clip, 1e-4f);
-  d->highlight_desat = (d->is_color != 0) ? CLAMP(p->highlight_desat, 0.0f, 1.0f) : 0.0f;
+  const gboolean epson_active = (d->is_color != 0 && d->engine != 0
+                                 && (eff_scanner == DT_NEGADOCTOR_SCANNER_V700
+                                     || eff_scanner == DT_NEGADOCTOR_SCANNER_V800));
+  d->highlight_desat = epson_active ? CLAMP(p->highlight_desat, 0.0f, 1.0f) : 0.0f;
 
   const float eff_off = _negadoctor_eff_offset(p->offset);
 
@@ -720,7 +830,7 @@ static void _negadoctor_sample_robust_picker(dt_iop_module_t *const self,
       break;
     }
     const size_t target_low     = (size_t)((double)valid_count[c] * DT_NEGADOCTOR_LOW_PCT);
-    const size_t target_hi_zone = (size_t)((double)valid_count[c] * 0.16);
+    const size_t target_hi_zone = (size_t)((double)valid_count[c] * 0.06);
     const size_t target_lo_zone = (size_t)((double)valid_count[c] * 0.78);
     const size_t target_high    = (size_t)((double)valid_count[c] * DT_NEGADOCTOR_HIGH_PCT);
     const uint32_t *ch = hist + c * DT_NEGADOCTOR_HIST_BINS;
@@ -774,14 +884,16 @@ static void _negadoctor_sample_robust_picker(dt_iop_module_t *const self,
   if(ok && self->params)
   {
     const dt_iop_negadoctor_params_t *const p = (const dt_iop_negadoctor_params_t *)self->params;
+    const dt_image_t *const img = piece && piece->pipe ? &piece->pipe->image : (self->dev ? &self->dev->image_storage : NULL);
+    const dt_iop_negadoctor_scanner_t eff_scanner = _negadoctor_resolve_scanner(p, img);
     dt_aligned_pixel_t cd_hi_top = { 0 };
     dt_aligned_pixel_t cd_hi_lo  = { 0 };
     dt_aligned_pixel_t cd_sh_hi  = { 0 };
     dt_aligned_pixel_t cd_sh_lo  = { 0 };
-    _negadoctor_compute_density(p, g->robust_min, cd_hi_top);
-    _negadoctor_compute_density(p, hi_zone_trans, cd_hi_lo);
-    _negadoctor_compute_density(p, lo_zone_trans, cd_sh_hi);
-    _negadoctor_compute_density(p, g->robust_max, cd_sh_lo);
+    _negadoctor_compute_density(p, eff_scanner, g->robust_min, cd_hi_top);
+    _negadoctor_compute_density(p, eff_scanner, hi_zone_trans, cd_hi_lo);
+    _negadoctor_compute_density(p, eff_scanner, lo_zone_trans, cd_sh_hi);
+    _negadoctor_compute_density(p, eff_scanner, g->robust_max, cd_sh_lo);
     const float m_top = (cd_hi_top[0] + cd_hi_top[1] + cd_hi_top[2]) * (1.0f / 3.0f);
     const float m_lo  = fmaxf(0.05f, (cd_hi_lo[0] + cd_hi_lo[1] + cd_hi_lo[2]) * (1.0f / 3.0f) - 0.02f);
     const float m_hi  = m_top + 0.02f;
@@ -807,16 +919,21 @@ static void _negadoctor_sample_robust_picker(dt_iop_module_t *const self,
           continue;
 
         dt_aligned_pixel_t cd = { 0 };
-        _negadoctor_compute_density(p, px, cd);
+        _negadoctor_compute_density(p, eff_scanner, px, cd);
         const float m = (cd[0] + cd[1] + cd[2]) * (1.0f / 3.0f);
         const float cmax = fmaxf(cd[0], fmaxf(cd[1], cd[2]));
         const float cmin = fminf(cd[0], fminf(cd[1], cd[2]));
 
         if(m >= m_lo && m <= m_hi)
         {
+          /* Tight achromatic weighting + blue-sky highlight guard (down-weight pixels where
+             Blue density exceeds Red density so outdoor blue sky is not neutralized into warm/yellow) */
           const float rel_ch = (cmax - cmin) / fmaxf(m, 0.15f);
-          const float q = rel_ch / 0.22f;
-          const double w = 1.0 / (1.0 + (double)(q * q));
+          const float q = rel_ch / 0.12f;
+          const double q2 = (double)(q * q);
+          const float sky_excess = fmaxf(0.0f, (cd[2] - cd[0]) / fmaxf(m, 0.15f));
+          const float sq = sky_excess / 0.08f;
+          const double w = 1.0 / ((1.0 + q2) * (1.0 + q2) * (1.0 + (double)(sq * sq)));
           wsum_hi[0] += w * (double)cd[0];
           wsum_hi[1] += w * (double)cd[1];
           wsum_hi[2] += w * (double)cd[2];
@@ -984,7 +1101,8 @@ void init_presets(dt_iop_module_so_t *self)
     .exposure = 1.0f,
     .engine = DT_NEGADOCTOR_ENGINE_CINEON,
     .crosstalk = 1.0f,
-    .highlight_desat = 0.50f
+    .highlight_desat = 0.50f,
+    .scanner_profile = DT_NEGADOCTOR_SCANNER_AUTO
   };
   dt_gui_presets_add_generic(_("color film (Cineon + Epson)"), self->op,
                              self->version(), &cineon_color, sizeof(cineon_color), TRUE, DEVELOP_BLEND_CS_RGB_DISPLAY);
@@ -1057,7 +1175,8 @@ void init_presets(dt_iop_module_so_t *self)
     .exposure = 0.9245f,
     .engine = DT_NEGADOCTOR_ENGINE_CLASSIC,
     .crosstalk = 0.0f,
-    .highlight_desat = 0.0f
+    .highlight_desat = 0.0f,
+    .scanner_profile = DT_NEGADOCTOR_SCANNER_OFF
   };
   dt_gui_presets_add_generic(_("color film (classic)"), self->op,
                              self->version(), &classic_color, sizeof(classic_color), TRUE, DEVELOP_BLEND_CS_RGB_DISPLAY);
@@ -1076,7 +1195,8 @@ void init_presets(dt_iop_module_so_t *self)
     .exposure = 1.0f,
     .engine = DT_NEGADOCTOR_ENGINE_CLASSIC,
     .crosstalk = 0.0f,
-    .highlight_desat = 0.0f
+    .highlight_desat = 0.0f,
+    .scanner_profile = DT_NEGADOCTOR_SCANNER_OFF
   };
   dt_gui_presets_add_generic(_("black and white film"), self->op,
                              self->version(), &bw_film, sizeof(bw_film), TRUE, DEVELOP_BLEND_CS_RGB_DISPLAY);
@@ -1124,9 +1244,66 @@ static void setup_color_variables(dt_iop_negadoctor_gui_data_t *const g, const g
 
   gtk_widget_set_visible(g->Dmin_G, state);
   gtk_widget_set_visible(g->Dmin_B, state);
-  gtk_widget_set_visible(g->crosstalk_section, state);
-  gtk_widget_set_visible(g->crosstalk, state);
-  gtk_widget_set_visible(g->highlight_desat, state);
+}
+
+static void _update_scanner_status(dt_iop_module_t *const self)
+{
+  dt_iop_negadoctor_gui_data_t *const g = self->gui_data;
+  const dt_iop_negadoctor_params_t *const p = self->params;
+  if(!g || !p) return;
+
+  const dt_image_t *const img = self->dev ? &self->dev->image_storage : NULL;
+  const dt_iop_negadoctor_scanner_t eff = _negadoctor_resolve_scanner(p, img);
+  const gboolean show_epson = (p->film_stock == DT_FILMSTOCK_COLOR
+                               && p->engine != DT_NEGADOCTOR_ENGINE_CLASSIC
+                               && (eff == DT_NEGADOCTOR_SCANNER_V700
+                                   || eff == DT_NEGADOCTOR_SCANNER_V800));
+
+  /* Keep scanner_profile combobox permanently hidden; master toggle lives in Preferences -> Darkroom */
+  if(g->scanner_profile)
+  {
+    gtk_widget_set_no_show_all(g->scanner_profile, TRUE);
+    gtk_widget_set_visible(g->scanner_profile, FALSE);
+  }
+
+  if(g->crosstalk_section)
+  {
+    gtk_widget_set_no_show_all(g->crosstalk_section, TRUE);
+    gtk_widget_set_visible(g->crosstalk_section, show_epson);
+  }
+  if(g->crosstalk)
+  {
+    gtk_widget_set_no_show_all(g->crosstalk, TRUE);
+    gtk_widget_set_visible(g->crosstalk, show_epson);
+    gtk_widget_set_sensitive(g->crosstalk, show_epson);
+  }
+  if(g->highlight_desat)
+  {
+    gtk_widget_set_no_show_all(g->highlight_desat, TRUE);
+    gtk_widget_set_visible(g->highlight_desat, show_epson);
+    gtk_widget_set_sensitive(g->highlight_desat, show_epson);
+  }
+}
+
+static void _prefs_changed_callback(gpointer instance, gpointer user_data)
+{
+  dt_iop_module_t *self = (dt_iop_module_t *)user_data;
+  if(!self || !self->gui_data) return;
+  _update_scanner_status(self);
+  if(self->dev && self->dev->gui_attached && self->enabled)
+  {
+    dt_develop_t *dev = self->dev;
+    dt_dev_pixelpipe_screen_cache_clear(NO_IMGID);
+    if(dev->full.pipe)
+      dt_dev_pixelpipe_cache_flush(dev->full.pipe);
+    if(dev->preview_pipe)
+      dt_dev_pixelpipe_cache_flush(dev->preview_pipe);
+    if(dev->preview2.pipe)
+      dt_dev_pixelpipe_cache_flush(dev->preview2.pipe);
+    dt_dev_pixelpipe_rebuild(dev);
+    dt_dev_invalidate_all(dev);
+    dt_control_queue_redraw_center();
+  }
 }
 
 
@@ -1461,8 +1638,9 @@ static void apply_auto_Dmax(dt_iop_module_t *self)
   dt_iop_negadoctor_params_t *p = self->params;
 
   const float *min_src = g->has_robust_stats ? g->robust_min : self->picked_color_min;
+  const dt_iop_negadoctor_scanner_t eff_scanner = _negadoctor_resolve_scanner(p, self->dev ? &self->dev->image_storage : NULL);
   dt_aligned_pixel_t RGB = { 0 };
-  _negadoctor_compute_density(p, min_src, RGB);
+  _negadoctor_compute_density(p, eff_scanner, min_src, RGB);
 
   if(p->engine != DT_NEGADOCTOR_ENGINE_CLASSIC)
   {
@@ -1497,8 +1675,9 @@ static void apply_auto_offset(dt_iop_module_t *self)
   dt_iop_negadoctor_params_t *p = self->params;
 
   const float *max_src = g->has_robust_stats ? g->robust_max : self->picked_color_max;
+  const dt_iop_negadoctor_scanner_t eff_scanner = _negadoctor_resolve_scanner(p, self->dev ? &self->dev->image_storage : NULL);
   dt_aligned_pixel_t RGB = { 0 };
-  _negadoctor_compute_density(p, max_src, RGB);
+  _negadoctor_compute_density(p, eff_scanner, max_src, RGB);
   for(int c = 0; c < 3; c++) RGB[c] /= p->D_max;
 
   p->offset = CLAMP(v_minf(RGB), -1.0f, 1.0f);
@@ -1524,7 +1703,8 @@ static void apply_auto_WB_low(dt_iop_module_t *self)
   }
   else
   {
-    _negadoctor_compute_density(p, self->picked_color, corr_d);
+    const dt_iop_negadoctor_scanner_t eff_scanner = _negadoctor_resolve_scanner(p, self->dev ? &self->dev->image_storage : NULL);
+    _negadoctor_compute_density(p, eff_scanner, self->picked_color, corr_d);
   }
 
   if(p->engine != DT_NEGADOCTOR_ENGINE_CLASSIC)
@@ -1582,13 +1762,17 @@ static void apply_auto_WB_high(dt_iop_module_t *self)
   }
   else
   {
-    _negadoctor_compute_density(p, self->picked_color, corr_d);
+    const dt_iop_negadoctor_scanner_t eff_scanner = _negadoctor_resolve_scanner(p, self->dev ? &self->dev->image_storage : NULL);
+    _negadoctor_compute_density(p, eff_scanner, self->picked_color, corr_d);
   }
 
   if(p->engine != DT_NEGADOCTOR_ENGINE_CLASSIC)
   {
-    /* Normalize by minimum channel so ONE reference channel always stays at exact 1.00,
-       moving only the other two channels with gentle 0.65 damping on the achromatic highlight zone. */
+    /* Decompose highlight gain in log domain into Green-Magenta tint vs Warm-Cool (R/B) tilt:
+       - Keep strong 0.85 Green-Magenta correction so green/magenta casts are cleanly removed.
+       - Damp warming shifts (R > B, typically caused by outdoor blue-sky highlights) gently (0.45)
+         while preserving 0.78 cooling correction (B > R) for tungsten/amber scenes.
+       - Normalize by minimum channel so ONE reference channel always stays at exact 1.00. */
     const float eff_off = _negadoctor_eff_offset(p->offset);
     dt_aligned_pixel_t inv_net = { 0 };
     for(int c = 0; c < 3; c++)
@@ -1596,12 +1780,17 @@ static void apply_auto_WB_high(dt_iop_module_t *self)
       const float net = corr_d[c] / p->D_max - (p->offset + eff_off * (p->wb_low[c] - 1.0f));
       inv_net[c] = 1.0f / fmaxf(net, 0.15f);
     }
-    const float vmin = fmaxf(v_minf(inv_net), 1e-5f);
+    const float log_r = logf(inv_net[0]);
+    const float log_g = logf(inv_net[1]);
+    const float log_b = logf(inv_net[2]);
+    const float gm = 0.5f * (log_r + log_b) - log_g;
+    const float rb = 0.5f * (log_r - log_b);
+    const float gm_corr = 0.85f * gm;
+    const float rb_corr = (rb > 0.0f ? 0.45f : 0.78f) * rb;
+    dt_aligned_pixel_t adj = { expf(gm_corr + rb_corr), 1.0f, expf(gm_corr - rb_corr), 1.0f };
+    const float amin = fmaxf(v_minf(adj), 1e-5f);
     for(int c = 0; c < 3; c++)
-    {
-      const float raw_gain = inv_net[c] / vmin;
-      p->wb_high[c] = CLAMP(1.0f + 0.88f * (raw_gain - 1.0f), 0.25f, 2.0f);
-    }
+      p->wb_high[c] = CLAMP(adj[c] / amin, 0.25f, 2.0f);
     p->wb_high[3] = 1.0f;
   }
   else
@@ -1632,8 +1821,9 @@ static void apply_auto_black(dt_iop_module_t *self)
   dt_iop_negadoctor_params_t *p = self->params;
 
   const float *max_src = g->has_robust_stats ? g->robust_max : self->picked_color_max;
+  const dt_iop_negadoctor_scanner_t eff_scanner = _negadoctor_resolve_scanner(p, self->dev ? &self->dev->image_storage : NULL);
   dt_aligned_pixel_t corr_d = { 0 };
-  _negadoctor_compute_density(p, max_src, corr_d);
+  _negadoctor_compute_density(p, eff_scanner, max_src, corr_d);
 
   const float eff_off = _negadoctor_eff_offset(p->offset);
 
@@ -1677,8 +1867,9 @@ static void apply_auto_exposure(dt_iop_module_t *self)
   dt_iop_negadoctor_params_t *p = self->params;
 
   const float *min_src = g->has_robust_stats ? g->robust_min : self->picked_color_min;
+  const dt_iop_negadoctor_scanner_t eff_scanner = _negadoctor_resolve_scanner(p, self->dev ? &self->dev->image_storage : NULL);
   dt_aligned_pixel_t corr_d = { 0 };
-  _negadoctor_compute_density(p, min_src, corr_d);
+  _negadoctor_compute_density(p, eff_scanner, min_src, corr_d);
 
   const float eff_off = _negadoctor_eff_offset(p->offset);
 
@@ -1798,9 +1989,14 @@ void gui_init(dt_iop_module_t *self)
                                            "the chemical fog produced while developing the film,\n"
                                            "and the scanner white balance."));
 
-  // Epson single-light-source RGB de-crosstalk & highlight clean-white controls (clean integer % in 5% steps!)
+  // Epson V700/V800 EXIF-aware RGB de-crosstalk & highlight clean-white controls
   g->crosstalk_section = dt_ui_section_label_new(C_("section", "scanner light & dye de-crosstalk"));
   dt_gui_box_add(page1, g->crosstalk_section);
+
+  g->scanner_profile = dt_bauhaus_combobox_from_params(self, "scanner_profile");
+  gtk_widget_set_tooltip_text(g->scanner_profile,
+                              _("automatically detect Epson V700/V750 (tri-band CCFL) or V800/V850 (white LED)\n"
+                                "from image EXIF and apply its dedicated de-crosstalk model; disabled for other scanners."));
 
   g->crosstalk = dt_bauhaus_slider_from_params(self, "crosstalk");
   dt_bauhaus_slider_set_format(g->crosstalk, "%");
@@ -1956,6 +2152,8 @@ void gui_init(dt_iop_module_t *self)
                                 "Contrast + Exposure grading, or legacy negadoctor paper simulation."));
 
   dt_gui_box_add(self->widget, g->notebook);
+
+  DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_PREFERENCES_CHANGE, _prefs_changed_callback);
 }
 
 
@@ -1988,15 +2186,22 @@ void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
        && p->film_stock == DT_FILMSTOCK_COLOR
        && p->crosstalk <= 1e-4f && p->highlight_desat <= 1e-4f)
     {
-      /* Switching an old Classic XMP to Cineon: enable Epson de-crosstalk & clean-white defaults */
+      /* Switching an old Classic XMP to Cineon: enable EXIF auto scanner de-crosstalk & clean-white defaults */
+      p->scanner_profile = DT_NEGADOCTOR_SCANNER_AUTO;
       p->crosstalk = 1.0f;
       p->highlight_desat = 0.50f;
       DT_ENTER_GUI_UPDATE();
+      dt_bauhaus_combobox_set(g->scanner_profile, p->scanner_profile);
       dt_bauhaus_slider_set(g->crosstalk, p->crosstalk);
       dt_bauhaus_slider_set(g->highlight_desat, p->highlight_desat);
       DT_LEAVE_GUI_UPDATE();
     }
     _update_print_tab_labels(self);
+  }
+
+  if(!w || w == g->scanner_profile || w == g->engine || w == g->film_stock)
+  {
+    _update_scanner_status(self);
   }
 
   if(!w || w == g->wb_high_R || w == g->wb_high_G || w == g->wb_high_B)

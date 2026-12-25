@@ -2726,6 +2726,13 @@
     <shortdescription>show darkroom loading progress bar</shortdescription>
     <longdescription>display a live loading progress bar on the darkroom canvas when opening or reloading large images.\ndisable this on fast computers if you prefer minimal canvas redraws while loading.</longdescription>
   </dtconfig>
+  <dtconfig prefs="darkroom" section="general">
+    <name>plugins/darkroom/negadoctor/epson_decrosstalk</name>
+    <type>bool</type>
+    <default>true</default>
+    <shortdescription>enable Epson V700/V800 spectral de-crosstalk</shortdescription>
+    <longdescription>automatically detect Epson V700/V750 (CCFL) and V800/V850 (LED) scans via EXIF in negadoctor, enabling spectral de-crosstalk and displaying its controls.\nfor other scanners or when disabled, de-crosstalk is turned off and its controls remain hidden.</longdescription>
+  </dtconfig>
   <dtconfig prefs="processing" section="general">
     <name>display/enable_hdr</name>
     <type>bool</type>
