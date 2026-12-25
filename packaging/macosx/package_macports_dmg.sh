@@ -33,9 +33,11 @@ elif [[ -f "${SRC_DIR}/BOLIKING_VERSION" ]]; then
 else
   DT_VERSION_FULL="$(git -C "${SRC_DIR}" describe --tags --match 'release-*' | sed 's/^release-//;s/-/+/;s/-/~/;s/rc/~rc/')"
 fi
-DT_VERSION="$(echo "${DT_VERSION_FULL}" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)"
+DT_VERSION="$(echo "${DT_VERSION_FULL}" | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n 1 || true)"
 if [[ -z "${DT_VERSION}" ]]; then
   DT_VERSION="1.0.0"
+elif [[ "${DT_VERSION}" =~ ^[0-9]+\.[0-9]+$ ]]; then
+  DT_VERSION="${DT_VERSION}.0"
 fi
 DT_COMMIT="$(echo "${DT_VERSION_FULL}" | sed -n 's/.*+\([0-9][0-9]*\).*/\1/p')"
 if [[ -z "${DT_COMMIT}" ]]; then
