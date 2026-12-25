@@ -44342,3 +44342,10 @@ msgstr ""
 
 msgid "not enough memory to export this ultra-large image, please close other programs or the darkroom image and try again"
 msgstr "内存不足，无法导出此超大图像，请关闭其他程序或退出暗房中的当前图片后重试"
+
+msgid ""
+"export scale percentage relative to original image size.\n"
+"double-click to reset to 100%, right-click to type an exact value."
+msgstr ""
+"导出图像相对于原图的缩放百分比（例如 50% 表示宽高各缩为一半，100% 表示原尺寸）。\n"
+"双击可重置为 100%，右键可精确输入数值。"

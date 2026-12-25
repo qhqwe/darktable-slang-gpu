@@ -346,7 +346,32 @@ static void _scale_optim()
   g_free(canonical);
 }
 
-static void _scale_changed(GtkEntry *spin, dt_lib_export_t *d);
+static void _scale_changed(GtkWidget *widget, dt_lib_export_t *d);
+
+static float _scale_str_to_pct(const char *s)
+{
+  if(!s || !s[0]) return 100.0f;
+  double factor = 1.0;
+  const char *slash = strchr(s, '/');
+  if(slash)
+  {
+    const double num = g_ascii_strtod(s, NULL);
+    const double den = g_ascii_strtod(slash + 1, NULL);
+    if(num > 0.0 && den > 0.0)
+      factor = num / den;
+  }
+  else
+  {
+    char buf[64];
+    g_strlcpy(buf, s, sizeof(buf));
+    for(char *p = buf; *p; p++)
+      if(*p == ',') *p = '.';
+    const double v = g_ascii_strtod(buf, NULL);
+    if(v > 0.0)
+      factor = v;
+  }
+  return CLAMP((float)(factor * 100.0), 1.0f, 400.0f);
+}
 
 static void _export_with_current_settings(dt_lib_module_t *self)
 {
@@ -458,11 +483,9 @@ static void _export_with_current_settings(dt_lib_module_t *self)
   g_free(icc_filename);
 
   _scale_optim();
-  // the sanitizer in _scale_changed() only round-trips plain decimals and
-  // fractions, so do not feed it the canonical value written above
   g_signal_handlers_block_by_func(d->scale, _scale_changed, d);
-  gtk_entry_set_text(GTK_ENTRY(d->scale),
-                     dt_conf_get_string_const(CONFIG_PREFIX "resizing_factor"));
+  dt_bauhaus_slider_set(d->scale,
+                        _scale_str_to_pct(dt_conf_get_string_const(CONFIG_PREFIX "resizing_factor")));
   g_signal_handlers_unblock_by_func(d->scale, _scale_changed, d);
 }
 
@@ -528,90 +551,17 @@ static void _batch_export_button_clicked(GtkWidget *widget, dt_lib_module_t *sel
   }
 }
 
-static void _scale_changed(GtkEntry *spin,
+static void _scale_changed(GtkWidget *widget,
                            dt_lib_export_t *d)
 {
-  const char *validSign = ",.0123456789";
-  const gchar *value = gtk_entry_get_text(spin);
-
-  const int len = strlen(value);
-  int i, j = 0, idec = 0, idiv = 0, pdiv = 0;
-  char new_value[64] = "";
-
-  // bound j by the buffer: len is the whole entry now, not a pointer-sized
-  // fragment of it
-  for(i = 0; i < len && j < (int)sizeof(new_value) - 1; i++)
-  {
-    char *val = strchr(validSign, value[i]);
-    if(val == NULL)
-    {
-      if(idiv==0)
-      {
-        if(i == 0)
-        {
-          new_value[j++] = '1';
-        }
-        else
-        {
-          if(atof(value) == 0.0)
-          {
-            new_value[0] = '1';
-          }
-          idec = 0;
-          idiv = 1;
-          new_value[j++] = '/';
-          pdiv = j;
-        }
-      }
-    }
-    else if((val[0] == '.') || (val[0] == ','))
-    {
-      if(idec == 0)
-      {
-        if((i == 0) || (i == pdiv))
-        {
-          new_value[j++] = '0';
-        }
-        else
-        {
-          idec = 1;
-          new_value[j++] = value[i];
-        }
-      }
-    }
-    else if(value[i] == '\0')
-    {
-      break;
-    }
-    else
-    {
-      new_value[j++] = value[i];
-    }
-  }
-  dt_conf_set_string(CONFIG_PREFIX "resizing_factor", new_value);
-  gtk_entry_set_text(spin, new_value);
+  const float pct = CLAMP(dt_bauhaus_slider_get(widget), 1.0f, 400.0f);
+  char buf[32];
+  g_ascii_formatd(buf, sizeof(buf), "%.4g", (double)pct / 100.0);
+  dt_conf_set_string(CONFIG_PREFIX "resizing_factor", buf);
 }
 
 static void _width_changed(GtkEditable *entry, gpointer user_data);
 static void _height_changed(GtkEditable *entry, gpointer user_data);
-
-static void _scale_mdlclick_cb(GtkGestureSingle *gesture, int n_press,
-                                  double x, double y,
-                                  dt_lib_export_t *d)
-{
-  GtkWidget *spin = dt_gui_get_widget(gesture);
-  if(gtk_gesture_single_get_current_button(gesture) == GDK_BUTTON_MIDDLE)
-  {
-    dt_conf_set_string(CONFIG_PREFIX "resizing_factor", "1");
-    g_signal_handlers_block_by_func(spin, _scale_changed, d);
-    gtk_entry_set_text(GTK_ENTRY(spin), "1");
-    g_signal_handlers_unblock_by_func(spin, _scale_changed, d);
-  }
-  else
-  {
-    _scale_changed(GTK_ENTRY(spin), d);
-  }
-}
 
 static void _widht_mdlclick_cb(GtkGestureSingle *gesture, int n_press,
                                   double x, double y,
@@ -684,7 +634,7 @@ static void _set_dimensions(dt_lib_export_t *d,
   gtk_entry_set_text(GTK_ENTRY(d->width), max_width_char);
   gtk_entry_set_text(GTK_ENTRY(d->height), max_height_char);
   gtk_entry_set_text(GTK_ENTRY(d->print_dpi), max_dpi_char);
-  gtk_entry_set_text(GTK_ENTRY(d->scale), scale);
+  dt_bauhaus_slider_set(d->scale, _scale_str_to_pct(scale));
   _size_in_px_update(d);
   DT_LEAVE_GUI_UPDATE();
 
@@ -912,7 +862,7 @@ static void _validate_dimensions(dt_lib_export_t *d)
   uint32_t width = atoi(gtk_entry_get_text(GTK_ENTRY(d->width)));
   uint32_t height = atoi(gtk_entry_get_text(GTK_ENTRY(d->height)));
   uint32_t print_dpi = atoi(gtk_entry_get_text(GTK_ENTRY(d->print_dpi)));
-  const gchar *scale = gtk_entry_get_text(GTK_ENTRY(d->scale));
+  const gchar *scale = dt_conf_get_string_const(CONFIG_PREFIX "resizing_factor");
   if(width > d->max_allowed_width || height > d->max_allowed_height)
   {
     width  = width  > d->max_allowed_width
@@ -1627,20 +1577,23 @@ void gui_init(dt_lib_module_t *self)
   gtk_container_foreach(GTK_CONTAINER(d->px_size),
                         (GtkCallback)gtk_widget_set_can_focus, GINT_TO_POINTER(FALSE));
 
-  d->scale = dt_action_entry_new
-    (DT_ACTION(self), N_("scale"),
-     G_CALLBACK(_scale_changed), d,
-     _("it can be an integer, decimal number or simple fraction.\n"
-       "zero or empty values are equal to 1.\n"
-       "click middle mouse button to reset to 1."),
-     dt_conf_get_string_const(CONFIG_PREFIX "resizing_factor"));
-  gtk_widget_set_halign(GTK_WIDGET(d->scale), GTK_ALIGN_END);
+  d->scale = dt_bauhaus_slider_new_action(DT_ACTION(self), 5.0f, 100.0f, 5.0f, 100.0f, 0);
+  dt_bauhaus_widget_set_label(d->scale, NULL, N_("scale"));
+  dt_bauhaus_slider_set_format(d->scale, "%");
+  dt_bauhaus_slider_set_hard_min(d->scale, 1.0f);
+  dt_bauhaus_slider_set_hard_max(d->scale, 400.0f);
+  dt_bauhaus_slider_set(d->scale,
+                        _scale_str_to_pct(dt_conf_get_string_const(CONFIG_PREFIX "resizing_factor")));
+  gtk_widget_set_tooltip_text(d->scale,
+                              _("export scale percentage relative to original image size.\n"
+                                "double-click to reset to 100%, right-click to type an exact value."));
+  g_signal_connect(G_OBJECT(d->scale), "value-changed",
+                   G_CALLBACK(_scale_changed), (gpointer)d);
 
   d->size_in_px = gtk_label_new("");
   gtk_label_set_ellipsize(GTK_LABEL(d->size_in_px), PANGO_ELLIPSIZE_START);
   gtk_widget_set_sensitive(GTK_WIDGET(d->size_in_px), FALSE);
 
-  gtk_widget_set_halign(GTK_WIDGET(d->scale), GTK_ALIGN_FILL);
   gtk_widget_set_halign(GTK_WIDGET(d->size_in_px), GTK_ALIGN_END);
 
   DT_BAUHAUS_COMBOBOX_NEW_FULL
@@ -1835,7 +1788,6 @@ void gui_init(dt_lib_module_t *self)
   dt_gui_connect_click_all(d->height, _height_mdlclick_cb, NULL, d);
   dt_gui_connect_click_all(d->print_width, _widht_mdlclick_cb, NULL, d);
   dt_gui_connect_click_all(d->print_height, _height_mdlclick_cb, NULL, d);
-  dt_gui_connect_click_all(d->scale, _scale_mdlclick_cb, NULL, d);
 
   // this takes care of keeping hidden widgets hidden
   gtk_widget_show_all(self->widget);

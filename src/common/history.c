@@ -830,6 +830,30 @@ static gboolean _is_geometry_reset_on_copy(const char *op)
              || g_strcmp0(op, "flip") == 0);
 }
 
+static void _reset_geometry_params_to_default(dt_iop_module_t *mod,
+                                              void *params,
+                                              dt_develop_blend_params_t *blend_params)
+{
+  if(!mod) return;
+  /* Ensure usercrop is full-frame [0,0,1,1] before reload_defaults(), since
+   * temporary dt_develop_t instances in history copy do not load the full image cache. */
+  if(mod->dev
+     && (mod->dev->image_storage.usercrop[2] <= mod->dev->image_storage.usercrop[0]
+         || mod->dev->image_storage.usercrop[3] <= mod->dev->image_storage.usercrop[1]))
+  {
+    mod->dev->image_storage.usercrop[0] = 0.0f;
+    mod->dev->image_storage.usercrop[1] = 0.0f;
+    mod->dev->image_storage.usercrop[2] = 1.0f;
+    mod->dev->image_storage.usercrop[3] = 1.0f;
+  }
+  if(mod->reload_defaults)
+    mod->reload_defaults(mod);
+  if(params && mod->default_params && mod->params_size > 0)
+    memcpy(params, mod->default_params, mod->params_size);
+  if(blend_params && mod->default_blendop_params)
+    memcpy(blend_params, mod->default_blendop_params, sizeof(dt_develop_blend_params_t));
+}
+
 static gboolean _skip_copy(const int flags,
                            const dt_imgid_t imgid,
                            const dt_imgid_t dest_imgid)
@@ -983,12 +1007,7 @@ static gboolean _history_copy_and_paste_on_image_merge(const dt_imgid_t imgid,
      * on the destination image, but reset their parameters to blank defaults so
      * previous photo framing/rotation never leaks onto another photo. */
     if(imgid != dest_imgid && !copy_full && _is_geometry_reset_on_copy(mod->op))
-    {
-      if(mod->params && mod->default_params && mod->params_size > 0)
-        memcpy(mod->params, mod->default_params, mod->params_size);
-      if(mod->blend_params && mod->default_blendop_params)
-        memcpy(mod->blend_params, mod->default_blendop_params, sizeof(dt_develop_blend_params_t));
-    }
+      _reset_geometry_params_to_default(mod, mod->params, mod->blend_params);
 
     dt_history_merge_module_into_history
       (dev_dest, dev_src, mod, &modules_used, FALSE, autoinit);
@@ -1204,13 +1223,7 @@ static gboolean _history_copy_and_paste_on_image_overwrite(const dt_imgid_t imgi
         {
           dt_dev_history_item_t *hist = h->data;
           if(hist && hist->module && _is_geometry_reset_on_copy(hist->module->op))
-          {
-            if(hist->params && hist->module->default_params && hist->module->params_size > 0)
-              memcpy(hist->params, hist->module->default_params, hist->module->params_size);
-            if(hist->blend_params && hist->module->default_blendop_params)
-              memcpy(hist->blend_params, hist->module->default_blendop_params,
-                     sizeof(dt_develop_blend_params_t));
-          }
+            _reset_geometry_params_to_default(hist->module, hist->params, hist->blend_params);
         }
       }
 
