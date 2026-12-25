@@ -44349,3 +44349,94 @@ msgid ""
 msgstr ""
 "导出图像相对于原图的缩放百分比（例如 50% 表示宽高各缩为一半，100% 表示原尺寸）。\n"
 "双击可重置为 100%，右键可精确输入数值。"
+
+msgid "classic paper simulation"
+msgstr "原版"
+
+msgid "Kodak Cineon (direct contrast + exposure)"
+msgstr "Cineon"
+
+msgid "inversion engine"
+msgstr "反相与去色罩引擎"
+
+msgid "Epson light RGB de-crosstalk"
+msgstr "爱普生光源去串扰"
+
+msgid "highlight clean white (anti-cyan-green)"
+msgstr "高光去青绿净白"
+
+msgid "tone grading"
+msgstr "影调微调"
+
+msgctxt "section"
+msgid "basic tone"
+msgstr "基础影调"
+
+msgid "shadow & black offset"
+msgstr "暗部与黑位"
+
+msgid "print contrast"
+msgstr "画面反差"
+
+msgid "overall exposure"
+msgstr "画面曝光"
+
+msgid "adjust overall image brightness in EV stops around 0.00 EV."
+msgstr "以 0.00 EV 为基准加减画面整体曝光档位。"
+
+msgid "adjust midtone contrast around 0.00 stops (+ increases punch, - softens contrast)."
+msgstr "以 0.00 档为基准围绕中灰支点加减画面反差（向右正值增强通透反差，向左负值柔化反差）。"
+
+msgid ""
+"negative values deepen blacks and remove shadow haze;\n"
+"positive values lift dark shadow detail while keeping film borders pure black."
+msgstr ""
+"向左负值压实黑位、消除暗部灰雾；\n"
+"向右正值提亮暗部阴影细节（片边仍保持纯黑）。"
+
+msgctxt "section"
+msgid "scanner light & dye de-crosstalk"
+msgstr "扫描仪光源与染料去串扰"
+
+msgid "color film (Cineon + Epson)"
+msgstr "彩色负片 · Cineon 爱普生通用"
+
+msgid "Kodak C-41 (Gold / UltraMax / Portra · Cineon)"
+msgstr "柯达民用/专业彩负 (Gold / 全能 / Portra · Cineon)"
+
+msgid "Kodak Vision3 ECN-2 (5203 / 5207 / 5219 · Cineon)"
+msgstr "柯达电影卷 ECN-2 (5201 / 5203 / 5207 / 5219 · Cineon)"
+
+msgid "Fujifilm C-41 (Pro 160NS / C200 / 400 · Cineon)"
+msgstr "富士民用/专业彩负 (Pro 160NS / C200 / 400 · Cineon)"
+
+msgid "Fujifilm Eterna ECN-2 (8592 · Cineon)"
+msgstr "富士电影卷 ECN-2 (Eterna 8592 · Cineon)"
+
+msgid "light-mask C-41 (Lucky 200 / 400 · Cineon)"
+msgstr "国产/浅色罩彩负 (乐凯 200 / 400 · Cineon)"
+
+msgid "color film (classic)"
+msgstr "彩色胶片（经典相纸模式）"
+
+msgid ""
+"compensate RGB spectral crosstalk, green phosphor dome inflation, and >705nm\n"
+"cyan-transparent deep-red leakage caused by Epson single broadband white-LED / CCFL\n"
+"scanner light sources on C-41 and ECN-2 color negatives."
+msgstr ""
+"补偿爱普生白光 LED / CCFL 单一宽谱光源（荧光粉绿峰膨胀、>705nm 青染料透射漏光）\n"
+"在 C-41 / ECN-2 彩负及过曝高光中造成的 RGB 通道串扰与青绿偏色。"
+
+msgid ""
+"smoothly converge specular highlights above the paper gloss threshold\n"
+"toward pure neutral paper white, eliminating residual cyan-green veil."
+msgstr ""
+"在超过纸张光泽度阈值的高光滚降区间平滑收敛至纯净纸白，\n"
+"消除极亮高光处残留的淡淡青绿雾翳且不产生色彩断层。"
+
+msgid ""
+"choose between Kodak Cineon printing density with direct single-slider\n"
+"Contrast + Exposure grading, or legacy negadoctor paper simulation."
+msgstr ""
+"可在“柯达 Cineon（直观反差+曝光，以 20% 中灰为支点单滑块直调反差与曝光）”\n"
+"与“经典相纸模拟（原版 negadoctor 默认黑度+伽马）”之间随时切换。"

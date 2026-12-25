@@ -7511,7 +7511,7 @@ gboolean dt_gui_long_click(const guint second,
 {
   int delay = 0;
   g_object_get(gtk_settings_get_default(), "gtk-double-click-time", &delay, NULL);
-  return second - delay > first;
+  return second > first && (second - first) > (guint)MAX(0, delay);
 }
 
 void dt_gui_add_controller(GtkWidget *widget,

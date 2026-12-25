@@ -41,26 +41,12 @@
 #include <math.h>
 #include <stdlib.h>
 
-/** DOCUMENTATION
- *
- * This module allows to invert scanned negatives and simulate their print on paper, based on Kodak Cineon
- * densitometry algorithm. It is better than the old invert module because it takes into account the Dmax of the film
- * and allows white balance adjustments, as well as paper grade (gamma) simulation. It also allows density correction
- * in log space, to account for the exposure settings of the scanner. Finally, it is applied after input colour profiling,
- * which means the inversion happens after the scanner or the camera got color-corrected, while the old invert module
- * invert the RAW, non-demosaiced, file before any colour correction.
- *
- * References :
- *
- *  - https://www.kodak.com/uploadedfiles/motion/US_plugins_acrobat_en_motion_education_sensitometry_workbook.pdf
- *  - http://www.digital-intermediate.co.uk/film/pdf/Cineon.pdf
- *  - https://lists.gnu.org/archive/html/openexr-devel/2005-03/msg00009.html
- **/
-
 #define THRESHOLD 2.3283064365386963e-10f // -32 EV
-/* Gentle black-point toe clip (~0.027 dB) when sampling unexposed film base for Dmin,
-   removing milky lifted blacks while preserving exact RGB orange-mask color ratios. */
-#define DT_NEGADOCTOR_DMIN_CLIP_FACTOR 0.94f
+/* Classic negadoctor uses 6% Dmin toe clip to compensate its steep (1 - 10^-u) toe slope;
+   Cineon mode already has a dedicated Hurter-Driffield shadow toe, so it uses a gentle 2%
+   rebate-grain clip (0.98f) that keeps film borders black without crushing dark tree shadows. */
+#define DT_NEGADOCTOR_DMIN_CLIP_CLASSIC 0.94f
+#define DT_NEGADOCTOR_DMIN_CLIP_CINEON  0.98f
 /* Robust percentile histogram constants for dust- and border-immune Dmax / offset picking */
 #define DT_NEGADOCTOR_HIST_BINS 4096
 #define DT_NEGADOCTOR_HIST_MIN  2.0e-4f
@@ -69,15 +55,21 @@
 #define DT_NEGADOCTOR_HIGH_PCT  0.995
 
 
-DT_MODULE_INTROSPECTION(2, dt_iop_negadoctor_params_t)
+DT_MODULE_INTROSPECTION(3, dt_iop_negadoctor_params_t)
 
 
 typedef enum dt_iop_negadoctor_filmstock_t
 {
-  // What kind of emulsion are we working on ?
   DT_FILMSTOCK_NB = 0,   // $DESCRIPTION: "black and white film"
   DT_FILMSTOCK_COLOR = 1 // $DESCRIPTION: "color film"
 } dt_iop_negadoctor_filmstock_t;
+
+
+typedef enum dt_iop_negadoctor_engine_t
+{
+  DT_NEGADOCTOR_ENGINE_CLASSIC = 0, // $DESCRIPTION: "classic paper simulation"
+  DT_NEGADOCTOR_ENGINE_CINEON  = 1  // $DESCRIPTION: "Kodak Cineon (direct contrast + exposure)"
+} dt_iop_negadoctor_engine_t;
 
 
 typedef struct dt_iop_negadoctor_params_t
@@ -90,17 +82,23 @@ typedef struct dt_iop_negadoctor_params_t
   float wb_low[4];                          /* white balance RGB offsets (base light)
                                                $MIN: 0.25 $MAX: 2 $DEFAULT: 1.0 */
   float D_max;                              /* max density of film
-                                               $MIN: 0.1 $MAX: 6 $DEFAULT: 2.046 */
+                                               $MIN: 0.1 $MAX: 6 $DEFAULT: 1.60 */
   float offset;                             /* inversion offset
-                                               $MIN: -1.0 $MAX: 1.0 $DEFAULT: -0.05 $DESCRIPTION: "scan exposure bias" */
+                                               $MIN: -1.0 $MAX: 1.0 $DEFAULT: 0.0 $DESCRIPTION: "scan exposure bias" */
   float black;                              /* display black level
-                                               $MIN: -0.5 $MAX: 0.5 $DEFAULT: 0.0755 $DESCRIPTION: "paper black (density correction)" */
-  float gamma;                              /* display gamma
+                                               $MIN: -0.5 $MAX: 0.5 $DEFAULT: 0.0 $DESCRIPTION: "paper black (density correction)" */
+  float gamma;                              /* display gamma / contrast
                                                $MIN: 1.0 $MAX: 8.0 $DEFAULT: 4.0 $DESCRIPTION: "paper grade (gamma)" */
   float soft_clip;                          /* highlights roll-off
                                                $MIN: 0.0001 $MAX: 1.0 $DEFAULT: 0.75 $DESCRIPTION: "paper gloss (specular highlights)" */
   float exposure;                           /* extra exposure
-                                               $MIN: 0.5 $MAX: 2.0 $DEFAULT: 0.9245 $DESCRIPTION: "print exposure adjustment" */
+                                               $MIN: 0.25 $MAX: 4.0 $DEFAULT: 1.0 $DESCRIPTION: "print exposure adjustment" */
+  dt_iop_negadoctor_engine_t engine;        /* inversion & mask removal engine
+                                               $DEFAULT: DT_NEGADOCTOR_ENGINE_CINEON $DESCRIPTION: "inversion engine" */
+  float crosstalk;                          /* Epson single-light RGB de-crosstalk strength
+                                               $MIN: 0.0 $MAX: 1.5 $DEFAULT: 1.0 $DESCRIPTION: "Epson light RGB de-crosstalk" */
+  float highlight_desat;                    /* highlight roll-off clean white desaturation
+                                               $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.50 $DESCRIPTION: "highlight clean white (anti-cyan-green)" */
 } dt_iop_negadoctor_params_t;
 
 
@@ -109,19 +107,34 @@ typedef struct dt_iop_negadoctor_data_t
   dt_aligned_pixel_t Dmin;                // color of film substrate
   dt_aligned_pixel_t wb_high;             // white balance RGB coeffs / Dmax
   dt_aligned_pixel_t offset;              // inversion offset
-  float black;                            // display black level
-  float gamma;                            // display gamma
+  dt_aligned_pixel_t mat_r0;              // 3x3 Epson RGB de-crosstalk row 0
+  dt_aligned_pixel_t mat_r1;              // 3x3 Epson RGB de-crosstalk row 1
+  dt_aligned_pixel_t mat_r2;              // 3x3 Epson RGB de-crosstalk row 2
+  float black;                            // Classic FMA term or Cineon shadow toe fine-tune
+  float gamma;                            // Classic gamma or Cineon mid-gray contrast exponent (gamma/4)
   float soft_clip;                        // highlights roll-off
   float soft_clip_comp;                   // 1 - softclip, complement to 1
-  float exposure;                         // extra exposure
+  float exposure;                         // print exposure factor
+  float red_tail_eps;                     // >705nm Cyan-transparent deep-red leakage compensation
+  float highlight_desat;                  // 0..1 specular highlight clean-white roll-off
+  int engine;                             // 0 = Classic negadoctor, 1 = Kodak Cineon (direct contrast + exposure)
+  int is_color;                           // 1 for DT_FILMSTOCK_COLOR, 0 for DT_FILMSTOCK_NB
 } dt_iop_negadoctor_data_t;
 
 
 typedef struct dt_iop_negadoctor_gui_data_t
 {
   GtkNotebook *notebook;
+  GtkWidget *page_corrections;
+  GtkWidget *page_print;
+  GtkWidget *print_section_paper;
+  GtkWidget *print_section_printer;
   GtkWidget *film_stock;
+  GtkWidget *engine;
   GtkWidget *Dmin_R, *Dmin_G, *Dmin_B;
+  GtkWidget *crosstalk_section;
+  GtkWidget *crosstalk;
+  GtkWidget *highlight_desat;
   GtkWidget *wb_high_R, *wb_high_G, *wb_high_B;
   GtkWidget *wb_low_R, *wb_low_G, *wb_low_B;
   GtkWidget *D_max;
@@ -133,7 +146,11 @@ typedef struct dt_iop_negadoctor_gui_data_t
   /* Robust percentile stats computed from the active picker box on the preview pipe */
   float robust_min[4];
   float robust_max[4];
+  float robust_hi_density[4];
+  float robust_lo_density[4];
   gboolean has_robust_stats;
+  gboolean has_robust_hi_density;
+  gboolean has_robust_lo_density;
 } dt_iop_negadoctor_gui_data_t;
 
 
@@ -181,6 +198,115 @@ dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,
   return IOP_CS_RGB;
 }
 
+static inline float _negadoctor_eff_offset(const float offset)
+{
+  return (fabsf(offset) >= 0.015f) ? offset : -0.04f;
+}
+
+/* Physical Hurter-Driffield / Kodak Cineon S-curve carrier with non-zero linear shadow toe:
+   w(u) = u^3.55 + 0.038 * u  (w(0) = 0, w(1) = 1.038)
+   L0(u) = (1.6936416f * w) / (w + 0.720f) */
+static inline float _cineon_hd_base(const float u)
+{
+  if(u <= 0.0f) return 0.0f;
+  const float uc = fminf(u, 2.2f);
+  const float w = powf(uc, 3.55f) + 0.038f * uc;
+  return (1.6936416f * w) / (w + 0.720f);
+}
+
+static inline void _build_epson_crosstalk_model(const float Dmin[4],
+                                                const dt_iop_negadoctor_filmstock_t film_stock,
+                                                const float crosstalk,
+                                                dt_aligned_pixel_t r0,
+                                                dt_aligned_pixel_t r1,
+                                                dt_aligned_pixel_t r2,
+                                                float *const out_red_tail_eps)
+{
+  if(film_stock != DT_FILMSTOCK_COLOR || crosstalk <= 1e-5f)
+  {
+    r0[0] = 1.0f; r0[1] = 0.0f; r0[2] = 0.0f; r0[3] = 0.0f;
+    r1[0] = 0.0f; r1[1] = 1.0f; r1[2] = 0.0f; r1[3] = 0.0f;
+    r2[0] = 0.0f; r2[1] = 0.0f; r2[2] = 1.0f; r2[3] = 0.0f;
+    *out_red_tail_eps = 0.0f;
+    return;
+  }
+
+  const float dR_min = fmaxf(Dmin[0], 1e-5f);
+  const float dG_min = fmaxf(Dmin[1], 1e-5f);
+  const float dB_min = fmaxf(Dmin[2], 1e-5f);
+  const float mask_RG = CLAMP(log10f(dR_min / dG_min), 0.0f, 0.75f);
+  const float mask_dB = CLAMP(log10f(dR_min / dB_min), 0.0f, 1.05f);
+  const float mask_GB = fmaxf(0.0f, mask_dB - mask_RG);
+
+  const float mask_gate = CLAMP(mask_dB / 0.20f, 0.0f, 1.0f);
+  const float a = crosstalk * mask_gate;
+  const float s = CLAMP((mask_dB - 0.45f) / 0.18f, 0.0f, 1.15f);
+  /* Low-transmittance dense-base scans (Dmin_R < 0.45, e.g. un-gained Epson raw DNGs) suffer
+     stronger broadband Red floor compression than high-transmittance light-base scans (>= 0.48). */
+  const float dense_base = CLAMP((0.45f - dR_min) / 0.19f, 0.0f, 1.0f);
+
+  const float r_boost = CLAMP(0.048f + 0.068f * s + 0.068f * dense_base + 0.022f * fmaxf(0.0f, mask_RG - 0.36f), 0.0f, 0.200f);
+  const float g_cut   = CLAMP(0.016f + 0.022f * s + 0.018f * dense_base, 0.0f, 0.065f);
+  const float b_cut   = CLAMP(0.015f + 0.022f * s + 0.018f * dense_base - 0.008f * fmaxf(0.0f, 0.14f - mask_GB), 0.0f, 0.065f);
+
+  const float gR = 1.0f + a * r_boost;
+  const float gG = 1.0f - a * g_cut;
+  const float gB = 1.0f - a * b_cut;
+
+  const float u00 = 1.0f + 0.065f * a, u01 =       -0.065f * a, u02 =        0.000f * a;
+  const float u10 =       -0.078f * a, u11 = 1.0f + 0.130f * a, u12 =       -0.052f * a;
+  const float u20 =       -0.012f * a, u21 =       -0.092f * a, u22 = 1.0f + 0.104f * a;
+
+  r0[0] = u00 * gR; r0[1] = u01 * gG; r0[2] = u02 * gB; r0[3] = 0.0f;
+  r1[0] = u10 * gR; r1[1] = u11 * gG; r1[2] = u12 * gB; r1[3] = 0.0f;
+  r2[0] = u20 * gR; r2[1] = u21 * gG; r2[2] = u22 * gB; r2[3] = 0.0f;
+
+  /* Do not apply nonlinear 1/(tR+eps) pole boost: dense skies (tR < 0.12) otherwise suffer
+     artificial Red density inflation (magenta/pink highlights and inflated auto D_max). */
+  *out_red_tail_eps = 0.0f;
+}
+
+static inline void _negadoctor_compute_density(const dt_iop_negadoctor_params_t *const p,
+                                               const float sample_rgb[4],
+                                               dt_aligned_pixel_t corr_d)
+{
+  if(p->film_stock == DT_FILMSTOCK_NB)
+  {
+    const float Y = fmaxf(0.2126f * sample_rgb[0] + 0.7152f * sample_rgb[1] + 0.0722f * sample_rgb[2], THRESHOLD);
+    const float dm = log10f(fmaxf(p->Dmin[0] / Y, 1e-20f));
+    corr_d[0] = corr_d[1] = corr_d[2] = dm;
+    corr_d[3] = 0.0f;
+    return;
+  }
+
+  dt_aligned_pixel_t r0, r1, r2;
+  float red_tail_eps = 0.0f;
+  _build_epson_crosstalk_model(p->Dmin, p->film_stock, p->crosstalk, r0, r1, r2, &red_tail_eps);
+
+  dt_aligned_pixel_t d_raw = { 0 };
+  for(int c = 0; c < 3; c++)
+  {
+    const float cl = fmaxf(sample_rgb[c], THRESHOLD);
+    float ratio = p->Dmin[c] / cl;
+    if(c == 0 && red_tail_eps > 0.0f)
+    {
+      const float tR = cl / fmaxf(p->Dmin[0], 1e-5f);
+      if(tR < 1.0f)
+      {
+        const float om = 1.0f - tR;
+        const float pull = (red_tail_eps * om * om) / (tR + 0.035f);
+        ratio /= fmaxf(0.35f, 1.0f - pull);
+      }
+    }
+    d_raw[c] = log10f(fmaxf(ratio, 1e-20f));
+  }
+
+  corr_d[0] = r0[0] * d_raw[0] + r0[1] * d_raw[1] + r0[2] * d_raw[2];
+  corr_d[1] = r1[0] * d_raw[0] + r1[1] * d_raw[1] + r1[2] * d_raw[2];
+  corr_d[2] = r2[0] * d_raw[0] + r2[1] * d_raw[1] + r2[2] * d_raw[2];
+  corr_d[3] = 0.0f;
+}
+
 int legacy_params(dt_iop_module_t *self,
                   const void *const old_params,
                   const int old_version,
@@ -202,51 +328,101 @@ int legacy_params(dt_iop_module_t *self,
     float exposure;
   } dt_iop_negadoctor_params_v2_t;
 
-  if(old_version == 1)
+  if(old_version == 1 || old_version == 2)
   {
-    typedef struct dt_iop_negadoctor_params_v1_t
+    dt_iop_negadoctor_params_v2_t v2 = { 0 };
+    if(old_version == 1)
     {
-      dt_iop_negadoctor_filmstock_t film_stock;
-      dt_aligned_pixel_t Dmin;                // color of film substrate
-      dt_aligned_pixel_t wb_high;             // white balance RGB coeffs (illuminant)
-      dt_aligned_pixel_t wb_low;              // white balance RGB offsets (base light)
-      float D_max;                            // max density of film
-      float offset;                           // inversion offset
-      float black;                            // display black level
-      float gamma;                            // display gamma
-      float soft_clip;                        // highlights roll-off
-      float exposure;                         // extra exposure
-    } dt_iop_negadoctor_params_v1_t;
+      typedef struct dt_iop_negadoctor_params_v1_t
+      {
+        dt_iop_negadoctor_filmstock_t film_stock;
+        dt_aligned_pixel_t Dmin;
+        dt_aligned_pixel_t wb_high;
+        dt_aligned_pixel_t wb_low;
+        float D_max;
+        float offset;
+        float black;
+        float gamma;
+        float soft_clip;
+        float exposure;
+      } dt_iop_negadoctor_params_v1_t;
 
-    const dt_iop_negadoctor_params_v1_t *o = (dt_iop_negadoctor_params_v1_t *)old_params;
-    dt_iop_negadoctor_params_v2_t *n = malloc(sizeof(dt_iop_negadoctor_params_v2_t));
+      const dt_iop_negadoctor_params_v1_t *o = (const dt_iop_negadoctor_params_v1_t *)old_params;
+      v2.film_stock = o->film_stock;
+      for(int c = 0; c < 4; c++)
+      {
+        v2.Dmin[c] = o->Dmin[c];
+        v2.wb_high[c] = o->wb_high[c];
+        v2.wb_low[c] = o->wb_low[c];
+      }
+      v2.D_max = o->D_max;
+      v2.offset = o->offset;
+      v2.black = o->black;
+      v2.gamma = o->gamma;
+      v2.soft_clip = o->soft_clip;
+      v2.exposure = o->exposure;
+    }
+    else
+    {
+      memcpy(&v2, old_params, sizeof(dt_iop_negadoctor_params_v2_t));
+    }
 
-    // WARNING: when copying the arrays in a for loop, gcc wrongly assumed
-    //          that n and o were aligned and used AVX instructions for me,
-    //          which segfaulted. let's hope this doesn't get optimized too much.
-    n->film_stock = o->film_stock;
-    n->Dmin[0] = o->Dmin[0];
-    n->Dmin[1] = o->Dmin[1];
-    n->Dmin[2] = o->Dmin[2];
-    n->Dmin[3] = o->Dmin[3];
-    n->wb_high[0] = o->wb_high[0];
-    n->wb_high[1] = o->wb_high[1];
-    n->wb_high[2] = o->wb_high[2];
-    n->wb_high[3] = o->wb_high[3];
-    n->wb_low[0] = o->wb_low[0];
-    n->wb_low[1] = o->wb_low[1];
-    n->wb_low[2] = o->wb_low[2];
-    n->wb_low[3] = o->wb_low[3];
-    n->D_max = o->D_max;
-    n->offset = o->offset;
-    n->black = o->black;
-    n->gamma = o->gamma;
-    n->soft_clip = o->soft_clip;
-    n->exposure = o->exposure;
+    dt_iop_negadoctor_params_t *n = malloc(sizeof(dt_iop_negadoctor_params_t));
+
+    const gboolean is_untouched_v2_color_default =
+      (v2.film_stock == DT_FILMSTOCK_COLOR
+       && fabsf(v2.Dmin[0] - 1.00f) < 1e-3f
+       && fabsf(v2.Dmin[1] - 0.45f) < 1e-3f
+       && fabsf(v2.Dmin[2] - 0.25f) < 1e-3f
+       && fabsf(v2.wb_high[0] - 1.0f) < 1e-3f
+       && fabsf(v2.wb_high[1] - 1.0f) < 1e-3f
+       && fabsf(v2.wb_high[2] - 1.0f) < 1e-3f
+       && fabsf(v2.wb_low[0] - 1.0f) < 1e-3f
+       && fabsf(v2.wb_low[1] - 1.0f) < 1e-3f
+       && fabsf(v2.wb_low[2] - 1.0f) < 1e-3f
+       && fabsf(v2.D_max - 2.046f) < 2e-3f
+       && fabsf(v2.offset - (-0.05f)) < 1e-3f
+       && fabsf(v2.black - 0.0755f) < 1e-3f
+       && fabsf(v2.gamma - 4.0f) < 1e-3f
+       && fabsf(v2.soft_clip - 0.75f) < 1e-3f
+       && fabsf(v2.exposure - 0.9245f) < 2e-3f);
+
+    n->film_stock = v2.film_stock;
+    for(int c = 0; c < 4; c++)
+    {
+      n->Dmin[c] = v2.Dmin[c];
+      n->wb_high[c] = v2.wb_high[c];
+      n->wb_low[c] = v2.wb_low[c];
+    }
+
+    if(is_untouched_v2_color_default)
+    {
+      n->D_max = 1.60f;
+      n->offset = 0.0f;
+      n->black = 0.0f;
+      n->gamma = 4.0f;
+      n->soft_clip = 0.75f;
+      n->exposure = 1.0f;
+      n->engine = DT_NEGADOCTOR_ENGINE_CINEON;
+      n->crosstalk = 1.0f;
+      n->highlight_desat = 0.50f;
+    }
+    else
+    {
+      n->D_max = v2.D_max;
+      n->offset = v2.offset;
+      n->black = v2.black;
+      n->gamma = v2.gamma;
+      n->soft_clip = v2.soft_clip;
+      n->exposure = v2.exposure;
+      n->engine = DT_NEGADOCTOR_ENGINE_CLASSIC;
+      n->crosstalk = 0.0f;
+      n->highlight_desat = 0.0f;
+    }
 
     *new_params = n;
-    *new_params_size = sizeof(dt_iop_negadoctor_params_v2_t);
-    *new_version = 2;
+    *new_params_size = sizeof(dt_iop_negadoctor_params_t);
+    *new_version = 3;
     return 0;
   }
   return 1;
@@ -258,91 +434,215 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   const dt_iop_negadoctor_params_t *const p = (dt_iop_negadoctor_params_t *)p1;
   dt_iop_negadoctor_data_t *const d = piece->data;
 
-  // keep WB_high even in B&W mode to apply sepia or warm tone look
-  // but premultiply it aheard with Dmax to spare one div per pixel
-  for(size_t c = 0; c < 4; c++) d->wb_high[c] = p->wb_high[c] / p->D_max;
-
-  for(size_t c = 0; c < 4; c++) d->offset[c] = p->wb_high[c] * p->offset * p->wb_low[c];
-
-  // ensure we use a monochrome Dmin for B&W film
   if(p->film_stock == DT_FILMSTOCK_COLOR)
-    for(size_t c = 0; c < 4; c++) d->Dmin[c] = p->Dmin[c];
-  else if(p->film_stock == DT_FILMSTOCK_NB)
-    for(size_t c = 0; c < 4; c++) d->Dmin[c] = p->Dmin[0];
+  {
+    for(size_t c = 0; c < 4; c++)
+    {
+      d->Dmin[c] = p->Dmin[c];
+      d->wb_high[c] = p->wb_high[c] / p->D_max;
+    }
+    d->is_color = 1;
+  }
+  else
+  {
+    /* Pure monochrome B&W mode: ignore any RGB wb_high / wb_low color tinting */
+    for(size_t c = 0; c < 4; c++)
+    {
+      d->Dmin[c] = p->Dmin[0];
+      d->wb_high[c] = 1.0f / p->D_max;
+    }
+    d->is_color = 0;
+  }
 
-  // arithmetic trick allowing to rewrite the pixel inversion as FMA
-  d->black = -p->exposure * (1.0f + p->black);
+  _build_epson_crosstalk_model(d->Dmin, p->film_stock, p->crosstalk,
+                               d->mat_r0, d->mat_r1, d->mat_r2, &d->red_tail_eps);
 
-  // highlights soft clip
-  d->soft_clip = p->soft_clip;
-  d->soft_clip_comp = 1.0f - p->soft_clip;
+  /* Treat any non-zero engine value (including earlier test value 2) as Cineon direct Contrast+Exposure */
+  d->engine = (p->engine != DT_NEGADOCTOR_ENGINE_CLASSIC) ? 1 : 0;
+  /* In Cineon mode, bypass the 75% matte-paper white clamp so highlights reach crisp pure white
+     on screen, keeping only a subtle 92% top-end knee against harsh digital RGB clipping. */
+  d->soft_clip = (d->engine != 0) ? 0.92f : p->soft_clip;
+  d->soft_clip_comp = fmaxf(1.0f - d->soft_clip, 1e-4f);
+  d->highlight_desat = (d->is_color != 0) ? CLAMP(p->highlight_desat, 0.0f, 1.0f) : 0.0f;
 
-  // copy
-  d->exposure = p->exposure;
-  d->gamma = p->gamma;
+  const float eff_off = _negadoctor_eff_offset(p->offset);
+
+  if(d->engine != 0)
+  {
+    /* Kodak Cineon + Direct Contrast & Exposure grading */
+    if(d->is_color != 0)
+    {
+      for(size_t c = 0; c < 4; c++)
+        d->offset[c] = p->wb_high[c] * (p->offset + eff_off * (p->wb_low[c] - 1.0f));
+    }
+    else
+    {
+      for(size_t c = 0; c < 4; c++)
+        d->offset[c] = p->offset;
+    }
+    d->black = p->black;
+    d->gamma = fmaxf(0.20f, p->gamma * 0.25f); /* contrast exponent around 0.200 mid-gray (1.0 at gamma=4.0) */
+    d->exposure = powf(fmaxf(p->exposure, 0.05f), 1.5f);
+  }
+  else
+  {
+    /* Classic negadoctor paper simulation */
+    if(d->is_color != 0)
+    {
+      for(size_t c = 0; c < 4; c++)
+        d->offset[c] = p->wb_high[c] * p->offset * p->wb_low[c];
+    }
+    else
+    {
+      for(size_t c = 0; c < 4; c++)
+        d->offset[c] = p->offset;
+    }
+    d->black = -p->exposure * (1.0f + p->black);
+    d->exposure = p->exposure;
+    d->gamma = p->gamma;
+  }
 }
 
 static inline void _process_pixel(const dt_aligned_pixel_t pix_in,
                                   dt_aligned_pixel_t pix_out,
-                                  const dt_aligned_pixel_t Dmin,
-                                  const dt_aligned_pixel_t wb_high,
-                                  const dt_aligned_pixel_t offset,
-                                  const dt_aligned_pixel_t black,
-                                  const dt_aligned_pixel_t exposure,
-                                  const dt_aligned_pixel_t gamma,
-                                  const dt_aligned_pixel_t soft_clip,
-                                  const dt_aligned_pixel_t soft_clip_comp)
+                                  const dt_iop_negadoctor_data_t *const restrict d)
 {
-    dt_aligned_pixel_t density;
-    // Convert transmission to density using Dmin as a fulcrum
-    dt_aligned_pixel_t clamped;
+  dt_aligned_pixel_t clamped;
+  if(d->is_color == 0)
+  {
+    /* True monochrome luminance transmittance for B&W film scans (immune to stained/colored bases) */
+    const float Y_in = MAX(0.2126f * pix_in[0] + 0.7152f * pix_in[1] + 0.0722f * pix_in[2], THRESHOLD);
+    clamped[0] = clamped[1] = clamped[2] = Y_in;
+    clamped[3] = MAX(pix_in[3], THRESHOLD);
+  }
+  else
+  {
     for_each_channel(c)
+      clamped[c] = MAX(pix_in[c], THRESHOLD);
+  }
+
+  dt_aligned_pixel_t ratio;
+  for_each_channel(c)
+    ratio[c] = d->Dmin[c] / clamped[c];
+
+  /* Epson >705nm deep-red Cyan-transparent spectral leakage compensation for overexposed highlights */
+  if(d->is_color != 0 && d->red_tail_eps > 0.0f)
+  {
+    const float tR = clamped[0] / fmaxf(d->Dmin[0], 1e-5f);
+    if(tR < 1.0f)
     {
-      clamped[c] = MAX(pix_in[c],THRESHOLD);  // threshold to -32 EV
-      density[c] = Dmin[c] / clamped[c];
+      const float om = 1.0f - tR;
+      const float pull = (d->red_tail_eps * om * om) / (tR + 0.035f);
+      ratio[0] /= fmaxf(0.35f, 1.0f - pull);
     }
-    dt_aligned_pixel_t log_density;
-    dt_vector_log2(density, log_density);
-    #define LOG2_to_LOG10 0.3010299956f
-    for_each_channel(c)
-      log_density[c] *= -LOG2_to_LOG10;
-    // now log_density = -log10f( Dmin / MAX(pix_in, THRESHOLD) )
+  }
+
+  dt_aligned_pixel_t d_raw;
+  dt_vector_log2(ratio, d_raw);
+  #define LOG2_to_LOG10 0.3010299956f
+  for_each_channel(c)
+    d_raw[c] *= LOG2_to_LOG10;
+
+  dt_aligned_pixel_t d_corr;
+  d_corr[0] = d->mat_r0[0] * d_raw[0] + d->mat_r0[1] * d_raw[1] + d->mat_r0[2] * d_raw[2];
+  d_corr[1] = d->mat_r1[0] * d_raw[0] + d->mat_r1[1] * d_raw[1] + d->mat_r1[2] * d_raw[2];
+  d_corr[2] = d->mat_r2[0] * d_raw[0] + d->mat_r2[1] * d_raw[1] + d->mat_r2[2] * d_raw[2];
+  d_corr[3] = d_raw[3];
+
+  dt_aligned_pixel_t print_val = { 0 };
+  if(d->engine != 0)
+  {
+    for(int c = 0; c < 3; c++)
+    {
+      float u = d->wb_high[c] * d_corr[c] - d->offset[c];
+      if(d->black < 0.0f) u = fmaxf(u + 0.22f * d->black, 0.0f);
+      float L = _cineon_hd_base(u);
+      L = (L > 0.0f) ? (0.200f * powf(L * 5.0f, d->gamma)) : 0.0f;
+      if(d->black > 0.0f)
+        L *= (1.0f + 1.8f * d->black * fmaxf(1.0f - L, 0.0f));
+      print_val[c] = fmaxf(L * d->exposure, 0.0f);
+    }
+  }
+  else
+  {
     dt_aligned_pixel_t corrected_de;
     for_each_channel(c)
-    {
-      // Correct density in log space
-      corrected_de[c] = wb_high[c] * log_density[c] + offset[c];
-    }
+      corrected_de[c] = -d->wb_high[c] * d_corr[c] + d->offset[c];
+
     dt_aligned_pixel_t ten_to_x;
     dt_vector_exp10(corrected_de, ten_to_x);
+
     dt_aligned_pixel_t print_linear;
+    dt_aligned_pixel_t gamma_vec;
     for_each_channel(c)
     {
-      // Print density on paper : ((1 - 10^corrected_de + black) * exposure)^gamma rewritten for FMA
-      print_linear[c] = -(exposure[c] * ten_to_x[c] + black[c]);
-      print_linear[c] = MAX(print_linear[c], 0.0f);
+      print_linear[c] = MAX(-(d->exposure * ten_to_x[c] + d->black), 0.0f);
+      gamma_vec[c] = d->gamma;
     }
-    dt_aligned_pixel_t print_gamma;
-    dt_vector_powf(print_linear, gamma, print_gamma); // note : this is always > 0
-    dt_aligned_pixel_t e_to_gamma;
-    dt_aligned_pixel_t clipped_gamma;
-    // exp(x) = 2^(x / ln(2)). Not dt_vector_exp(): it is off by more than
-    // 10% below -1, and the OpenCL kernel uses the real exp()
-    for_each_channel(c)
-      clipped_gamma[c] = -(print_gamma[c] - soft_clip[c]) / soft_clip_comp[c] * 1.44269504f;
-    dt_vector_exp2(clipped_gamma, e_to_gamma);
-    for_each_channel(c)
+    dt_vector_powf(print_linear, gamma_vec, print_val);
+  }
+
+  /* Highlight compression (65% hue-preserving max-norm + 35% per-channel in Cineon mode) */
+  const float sc = d->soft_clip;
+  const float scc = d->soft_clip_comp;
+  dt_aligned_pixel_t clipped_arg;
+  dt_aligned_pixel_t e_to_arg;
+  for_each_channel(c)
+    clipped_arg[c] = -(print_val[c] - sc) / scc * 1.44269504f;
+  dt_vector_exp2(clipped_arg, e_to_arg);
+
+  dt_aligned_pixel_t comp_ch;
+  for_each_channel(c)
+  {
+    comp_ch[c] = (print_val[c] > sc)
+      ? sc + (1.0f - e_to_arg[c]) * scc
+      : print_val[c];
+  }
+
+  if(d->engine != 0)
+  {
+    const float peak = fmaxf(print_val[0], fmaxf(print_val[1], print_val[2]));
+    float norm_scale = 1.0f;
+    if(peak > sc)
     {
-      // Compress highlights. from https://lists.gnu.org/archive/html/openexr-devel/2005-03/msg00009.html
-      pix_out[c] = (print_gamma[c] > soft_clip[c])
-        ? soft_clip[c] + (1.0f - e_to_gamma[c]) * soft_clip_comp[c]
-        : print_gamma[c];
+      const float peak_c = sc + (1.0f - expf(-(peak - sc) / scc)) * scc;
+      norm_scale = peak_c / fmaxf(peak, 1e-6f);
     }
+    for(int c = 0; c < 3; c++)
+      pix_out[c] = 0.65f * (print_val[c] * norm_scale) + 0.35f * comp_ch[c];
+  }
+  else
+  {
+    for(int c = 0; c < 3; c++)
+      pix_out[c] = comp_ch[c];
+  }
+
+  /* C^2-smooth Hermite highlight clean-white roll-off (decoupled from 0.92 soft_clip in Cineon) */
+  if(d->highlight_desat > 0.0f)
+  {
+    const float Y = 0.2126f * pix_out[0] + 0.7152f * pix_out[1] + 0.0722f * pix_out[2];
+    const float hi_start = (d->engine != 0) ? 0.45f : (0.62f * sc);
+    if(Y > hi_start)
+    {
+      const float hi_end = (d->engine != 0) ? 0.93f : (sc + 0.72f * scc);
+      const float hi_span = fmaxf(hi_end - hi_start, 1e-4f);
+      const float uh = CLAMP((Y - hi_start) / hi_span, 0.0f, 1.0f);
+      const float t = uh * uh * (3.0f - 2.0f * uh) * d->highlight_desat;
+      const float omt = 1.0f - t;
+      pix_out[0] = omt * pix_out[0] + t * Y;
+      pix_out[1] = omt * pix_out[1] + t * Y;
+      pix_out[2] = omt * pix_out[2] + t * Y;
+    }
+  }
+
+  if(d->is_color == 0)
+  {
+    pix_out[1] = pix_out[0];
+    pix_out[2] = pix_out[0];
+  }
+  pix_out[3] = pix_in[3];
 }
 
-/* Compute dust- and border-immune percentile min/max inside the active picker box
-   on the preview pipe (ignoring opaque dust/holder edges <= DT_NEGADOCTOR_HIST_MIN
-   and extreme 0.5% pure-white/black outlier pixels). */
 static void _negadoctor_sample_robust_picker(dt_iop_module_t *const self,
                                              dt_dev_pixelpipe_iop_t *const piece,
                                              const float *const in,
@@ -361,6 +661,7 @@ static void _negadoctor_sample_robust_picker(dt_iop_module_t *const self,
                          PIXELPIPE_PICKER_INPUT, box))
   {
     g->has_robust_stats = FALSE;
+    g->has_robust_hi_density = FALSE;
     return;
   }
 
@@ -371,6 +672,7 @@ static void _negadoctor_sample_robust_picker(dt_iop_module_t *const self,
   if(x1 <= x0 || y1 <= y0)
   {
     g->has_robust_stats = FALSE;
+    g->has_robust_hi_density = FALSE;
     return;
   }
 
@@ -378,6 +680,7 @@ static void _negadoctor_sample_robust_picker(dt_iop_module_t *const self,
   if(!hist)
   {
     g->has_robust_stats = FALSE;
+    g->has_robust_hi_density = FALSE;
     return;
   }
 
@@ -407,6 +710,8 @@ static void _negadoctor_sample_robust_picker(dt_iop_module_t *const self,
 
   gboolean ok = TRUE;
   const float bin_step = (log_max - log_min) / (float)(DT_NEGADOCTOR_HIST_BINS - 1);
+  float hi_zone_trans[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+  float lo_zone_trans[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
   for(int c = 0; c < 3; c++)
   {
     if(valid_count[c] == 0)
@@ -414,14 +719,20 @@ static void _negadoctor_sample_robust_picker(dt_iop_module_t *const self,
       ok = FALSE;
       break;
     }
-    const size_t target_low  = (size_t)((double)valid_count[c] * DT_NEGADOCTOR_LOW_PCT);
-    const size_t target_high = (size_t)((double)valid_count[c] * DT_NEGADOCTOR_HIGH_PCT);
+    const size_t target_low     = (size_t)((double)valid_count[c] * DT_NEGADOCTOR_LOW_PCT);
+    const size_t target_hi_zone = (size_t)((double)valid_count[c] * 0.16);
+    const size_t target_lo_zone = (size_t)((double)valid_count[c] * 0.78);
+    const size_t target_high    = (size_t)((double)valid_count[c] * DT_NEGADOCTOR_HIGH_PCT);
     const uint32_t *ch = hist + c * DT_NEGADOCTOR_HIST_BINS;
 
     size_t acc = 0;
     int low_bin = 0;
+    int hi_zone_bin = 0;
+    int lo_zone_bin = DT_NEGADOCTOR_HIST_BINS - 1;
     int high_bin = DT_NEGADOCTOR_HIST_BINS - 1;
     gboolean found_low = FALSE;
+    gboolean found_hi_zone = FALSE;
+    gboolean found_lo_zone = FALSE;
     for(int b = 0; b < DT_NEGADOCTOR_HIST_BINS; b++)
     {
       acc += ch[b];
@@ -430,6 +741,16 @@ static void _negadoctor_sample_robust_picker(dt_iop_module_t *const self,
         low_bin = b;
         found_low = TRUE;
       }
+      if(!found_hi_zone && acc > target_hi_zone)
+      {
+        hi_zone_bin = b;
+        found_hi_zone = TRUE;
+      }
+      if(!found_lo_zone && acc > target_lo_zone)
+      {
+        lo_zone_bin = b;
+        found_lo_zone = TRUE;
+      }
       if(acc > target_high)
       {
         high_bin = b;
@@ -437,11 +758,100 @@ static void _negadoctor_sample_robust_picker(dt_iop_module_t *const self,
       }
     }
     g->robust_min[c] = powf(10.0f, log_min + (float)low_bin * bin_step);
+    hi_zone_trans[c] = powf(10.0f, log_min + (float)hi_zone_bin * bin_step);
+    lo_zone_trans[c] = powf(10.0f, log_min + (float)lo_zone_bin * bin_step);
     g->robust_max[c] = powf(10.0f, log_min + (float)high_bin * bin_step);
   }
   g->robust_min[3] = 0.0f;
   g->robust_max[3] = 1.0f;
   g->has_robust_stats = ok;
+  g->has_robust_hi_density = FALSE;
+  g->has_robust_lo_density = FALSE;
+
+  /* Sample actual HIGHLIGHT pixels (top 16% optical density) AND SHADOW pixels (bottom 22%
+     exposed shadow density above unexposed rebate) so full-frame WB_high / WB_low picking
+     measures real highlights and shadows instead of whole-image scene average. */
+  if(ok && self->params)
+  {
+    const dt_iop_negadoctor_params_t *const p = (const dt_iop_negadoctor_params_t *)self->params;
+    dt_aligned_pixel_t cd_hi_top = { 0 };
+    dt_aligned_pixel_t cd_hi_lo  = { 0 };
+    dt_aligned_pixel_t cd_sh_hi  = { 0 };
+    dt_aligned_pixel_t cd_sh_lo  = { 0 };
+    _negadoctor_compute_density(p, g->robust_min, cd_hi_top);
+    _negadoctor_compute_density(p, hi_zone_trans, cd_hi_lo);
+    _negadoctor_compute_density(p, lo_zone_trans, cd_sh_hi);
+    _negadoctor_compute_density(p, g->robust_max, cd_sh_lo);
+    const float m_top = (cd_hi_top[0] + cd_hi_top[1] + cd_hi_top[2]) * (1.0f / 3.0f);
+    const float m_lo  = fmaxf(0.05f, (cd_hi_lo[0] + cd_hi_lo[1] + cd_hi_lo[2]) * (1.0f / 3.0f) - 0.02f);
+    const float m_hi  = m_top + 0.02f;
+
+    const float s_lo = fmaxf(0.015f, (cd_sh_lo[0] + cd_sh_lo[1] + cd_sh_lo[2]) * (1.0f / 3.0f) + 0.008f);
+    const float s_hi = fmaxf(s_lo + 0.06f, (cd_sh_hi[0] + cd_sh_hi[1] + cd_sh_hi[2]) * (1.0f / 3.0f) + 0.02f);
+
+    const int step_x = MAX(1, (x1 - x0) / 320);
+    const int step_y = MAX(1, (y1 - y0) / 320);
+    double wsum_hi[3] = { 0.0, 0.0, 0.0 };
+    double tw_hi = 0.0;
+    double wsum_lo[3] = { 0.0, 0.0, 0.0 };
+    double tw_lo = 0.0;
+
+    for(int y = y0; y < y1; y += step_y)
+    {
+      const float *row_base = in + (size_t)y * roi_in->width * 4;
+      for(int x = x0; x < x1; x += step_x)
+      {
+        const float *px = row_base + (size_t)x * 4;
+        if(!(px[0] > DT_NEGADOCTOR_HIST_MIN) || !(px[1] > DT_NEGADOCTOR_HIST_MIN) || !(px[2] > DT_NEGADOCTOR_HIST_MIN)
+           || px[0] >= 0.94f || px[1] >= 0.94f || px[2] >= 0.94f)
+          continue;
+
+        dt_aligned_pixel_t cd = { 0 };
+        _negadoctor_compute_density(p, px, cd);
+        const float m = (cd[0] + cd[1] + cd[2]) * (1.0f / 3.0f);
+        const float cmax = fmaxf(cd[0], fmaxf(cd[1], cd[2]));
+        const float cmin = fminf(cd[0], fminf(cd[1], cd[2]));
+
+        if(m >= m_lo && m <= m_hi)
+        {
+          const float rel_ch = (cmax - cmin) / fmaxf(m, 0.15f);
+          const float q = rel_ch / 0.22f;
+          const double w = 1.0 / (1.0 + (double)(q * q));
+          wsum_hi[0] += w * (double)cd[0];
+          wsum_hi[1] += w * (double)cd[1];
+          wsum_hi[2] += w * (double)cd[2];
+          tw_hi += w;
+        }
+        if(m >= s_lo && m <= s_hi)
+        {
+          const float rel_ch = (cmax - cmin) / fmaxf(m, 0.08f);
+          const float q = rel_ch / 0.30f;
+          const double w = 1.0 / (1.0 + (double)(q * q));
+          wsum_lo[0] += w * (double)cd[0];
+          wsum_lo[1] += w * (double)cd[1];
+          wsum_lo[2] += w * (double)cd[2];
+          tw_lo += w;
+        }
+      }
+    }
+
+    if(tw_hi > 1e-6)
+    {
+      g->robust_hi_density[0] = (float)(wsum_hi[0] / tw_hi);
+      g->robust_hi_density[1] = (float)(wsum_hi[1] / tw_hi);
+      g->robust_hi_density[2] = (float)(wsum_hi[2] / tw_hi);
+      g->robust_hi_density[3] = 0.0f;
+      g->has_robust_hi_density = TRUE;
+    }
+    if(tw_lo > 1e-6)
+    {
+      g->robust_lo_density[0] = (float)(wsum_lo[0] / tw_lo);
+      g->robust_lo_density[1] = (float)(wsum_lo[1] / tw_lo);
+      g->robust_lo_density[2] = (float)(wsum_lo[2] / tw_lo);
+      g->robust_lo_density[3] = 0.0f;
+      g->has_robust_lo_density = TRUE;
+    }
+  }
 
   free(hist);
 }
@@ -458,30 +868,12 @@ void process(dt_iop_module_t *const self, dt_dev_pixelpipe_iop_t *const piece,
 
   _negadoctor_sample_robust_picker(self, piece, in, roi_in);
 
-  dt_aligned_pixel_t gamma;
-  dt_aligned_pixel_t black;
-  dt_aligned_pixel_t exposure;
-  dt_aligned_pixel_t soft_clip;
-  dt_aligned_pixel_t soft_clip_comp;
-  for_each_channel(c)
-  {
-    gamma[c] = d->gamma;
-    black[c] = d->black;
-    exposure[c] = d->exposure;
-    soft_clip[c] = d->soft_clip;
-    soft_clip_comp[c] = d->soft_clip_comp;
-  }
-  // Unpack vectors one by one with extra pragmas to be sure the compiler understands they can be vectorized
-  const float *const restrict Dmin = DT_IS_ALIGNED_PIXEL(d->Dmin);
-  const float *const restrict wb_high = DT_IS_ALIGNED_PIXEL(d->wb_high);
-  const float *const restrict offset = DT_IS_ALIGNED_PIXEL(d->offset);
-
   DT_OMP_FOR()
   for(size_t k = 0; k < (size_t)roi_out->height * roi_out->width * 4; k += 4)
   {
     const float *const restrict pix_in = in + k;
     float *const restrict pix_out = out + k;
-    _process_pixel(pix_in, pix_out, Dmin, wb_high, offset, black, exposure, gamma, soft_clip, soft_clip_comp);
+    _process_pixel(pix_in, pix_out, d);
   }
 }
 
@@ -496,10 +888,16 @@ int process_cl(dt_iop_module_t *const self, dt_dev_pixelpipe_iop_t *const piece,
   const int devid = piece->pipe->devid;
   const int width = roi_in->width;
   const int height = roi_in->height;
+  const float zero_f = 0.0f;
 
   return dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_negadoctor, width, height,
-    CLARG(dev_in), CLARG(dev_out), CLARG(width), CLARG(height), CLARG(d->Dmin), CLARG(d->wb_high),
-    CLARG(d->offset), CLARG(d->exposure), CLARG(d->black), CLARG(d->gamma), CLARG(d->soft_clip), CLARG(d->soft_clip_comp));
+    CLARG(dev_in), CLARG(dev_out), CLARG(width), CLARG(height),
+    CLARG(d->Dmin), CLARG(d->wb_high), CLARG(d->offset),
+    CLARG(d->mat_r0), CLARG(d->mat_r1), CLARG(d->mat_r2),
+    CLARG(d->exposure), CLARG(d->black), CLARG(d->gamma),
+    CLARG(d->soft_clip), CLARG(d->soft_clip_comp),
+    CLARG(d->red_tail_eps), CLARG(zero_f),
+    CLARG(d->highlight_desat), CLARG(d->engine), CLARG(d->is_color));
 }
 #endif
 
@@ -513,17 +911,25 @@ static dt_gpu_status_t _negadoctor_gpu_tile(dt_gpu_ctx_t *ctx,
   (void)rect;
   const dt_iop_negadoctor_data_t *const d = (const dt_iop_negadoctor_data_t *)user_data;
   dt_gpu_negadoctor_params_t p = { 0 };
+  p.engine = d->engine;
+  p.is_color = d->is_color;
   for(int k = 0; k < 4; k++)
   {
     p.Dmin[k] = d->Dmin[k];
     p.wb_high[k] = d->wb_high[k];
     p.offset[k] = d->offset[k];
+    p.mat_r0[k] = d->mat_r0[k];
+    p.mat_r1[k] = d->mat_r1[k];
+    p.mat_r2[k] = d->mat_r2[k];
   }
   p.exposure = d->exposure;
   p.black = d->black;
   p.gamma = d->gamma;
   p.soft_clip = d->soft_clip;
   p.soft_clip_comp = d->soft_clip_comp;
+  p.red_tail_eps = d->red_tail_eps;
+  p._reserved0 = 0.0f;
+  p.highlight_desat = d->highlight_desat;
   return dt_gpu_op_negadoctor(ctx, tile_in, tile_out, &p);
 }
 
@@ -559,40 +965,121 @@ void init(dt_iop_module_t *self)
   d->Dmin[0] = 1.00f;
   d->Dmin[1] = 0.45f;
   d->Dmin[2] = 0.25f;
-  d->Dmin[3] = 1.00f; // keep parameter validation with -d common happy
+  d->Dmin[3] = 1.00f;
 }
 
 void init_presets(dt_iop_module_so_t *self)
 {
-  dt_iop_negadoctor_params_t tmp = (dt_iop_negadoctor_params_t){ .film_stock = DT_FILMSTOCK_COLOR,
-                                                                 .Dmin = { 1.13f, 0.49f, 0.27f, 0.0f},
-                                                                 .wb_high = { 1.0f, 1.0f, 1.0f, 0.0f },
-                                                                 .wb_low = { 1.0f, 1.0f, 1.0f, 0.0f },
-                                                                 .D_max = 1.6f,
-                                                                 .offset = -0.05f,
-                                                                 .gamma = 4.0f,
-                                                                 .soft_clip = 0.75f,
-                                                                 .exposure = 0.9245f,
-                                                                 .black = 0.0755f };
+  /* 1. Default Cineon + Epson universal color negative (direct Contrast + Exposure) */
+  dt_iop_negadoctor_params_t cineon_color = (dt_iop_negadoctor_params_t){
+    .film_stock = DT_FILMSTOCK_COLOR,
+    .Dmin = { 0.42f, 0.20f, 0.11f, 1.0f },
+    .wb_high = { 1.0f, 1.0f, 1.0f, 1.0f },
+    .wb_low = { 1.0f, 1.0f, 1.0f, 1.0f },
+    .D_max = 1.45f,
+    .offset = 0.0f,
+    .black = 0.0f,
+    .gamma = 4.0f,
+    .soft_clip = 0.75f,
+    .exposure = 1.0f,
+    .engine = DT_NEGADOCTOR_ENGINE_CINEON,
+    .crosstalk = 1.0f,
+    .highlight_desat = 0.50f
+  };
+  dt_gui_presets_add_generic(_("color film (Cineon + Epson)"), self->op,
+                             self->version(), &cineon_color, sizeof(cineon_color), TRUE, DEVELOP_BLEND_CS_RGB_DISPLAY);
 
+  /* 2. Kodak consumer & pro C-41 (Gold 200 / UltraMax 400 / Portra 160/400/800) */
+  dt_iop_negadoctor_params_t kodak_c41 = cineon_color;
+  kodak_c41.Dmin[0] = 0.38f;
+  kodak_c41.Dmin[1] = 0.17f;
+  kodak_c41.Dmin[2] = 0.09f;
+  kodak_c41.crosstalk = 1.00f;
+  kodak_c41.gamma = 4.0f;
+  dt_gui_presets_add_generic(_("Kodak C-41 (Gold / UltraMax / Portra · Cineon)"), self->op,
+                             self->version(), &kodak_c41, sizeof(kodak_c41), TRUE, DEVELOP_BLEND_CS_RGB_DISPLAY);
 
-  dt_gui_presets_add_generic(_("color film"), self->op,
-                             self->version(), &tmp, sizeof(tmp), TRUE, DEVELOP_BLEND_CS_RGB_DISPLAY);
+  /* 3. Kodak Vision3 ECN-2 motion-picture negative (5201 / 5203 / 5207 / 5219) */
+  dt_iop_negadoctor_params_t kodak_ecn2 = cineon_color;
+  kodak_ecn2.Dmin[0] = 0.44f;
+  kodak_ecn2.Dmin[1] = 0.22f;
+  kodak_ecn2.Dmin[2] = 0.12f;
+  kodak_ecn2.D_max = 1.25f;
+  kodak_ecn2.crosstalk = 1.05f;
+  kodak_ecn2.gamma = 3.90f;
+  dt_gui_presets_add_generic(_("Kodak Vision3 ECN-2 (5203 / 5207 / 5219 · Cineon)"), self->op,
+                             self->version(), &kodak_ecn2, sizeof(kodak_ecn2), TRUE, DEVELOP_BLEND_CS_RGB_DISPLAY);
 
-  dt_iop_negadoctor_params_t tmq = (dt_iop_negadoctor_params_t){ .film_stock = DT_FILMSTOCK_NB,
-                                                                 .Dmin = { 1.0f, 1.0f, 1.0f, 0.0f},
-                                                                 .wb_high = { 1.0f, 1.0f, 1.0f, 0.0f },
-                                                                 .wb_low = { 1.0f, 1.0f, 1.0f, 0.0f },
-                                                                 .D_max = 2.2f,
-                                                                 .offset = -0.05f,
-                                                                 .gamma = 5.0f,
-                                                                 .soft_clip = 0.75f,
-                                                                 .exposure = 1.f,
-                                                                 .black = 0.0755f };
+  /* 4. Fujifilm consumer & pro C-41 (Pro 160NS / C200 / Superia / 400) */
+  dt_iop_negadoctor_params_t fuji_c41 = cineon_color;
+  fuji_c41.Dmin[0] = 0.28f;
+  fuji_c41.Dmin[1] = 0.11f;
+  fuji_c41.Dmin[2] = 0.08f;
+  fuji_c41.crosstalk = 1.05f;
+  fuji_c41.gamma = 4.05f;
+  fuji_c41.highlight_desat = 0.55f;
+  dt_gui_presets_add_generic(_("Fujifilm C-41 (Pro 160NS / C200 / 400 · Cineon)"), self->op,
+                             self->version(), &fuji_c41, sizeof(fuji_c41), TRUE, DEVELOP_BLEND_CS_RGB_DISPLAY);
 
+  /* 5. Fujifilm Eterna ECN-2 motion-picture negative (8592 / 8573) */
+  dt_iop_negadoctor_params_t fuji_ecn2 = cineon_color;
+  fuji_ecn2.Dmin[0] = 0.30f;
+  fuji_ecn2.Dmin[1] = 0.15f;
+  fuji_ecn2.Dmin[2] = 0.06f;
+  fuji_ecn2.D_max = 1.20f;
+  fuji_ecn2.crosstalk = 1.00f;
+  fuji_ecn2.gamma = 3.90f;
+  dt_gui_presets_add_generic(_("Fujifilm Eterna ECN-2 (8592 · Cineon)"), self->op,
+                             self->version(), &fuji_ecn2, sizeof(fuji_ecn2), TRUE, DEVELOP_BLEND_CS_RGB_DISPLAY);
 
+  /* 6. Domestic / light-mask C-41 (Lucky C200 / C400) */
+  dt_iop_negadoctor_params_t lucky_c41 = cineon_color;
+  lucky_c41.Dmin[0] = 0.51f;
+  lucky_c41.Dmin[1] = 0.24f;
+  lucky_c41.Dmin[2] = 0.16f;
+  lucky_c41.crosstalk = 0.90f;
+  lucky_c41.gamma = 4.05f;
+  lucky_c41.highlight_desat = 0.45f;
+  dt_gui_presets_add_generic(_("light-mask C-41 (Lucky 200 / 400 · Cineon)"), self->op,
+                             self->version(), &lucky_c41, sizeof(lucky_c41), TRUE, DEVELOP_BLEND_CS_RGB_DISPLAY);
+
+  /* 7. Legacy classic paper simulation preset */
+  dt_iop_negadoctor_params_t classic_color = (dt_iop_negadoctor_params_t){
+    .film_stock = DT_FILMSTOCK_COLOR,
+    .Dmin = { 1.13f, 0.49f, 0.27f, 1.0f },
+    .wb_high = { 1.0f, 1.0f, 1.0f, 1.0f },
+    .wb_low = { 1.0f, 1.0f, 1.0f, 1.0f },
+    .D_max = 1.6f,
+    .offset = -0.05f,
+    .black = 0.0755f,
+    .gamma = 4.0f,
+    .soft_clip = 0.75f,
+    .exposure = 0.9245f,
+    .engine = DT_NEGADOCTOR_ENGINE_CLASSIC,
+    .crosstalk = 0.0f,
+    .highlight_desat = 0.0f
+  };
+  dt_gui_presets_add_generic(_("color film (classic)"), self->op,
+                             self->version(), &classic_color, sizeof(classic_color), TRUE, DEVELOP_BLEND_CS_RGB_DISPLAY);
+
+  /* 8. Black and white negative film */
+  dt_iop_negadoctor_params_t bw_film = (dt_iop_negadoctor_params_t){
+    .film_stock = DT_FILMSTOCK_NB,
+    .Dmin = { 1.0f, 1.0f, 1.0f, 1.0f },
+    .wb_high = { 1.0f, 1.0f, 1.0f, 1.0f },
+    .wb_low = { 1.0f, 1.0f, 1.0f, 1.0f },
+    .D_max = 2.2f,
+    .offset = -0.05f,
+    .black = 0.0755f,
+    .gamma = 5.0f,
+    .soft_clip = 0.75f,
+    .exposure = 1.0f,
+    .engine = DT_NEGADOCTOR_ENGINE_CLASSIC,
+    .crosstalk = 0.0f,
+    .highlight_desat = 0.0f
+  };
   dt_gui_presets_add_generic(_("black and white film"), self->op,
-                             self->version(), &tmq, sizeof(tmq), TRUE, DEVELOP_BLEND_CS_RGB_DISPLAY);
+                             self->version(), &bw_film, sizeof(bw_film), TRUE, DEVELOP_BLEND_CS_RGB_DISPLAY);
 }
 
 void init_global(dt_iop_module_so_t *self)
@@ -628,8 +1115,112 @@ void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelp
 
 static void setup_color_variables(dt_iop_negadoctor_gui_data_t *const g, const gint state)
 {
+  /* If hiding the "corrections" tab while it is currently active, switch back to tab 0 ("film properties") first */
+  if(!state && g->notebook && gtk_notebook_get_current_page(g->notebook) == 1)
+    gtk_notebook_set_current_page(g->notebook, 0);
+
+  if(g->page_corrections)
+    gtk_widget_set_visible(g->page_corrections, state);
+
   gtk_widget_set_visible(g->Dmin_G, state);
   gtk_widget_set_visible(g->Dmin_B, state);
+  gtk_widget_set_visible(g->crosstalk_section, state);
+  gtk_widget_set_visible(g->crosstalk, state);
+  gtk_widget_set_visible(g->highlight_desat, state);
+}
+
+
+static void _update_print_tab_labels(dt_iop_module_t *const self)
+{
+  dt_iop_negadoctor_gui_data_t *const g = self->gui_data;
+  const dt_iop_negadoctor_params_t *const p = self->params;
+  if(!g) return;
+
+  DT_ENTER_GUI_UPDATE();
+  if(p->engine != DT_NEGADOCTOR_ENGINE_CLASSIC)
+  {
+    if(g->notebook && g->page_print)
+    {
+      GtkWidget *tab_lbl = gtk_notebook_get_tab_label(g->notebook, g->page_print);
+      if(GTK_IS_LABEL(tab_lbl)) gtk_label_set_text(GTK_LABEL(tab_lbl), _("tone grading"));
+    }
+    if(GTK_IS_LABEL(g->print_section_paper))
+      gtk_label_set_text(GTK_LABEL(g->print_section_paper), C_("section", "basic tone"));
+    if(g->print_section_printer)
+      gtk_widget_set_visible(g->print_section_printer, FALSE);
+    if(g->soft_clip)
+      gtk_widget_set_visible(g->soft_clip, FALSE);
+
+    /* Display Exposure -> Contrast (0-centered stops) -> Shadows & Black (0-centered %) */
+    if(g->page_print)
+    {
+      gtk_box_reorder_child(GTK_BOX(g->page_print), g->print_section_paper, 0);
+      gtk_box_reorder_child(GTK_BOX(g->page_print), g->exposure, 1);
+      gtk_box_reorder_child(GTK_BOX(g->page_print), g->gamma, 2);
+      gtk_box_reorder_child(GTK_BOX(g->page_print), g->black, 3);
+    }
+
+    dt_bauhaus_widget_set_label(g->exposure, NULL, N_("overall exposure"));
+    gtk_widget_set_tooltip_text(g->exposure,
+                                _("adjust overall image brightness in EV stops around 0.00 EV."));
+
+    dt_bauhaus_widget_set_label(g->gamma, NULL, N_("print contrast"));
+    dt_bauhaus_slider_set_offset(g->gamma, -4.0f);
+    dt_bauhaus_slider_set_soft_range(g->gamma, 1.0f, 7.0f);
+    dt_bauhaus_slider_set_format(g->gamma, _(" stops"));
+    dt_bauhaus_slider_set_digits(g->gamma, 2);
+    gtk_widget_set_tooltip_text(g->gamma,
+                                _("adjust midtone contrast around 0.00 stops (+ increases punch, - softens contrast)."));
+
+    dt_bauhaus_widget_set_label(g->black, NULL, N_("shadow & black offset"));
+    dt_bauhaus_slider_set_digits(g->black, 1);
+    gtk_widget_set_tooltip_text(g->black,
+                                _("negative values deepen blacks and remove shadow haze;\n"
+                                  "positive values lift dark shadow detail while keeping film borders pure black."));
+  }
+  else
+  {
+    if(g->notebook && g->page_print)
+    {
+      GtkWidget *tab_lbl = gtk_notebook_get_tab_label(g->notebook, g->page_print);
+      if(GTK_IS_LABEL(tab_lbl)) gtk_label_set_text(GTK_LABEL(tab_lbl), _("print properties"));
+    }
+    if(GTK_IS_LABEL(g->print_section_paper))
+      gtk_label_set_text(GTK_LABEL(g->print_section_paper), C_("section", "virtual paper properties"));
+    if(g->print_section_printer)
+      gtk_widget_set_visible(g->print_section_printer, TRUE);
+    if(g->soft_clip)
+      gtk_widget_set_visible(g->soft_clip, TRUE);
+
+    if(g->page_print)
+    {
+      gtk_box_reorder_child(GTK_BOX(g->page_print), g->print_section_paper, 0);
+      gtk_box_reorder_child(GTK_BOX(g->page_print), g->black, 1);
+      gtk_box_reorder_child(GTK_BOX(g->page_print), g->gamma, 2);
+      gtk_box_reorder_child(GTK_BOX(g->page_print), g->soft_clip, 3);
+      gtk_box_reorder_child(GTK_BOX(g->page_print), g->print_section_printer, 4);
+      gtk_box_reorder_child(GTK_BOX(g->page_print), g->exposure, 5);
+    }
+
+    dt_bauhaus_widget_set_label(g->black, NULL, N_("paper black (density correction)"));
+    dt_bauhaus_slider_set_digits(g->black, 2);
+    gtk_widget_set_tooltip_text(g->black, _("correct the density of black after the inversion,\n"
+                                            "to adjust the global contrast while avoiding clipping shadows."));
+
+    dt_bauhaus_widget_set_label(g->gamma, NULL, N_("paper grade (gamma)"));
+    dt_bauhaus_slider_set_offset(g->gamma, 0.0f);
+    dt_bauhaus_slider_set_soft_range(g->gamma, 1.0f, 8.0f);
+    dt_bauhaus_slider_set_format(g->gamma, "");
+    dt_bauhaus_slider_set_digits(g->gamma, 2);
+    gtk_widget_set_tooltip_text(g->gamma, _("select the grade of the virtual paper, which is actually\n"
+                                            "equivalent to applying a gamma. it compensates the film D max\n"
+                                            "and recovers the contrast. use a high grade for high D max."));
+
+    dt_bauhaus_widget_set_label(g->exposure, NULL, N_("print exposure adjustment"));
+    gtk_widget_set_tooltip_text(g->exposure, _("correct the printing exposure after inversion to adjust\n"
+                                               "the global contrast and avoid clipping highlights."));
+  }
+  DT_LEAVE_GUI_UPDATE();
 }
 
 
@@ -640,19 +1231,16 @@ static void toggle_stock_controls(dt_iop_module_t *const self)
 
   if(p->film_stock == DT_FILMSTOCK_NB)
   {
-    // Hide color controls
     setup_color_variables(g, FALSE);
     dt_bauhaus_widget_set_label(g->Dmin_R, NULL, N_("D min"));
   }
   else if(p->film_stock == DT_FILMSTOCK_COLOR)
   {
-    // Show color controls
     setup_color_variables(g, TRUE);
     dt_bauhaus_widget_set_label(g->Dmin_R, NULL, N_("D min red component"));
   }
   else
   {
-    // We shouldn't be there
     dt_print(DT_DEBUG_ALWAYS, "negadoctor film stock: undefined behavior");
   }
 }
@@ -688,12 +1276,22 @@ static void Dmin_picker_callback(GtkColorButton *widget, dt_iop_module_t *self)
 
   dt_iop_color_picker_reset(self, TRUE);
   g->has_robust_stats = FALSE;
+  g->has_robust_hi_density = FALSE;
+  g->has_robust_lo_density = FALSE;
 
   GdkRGBA c;
   gtk_color_chooser_get_rgba(GTK_COLOR_CHOOSER(widget), &c);
-  p->Dmin[0] = c.red;
-  p->Dmin[1] = c.green;
-  p->Dmin[2] = c.blue;
+  if(p->film_stock == DT_FILMSTOCK_NB)
+  {
+    const float Y = 0.2126f * c.red + 0.7152f * c.green + 0.0722f * c.blue;
+    p->Dmin[0] = p->Dmin[1] = p->Dmin[2] = Y;
+  }
+  else
+  {
+    p->Dmin[0] = c.red;
+    p->Dmin[1] = c.green;
+    p->Dmin[2] = c.blue;
+  }
 
   DT_ENTER_GUI_UPDATE();
   dt_bauhaus_slider_set(g->Dmin_R, p->Dmin[0]);
@@ -704,6 +1302,8 @@ static void Dmin_picker_callback(GtkColorButton *widget, dt_iop_module_t *self)
   Dmin_picker_update(self);
   dt_iop_color_picker_reset(self, TRUE);
   g->has_robust_stats = FALSE;
+  g->has_robust_hi_density = FALSE;
+  g->has_robust_lo_density = FALSE;
   dt_dev_add_history_item(darktable.develop, self, TRUE);
 }
 
@@ -735,6 +1335,8 @@ static void WB_low_picker_callback(GtkColorButton *widget, dt_iop_module_t *self
 
   dt_iop_color_picker_reset(self, TRUE);
   g->has_robust_stats = FALSE;
+  g->has_robust_hi_density = FALSE;
+  g->has_robust_lo_density = FALSE;
 
   GdkRGBA c;
   gtk_color_chooser_get_rgba(GTK_COLOR_CHOOSER(widget), &c);
@@ -754,6 +1356,8 @@ static void WB_low_picker_callback(GtkColorButton *widget, dt_iop_module_t *self
   WB_low_picker_update(self);
   dt_iop_color_picker_reset(self, TRUE);
   g->has_robust_stats = FALSE;
+  g->has_robust_hi_density = FALSE;
+  g->has_robust_lo_density = FALSE;
   dt_dev_add_history_item(darktable.develop, self, TRUE);
 }
 
@@ -786,6 +1390,8 @@ static void WB_high_picker_callback(GtkColorButton *widget, dt_iop_module_t *sel
 
   dt_iop_color_picker_reset(self, TRUE);
   g->has_robust_stats = FALSE;
+  g->has_robust_hi_density = FALSE;
+  g->has_robust_lo_density = FALSE;
 
   GdkRGBA c;
   gtk_color_chooser_get_rgba(GTK_COLOR_CHOOSER(widget), &c);
@@ -804,23 +1410,37 @@ static void WB_high_picker_callback(GtkColorButton *widget, dt_iop_module_t *sel
   WB_high_picker_update(self);
   dt_iop_color_picker_reset(self, TRUE);
   g->has_robust_stats = FALSE;
+  g->has_robust_hi_density = FALSE;
+  g->has_robust_lo_density = FALSE;
   dt_dev_add_history_item(darktable.develop, self, TRUE);
 }
 
 
 /* Color pickers auto-tuners */
 
-// measure Dmin from the film edges first
 static void apply_auto_Dmin(dt_iop_module_t *self)
 {
   DT_GUARD_GUI_UPDATE();
   dt_iop_negadoctor_gui_data_t *g = self->gui_data;
   dt_iop_negadoctor_params_t *p = self->params;
 
-  /* Apply a gentle black-toe clip (~6%, preserving exact RGB orange-mask ratios)
-     so sampling the unexposed film base yields clean, natural blacks instead of milky shadows. */
-  for(int k = 0; k < 3; k++)
-    p->Dmin[k] = CLAMP(self->picked_color[k] * DT_NEGADOCTOR_DMIN_CLIP_FACTOR, 0.00001f, 1.5f);
+  const float clip = (p->engine != DT_NEGADOCTOR_ENGINE_CLASSIC)
+                       ? DT_NEGADOCTOR_DMIN_CLIP_CINEON
+                       : DT_NEGADOCTOR_DMIN_CLIP_CLASSIC;
+
+  if(p->film_stock == DT_FILMSTOCK_NB)
+  {
+    const float Y = 0.2126f * self->picked_color[0]
+                  + 0.7152f * self->picked_color[1]
+                  + 0.0722f * self->picked_color[2];
+    const float dm = CLAMP(Y * clip, 0.00001f, 1.5f);
+    p->Dmin[0] = p->Dmin[1] = p->Dmin[2] = dm;
+  }
+  else
+  {
+    for(int k = 0; k < 3; k++)
+      p->Dmin[k] = CLAMP(self->picked_color[k] * clip, 0.00001f, 1.5f);
+  }
   p->Dmin[3] = self->picked_color[3];
 
   DT_ENTER_GUI_UPDATE();
@@ -834,21 +1454,32 @@ static void apply_auto_Dmin(dt_iop_module_t *self)
   dt_dev_add_history_item(darktable.develop, self, TRUE);
 }
 
-// from Dmin, find out the range of density values of the film and compute Dmax
 static void apply_auto_Dmax(dt_iop_module_t *self)
 {
   DT_GUARD_GUI_UPDATE();
   dt_iop_negadoctor_gui_data_t *g = self->gui_data;
   dt_iop_negadoctor_params_t *p = self->params;
 
-  dt_aligned_pixel_t RGB;
-  for(int c = 0; c < 3; c++)
+  const float *min_src = g->has_robust_stats ? g->robust_min : self->picked_color_min;
+  dt_aligned_pixel_t RGB = { 0 };
+  _negadoctor_compute_density(p, min_src, RGB);
+
+  if(p->engine != DT_NEGADOCTOR_ENGINE_CLASSIC)
   {
-    const float min_val = g->has_robust_stats ? g->robust_min[c] : self->picked_color_min[c];
-    RGB[c] = log10f(p->Dmin[c] / fmaxf(min_val, THRESHOLD));
+    /* Preserve ~8.7% optical density headroom (mapping 99.5th-percentile peak density to
+       u_target = 0.92 -> L0 ~= 0.87 linear, avoiding both u=1.00 overexposure and u=0.84
+       underexposure), while staying idempotent across wb_high gains and negative offsets. */
+    const float eff_off = _negadoctor_eff_offset(p->offset);
+    for(int c = 0; c < 3; c++)
+    {
+      const float wbh = (p->film_stock == DT_FILMSTOCK_NB) ? 1.0f : p->wb_high[c];
+      const float wbl = (p->film_stock == DT_FILMSTOCK_NB) ? 1.0f : p->wb_low[c];
+      const float off_term = wbh * (p->offset + eff_off * (wbl - 1.0f));
+      const float denom = CLAMP(0.92f + fminf(off_term, 0.0f), 0.55f, 1.0f);
+      RGB[c] = (wbh * RGB[c]) / denom;
+    }
   }
 
-  // Take the max(RGB) for safety. Big values unclip whites
   p->D_max = CLAMP(v_maxf(RGB), 0.1f, 6.0f);
 
   DT_ENTER_GUI_UPDATE();
@@ -859,21 +1490,17 @@ static void apply_auto_Dmax(dt_iop_module_t *self)
   dt_dev_add_history_item(darktable.develop, self, TRUE);
 }
 
-// from Dmax, compute the offset so the range of density is rescaled between [0; 1]
 static void apply_auto_offset(dt_iop_module_t *self)
 {
   DT_GUARD_GUI_UPDATE();
   dt_iop_negadoctor_gui_data_t *g = self->gui_data;
   dt_iop_negadoctor_params_t *p = self->params;
 
-  dt_aligned_pixel_t RGB;
-  for(int c = 0; c < 3; c++)
-  {
-    const float max_val = g->has_robust_stats ? g->robust_max[c] : self->picked_color_max[c];
-    RGB[c] = log10f(p->Dmin[c] / fmaxf(max_val, THRESHOLD)) / p->D_max;
-  }
+  const float *max_src = g->has_robust_stats ? g->robust_max : self->picked_color_max;
+  dt_aligned_pixel_t RGB = { 0 };
+  _negadoctor_compute_density(p, max_src, RGB);
+  for(int c = 0; c < 3; c++) RGB[c] /= p->D_max;
 
-  // Take the min(RGB) for safety. Negative values unclip blacks
   p->offset = CLAMP(v_minf(RGB), -1.0f, 1.0f);
 
   DT_ENTER_GUI_UPDATE();
@@ -884,21 +1511,52 @@ static void apply_auto_offset(dt_iop_module_t *self)
   dt_dev_add_history_item(darktable.develop, self, TRUE);
 }
 
-// from Dmax and offset, compute the white balance correction as multipliers of the offset
-// such that offset × wb[c] make black monochrome
 static void apply_auto_WB_low(dt_iop_module_t *self)
 {
   DT_GUARD_GUI_UPDATE();
   dt_iop_negadoctor_gui_data_t *g = self->gui_data;
   dt_iop_negadoctor_params_t *p = self->params;
 
-  dt_aligned_pixel_t RGB_min;
-  for(int c = 0; c < 3; c++)
-    RGB_min[c] = log10f(p->Dmin[c] / fmaxf(self->picked_color[c], THRESHOLD)) / p->D_max;
+  dt_aligned_pixel_t corr_d = { 0 };
+  if(g && g->has_robust_lo_density)
+  {
+    for(int c = 0; c < 4; c++) corr_d[c] = g->robust_lo_density[c];
+  }
+  else
+  {
+    _negadoctor_compute_density(p, self->picked_color, corr_d);
+  }
 
-  const float RGB_v_min = v_minf(RGB_min); // warning: can be negative
-  for(int c = 0; c < 3; c++) p->wb_low[c] =  RGB_v_min / RGB_min[c];
-  p->wb_low[3] = 1.0f;
+  if(p->engine != DT_NEGADOCTOR_ENGINE_CLASSIC)
+  {
+    /* Solve exact Cineon additive shadow balance on actual shadow-zone density, pinning ONE
+       reference channel at 1.00 and clamping gently so warm scene midtones never pull Red down. */
+    dt_aligned_pixel_t s = { 0 };
+    for(int c = 0; c < 3; c++) s[c] = fmaxf(corr_d[c] / p->D_max, 0.0f);
+    const float eff_off = _negadoctor_eff_offset(p->offset);
+    if(eff_off < 0.0f)
+    {
+      const float target = v_minf(s);
+      for(int c = 0; c < 3; c++)
+        p->wb_low[c] = CLAMP(1.0f + 0.75f * (s[c] - target) / eff_off, 0.68f, 1.00f);
+    }
+    else
+    {
+      const float target = v_maxf(s);
+      for(int c = 0; c < 3; c++)
+        p->wb_low[c] = CLAMP(1.0f + 0.75f * (s[c] - target) / fmaxf(eff_off, 0.02f), 0.68f, 1.00f);
+    }
+    p->wb_low[3] = 1.0f;
+  }
+  else
+  {
+    dt_aligned_pixel_t RGB_min = { 0 };
+    for(int c = 0; c < 3; c++) RGB_min[c] = corr_d[c] / p->D_max;
+    const float RGB_v_min = v_minf(RGB_min);
+    for(int c = 0; c < 3; c++)
+      p->wb_low[c] = (fabsf(RGB_min[c]) > 1e-4f) ? CLAMP(RGB_v_min / RGB_min[c], 0.25f, 2.0f) : 1.0f;
+    p->wb_low[3] = 1.0f;
+  }
 
   DT_ENTER_GUI_UPDATE();
   dt_bauhaus_slider_set(g->wb_low_R, p->wb_low[0]);
@@ -911,21 +1569,50 @@ static void apply_auto_WB_low(dt_iop_module_t *self)
   dt_dev_add_history_item(darktable.develop, self, TRUE);
 }
 
-// from Dmax, offset and white balance multipliers, compute the white balance of the illuminant as multipliers of 1/Dmax
-// such that WB[c] / Dmax make white monochrome
 static void apply_auto_WB_high(dt_iop_module_t *self)
 {
   DT_GUARD_GUI_UPDATE();
   dt_iop_negadoctor_gui_data_t *g = self->gui_data;
   dt_iop_negadoctor_params_t *p = self->params;
 
-  dt_aligned_pixel_t RGB_min;
-  for(int c = 0; c < 3; c++)
-    RGB_min[c] = fabsf(-1.0f / (p->offset * p->wb_low[c] - log10f(p->Dmin[c] / fmaxf(self->picked_color[c], THRESHOLD)) / p->D_max));
+  dt_aligned_pixel_t corr_d = { 0 };
+  if(g && g->has_robust_hi_density)
+  {
+    for(int c = 0; c < 4; c++) corr_d[c] = g->robust_hi_density[c];
+  }
+  else
+  {
+    _negadoctor_compute_density(p, self->picked_color, corr_d);
+  }
 
-  const float RGB_v_min = v_minf(RGB_min); // warning : must be positive
-  for(int c = 0; c < 3; c++) p->wb_high[c] = RGB_min[c] / RGB_v_min;
-  p->wb_high[3] = 1.0f;
+  if(p->engine != DT_NEGADOCTOR_ENGINE_CLASSIC)
+  {
+    /* Normalize by minimum channel so ONE reference channel always stays at exact 1.00,
+       moving only the other two channels with gentle 0.65 damping on the achromatic highlight zone. */
+    const float eff_off = _negadoctor_eff_offset(p->offset);
+    dt_aligned_pixel_t inv_net = { 0 };
+    for(int c = 0; c < 3; c++)
+    {
+      const float net = corr_d[c] / p->D_max - (p->offset + eff_off * (p->wb_low[c] - 1.0f));
+      inv_net[c] = 1.0f / fmaxf(net, 0.15f);
+    }
+    const float vmin = fmaxf(v_minf(inv_net), 1e-5f);
+    for(int c = 0; c < 3; c++)
+    {
+      const float raw_gain = inv_net[c] / vmin;
+      p->wb_high[c] = CLAMP(1.0f + 0.88f * (raw_gain - 1.0f), 0.25f, 2.0f);
+    }
+    p->wb_high[3] = 1.0f;
+  }
+  else
+  {
+    dt_aligned_pixel_t RGB_min = { 0 };
+    for(int c = 0; c < 3; c++)
+      RGB_min[c] = fabsf(-1.0f / (p->offset * p->wb_low[c] - corr_d[c] / p->D_max));
+    const float RGB_v_min = fmaxf(v_minf(RGB_min), 1e-5f);
+    for(int c = 0; c < 3; c++) p->wb_high[c] = CLAMP(RGB_min[c] / RGB_v_min, 0.25f, 2.0f);
+    p->wb_high[3] = 1.0f;
+  }
 
   DT_ENTER_GUI_UPDATE();
   dt_bauhaus_slider_set(g->wb_high_R, p->wb_high[0]);
@@ -938,24 +1625,42 @@ static void apply_auto_WB_high(dt_iop_module_t *self)
   dt_dev_add_history_item(darktable.develop, self, TRUE);
 }
 
-// from Dmax, offset and both white balances, compute the print black adjustment
-// such that the printed values range from 0 to + infinity
 static void apply_auto_black(dt_iop_module_t *self)
 {
   DT_GUARD_GUI_UPDATE();
   dt_iop_negadoctor_gui_data_t *g = self->gui_data;
   dt_iop_negadoctor_params_t *p = self->params;
 
-  dt_aligned_pixel_t RGB;
-  for(int c = 0; c < 3; c++)
+  const float *max_src = g->has_robust_stats ? g->robust_max : self->picked_color_max;
+  dt_aligned_pixel_t corr_d = { 0 };
+  _negadoctor_compute_density(p, max_src, corr_d);
+
+  const float eff_off = _negadoctor_eff_offset(p->offset);
+
+  if(p->engine != DT_NEGADOCTOR_ENGINE_CLASSIC)
   {
-    const float max_val = g->has_robust_stats ? g->robust_max[c] : self->picked_color_max[c];
-    RGB[c] = -log10f(p->Dmin[c] / fmaxf(max_val, THRESHOLD));
-    RGB[c] *= p->wb_high[c] / p->D_max;
-    RGB[c] += p->wb_low[c] * p->offset * p->wb_high[c];
-    RGB[c] = 0.1f - (1.0f - fast_exp10f(RGB[c])); // actually, remap between -3.32 EV and infinity for safety because gamma comes later
+    dt_aligned_pixel_t u = { 0 };
+    for(int c = 0; c < 3; c++)
+    {
+      const float wbh = (p->film_stock == DT_FILMSTOCK_NB) ? 1.0f : p->wb_high[c];
+      const float wbl = (p->film_stock == DT_FILMSTOCK_NB) ? 1.0f : p->wb_low[c];
+      u[c] = wbh * (corr_d[c] / p->D_max - (p->offset + eff_off * (wbl - 1.0f)));
+    }
+    const float u_min = v_minf(u);
+    p->black = CLAMP(-u_min / 0.22f, -0.5f, 0.5f);
   }
-  p->black = v_maxf(RGB);
+  else
+  {
+    dt_aligned_pixel_t RGB = { 0 };
+    for(int c = 0; c < 3; c++)
+    {
+      const float wbh = (p->film_stock == DT_FILMSTOCK_NB) ? 1.0f : p->wb_high[c];
+      const float wbl = (p->film_stock == DT_FILMSTOCK_NB) ? 1.0f : p->wb_low[c];
+      RGB[c] = -corr_d[c] * (wbh / p->D_max) + wbl * p->offset * wbh;
+      RGB[c] = 0.1f - (1.0f - fast_exp10f(RGB[c]));
+    }
+    p->black = CLAMP(v_maxf(RGB), -0.5f, 0.5f);
+  }
 
   DT_ENTER_GUI_UPDATE();
   dt_bauhaus_slider_set(g->black, p->black);
@@ -965,24 +1670,47 @@ static void apply_auto_black(dt_iop_module_t *self)
   dt_dev_add_history_item(darktable.develop, self, TRUE);
 }
 
-// from Dmax, offset, both white balances, and printblack, compute the print exposure adjustment as a scaling factor
-// such that the printed values range from 0 to 1
 static void apply_auto_exposure(dt_iop_module_t *self)
 {
   DT_GUARD_GUI_UPDATE();
   dt_iop_negadoctor_gui_data_t *g = self->gui_data;
   dt_iop_negadoctor_params_t *p = self->params;
 
-  dt_aligned_pixel_t RGB;
-  for(int c = 0; c < 3; c++)
+  const float *min_src = g->has_robust_stats ? g->robust_min : self->picked_color_min;
+  dt_aligned_pixel_t corr_d = { 0 };
+  _negadoctor_compute_density(p, min_src, corr_d);
+
+  const float eff_off = _negadoctor_eff_offset(p->offset);
+
+  if(p->engine != DT_NEGADOCTOR_ENGINE_CLASSIC)
   {
-    const float min_val = g->has_robust_stats ? g->robust_min[c] : self->picked_color_min[c];
-    RGB[c] = -log10f(p->Dmin[c] / fmaxf(min_val, THRESHOLD));
-    RGB[c] *= p->wb_high[c] / p->D_max;
-    RGB[c] += p->wb_low[c] * p->offset;
-    RGB[c] = 0.96f / (1.0f - fast_exp10f(RGB[c]) + p->black); // actually, remap in [0; 0.96] for safety
+    dt_aligned_pixel_t u = { 0 };
+    for(int c = 0; c < 3; c++)
+    {
+      const float wbh = (p->film_stock == DT_FILMSTOCK_NB) ? 1.0f : p->wb_high[c];
+      const float wbl = (p->film_stock == DT_FILMSTOCK_NB) ? 1.0f : p->wb_low[c];
+      u[c] = wbh * (corr_d[c] / p->D_max - (p->offset + eff_off * (wbl - 1.0f)));
+    }
+    float u_hi = v_maxf(u);
+    if(p->black < 0.0f) u_hi = fmaxf(u_hi + 0.22f * p->black, 0.0f);
+    float L = _cineon_hd_base(u_hi);
+    const float c_exp = fmaxf(0.20f, p->gamma * 0.25f);
+    L = (L > 0.0f) ? (0.200f * powf(L * 5.0f, c_exp)) : 0.05f;
+    if(p->black > 0.0f) L *= (1.0f + 1.8f * p->black * fmaxf(1.0f - L, 0.0f));
+    p->exposure = CLAMP(powf(0.87f / fmaxf(0.05f, L), 1.0f / 1.5f), 0.25f, 4.0f);
   }
-  p->exposure = v_minf(RGB);
+  else
+  {
+    dt_aligned_pixel_t RGB = { 0 };
+    for(int c = 0; c < 3; c++)
+    {
+      const float wbh = (p->film_stock == DT_FILMSTOCK_NB) ? 1.0f : p->wb_high[c];
+      const float wbl = (p->film_stock == DT_FILMSTOCK_NB) ? 1.0f : p->wb_low[c];
+      RGB[c] = -corr_d[c] * (wbh / p->D_max) + wbl * p->offset;
+      RGB[c] = 0.96f / fmaxf(1e-4f, (1.0f - fast_exp10f(RGB[c]) + p->black));
+    }
+    p->exposure = CLAMP(v_minf(RGB), 0.25f, 4.0f);
+  }
 
   DT_ENTER_GUI_UPDATE();
   dt_bauhaus_slider_set(g->exposure, log2f(p->exposure));
@@ -1028,7 +1756,6 @@ void gui_init(dt_iop_module_t *self)
   // Page FILM PROPERTIES
   GtkWidget *page1 = self->widget = dt_ui_notebook_page(g->notebook, N_("film properties"), NULL);
 
-  // Dmin
   g->Dmin_picker = gtk_color_button_new();
   gtk_color_chooser_set_use_alpha(GTK_COLOR_CHOOSER(g->Dmin_picker), FALSE);
   gtk_color_button_set_title(GTK_COLOR_BUTTON(g->Dmin_picker), _("select color of film material from a swatch"));
@@ -1071,6 +1798,27 @@ void gui_init(dt_iop_module_t *self)
                                            "the chemical fog produced while developing the film,\n"
                                            "and the scanner white balance."));
 
+  // Epson single-light-source RGB de-crosstalk & highlight clean-white controls (clean integer % in 5% steps!)
+  g->crosstalk_section = dt_ui_section_label_new(C_("section", "scanner light & dye de-crosstalk"));
+  dt_gui_box_add(page1, g->crosstalk_section);
+
+  g->crosstalk = dt_bauhaus_slider_from_params(self, "crosstalk");
+  dt_bauhaus_slider_set_format(g->crosstalk, "%");
+  dt_bauhaus_slider_set_digits(g->crosstalk, 0);
+  dt_bauhaus_slider_set_step(g->crosstalk, 0.05f);
+  gtk_widget_set_tooltip_text(g->crosstalk,
+                              _("compensate RGB spectral crosstalk, green phosphor dome inflation, and >705nm\n"
+                                "cyan-transparent deep-red leakage caused by Epson single broadband white-LED / CCFL\n"
+                                "scanner light sources on C-41 and ECN-2 color negatives."));
+
+  g->highlight_desat = dt_bauhaus_slider_from_params(self, "highlight_desat");
+  dt_bauhaus_slider_set_format(g->highlight_desat, "%");
+  dt_bauhaus_slider_set_digits(g->highlight_desat, 0);
+  dt_bauhaus_slider_set_step(g->highlight_desat, 0.05f);
+  gtk_widget_set_tooltip_text(g->highlight_desat,
+                              _("smoothly converge specular highlights above the paper gloss threshold\n"
+                                "toward pure neutral paper white, eliminating residual cyan-green veil."));
+
   // D max and scanner bias
   dt_gui_box_add(page1, dt_ui_section_label_new(C_("section", "dynamic range of the film")));
 
@@ -1087,10 +1835,10 @@ void gui_init(dt_iop_module_t *self)
   gtk_widget_set_tooltip_text(g->offset, _("correct the exposure of the scanner, for all RGB channels,\n"
                                            "before the inversion, so blacks are neither clipped or too pale."));
 
-  // Page CORRECTIONS
+  // Page CORRECTIONS (automatically hidden in B&W film mode!)
   GtkWidget *page2 = self->widget = dt_ui_notebook_page(g->notebook, N_("corrections"), NULL);
+  g->page_corrections = page2;
 
-  // WB shadows
   g->WB_low_picker = gtk_color_button_new();
   gtk_color_chooser_set_use_alpha(GTK_COLOR_CHOOSER(g->WB_low_picker), FALSE);
   gtk_color_button_set_title(GTK_COLOR_BUTTON(g->WB_low_picker), _("select color of shadows from a swatch"));
@@ -1124,7 +1872,6 @@ void gui_init(dt_iop_module_t *self)
                                              "the highlights illuminant white balance will help\n"
                                              "recovering the global white balance in difficult cases."));
 
-  // WB highlights
   g->WB_high_picker = gtk_color_button_new();
   gtk_color_chooser_set_use_alpha(GTK_COLOR_CHOOSER(g->WB_high_picker), FALSE);
   gtk_color_button_set_title(GTK_COLOR_BUTTON(g->WB_high_picker), _("select color of illuminant from a swatch"));
@@ -1158,11 +1905,12 @@ void gui_init(dt_iop_module_t *self)
                                               "the shadows color cast will help\n"
                                               "recovering the global white balance in difficult cases."));
 
-  // Page PRINT PROPERTIES
+  // Page PRINT PROPERTIES / TONE GRADING
   GtkWidget *page3 = self->widget = dt_ui_notebook_page(g->notebook, N_("print properties"), NULL);
+  g->page_print = page3;
 
-  // print corrections
-  dt_gui_box_add(page3, dt_ui_section_label_new(C_("section", "virtual paper properties")));
+  g->print_section_paper = dt_ui_section_label_new(C_("section", "virtual paper properties"));
+  dt_gui_box_add(page3, g->print_section_paper);
 
   g->black = dt_color_picker_new(self, DT_COLOR_PICKER_AREA, dt_bauhaus_slider_from_params(self, "black"));
   dt_bauhaus_slider_set_digits(g->black, 4);
@@ -1177,19 +1925,21 @@ void gui_init(dt_iop_module_t *self)
                                           "and recovers the contrast. use a high grade for high D max."));
 
   g->soft_clip = dt_bauhaus_slider_from_params(self, "soft_clip");
-  dt_bauhaus_slider_set_factor(g->soft_clip, 100);
   dt_bauhaus_slider_set_digits(g->soft_clip, 4);
   dt_bauhaus_slider_set_format(g->soft_clip, "%");
+  dt_bauhaus_slider_set_factor(g->soft_clip, 100);
   gtk_widget_set_tooltip_text(g->soft_clip, _("gradually compress specular highlights past this value\n"
                                               "to avoid clipping while pushing the exposure for mid-tones.\n"
                                               "this somewhat reproduces the behavior of matte paper."));
 
-  dt_gui_box_add(page3, dt_ui_section_label_new(C_("section", "virtual print emulation")));
+  g->print_section_printer = dt_ui_section_label_new(C_("section", "virtual print emulation"));
+  dt_gui_box_add(page3, g->print_section_printer);
 
   g->exposure = dt_color_picker_new(self, DT_COLOR_PICKER_AREA, dt_bauhaus_slider_from_params(self, "exposure"));
-  dt_bauhaus_slider_set_hard_min(g->exposure, -1.0);
-  dt_bauhaus_slider_set_soft_min(g->exposure, -1.0);
-  dt_bauhaus_slider_set_hard_max(g->exposure, 1.0);
+  dt_bauhaus_slider_set_hard_min(g->exposure, -2.0);
+  dt_bauhaus_slider_set_soft_min(g->exposure, -1.5);
+  dt_bauhaus_slider_set_soft_max(g->exposure, 1.5);
+  dt_bauhaus_slider_set_hard_max(g->exposure, 2.0);
   dt_bauhaus_slider_set_format(g->exposure, _(" EV"));
   gtk_widget_set_tooltip_text(g->exposure, _("correct the printing exposure after inversion to adjust\n"
                                              "the global contrast and avoid clipping highlights."));
@@ -1197,9 +1947,13 @@ void gui_init(dt_iop_module_t *self)
   // start building top level widget
   self->widget = dt_gui_vbox();
 
-  // Film emulsion
   g->film_stock = dt_bauhaus_combobox_from_params(self, "film_stock");
   gtk_widget_set_tooltip_text(g->film_stock, _("toggle on or off the color controls"));
+
+  g->engine = dt_bauhaus_combobox_from_params(self, "engine");
+  gtk_widget_set_tooltip_text(g->engine,
+                              _("choose between Kodak Cineon printing density with direct single-slider\n"
+                                "Contrast + Exposure grading, or legacy negadoctor paper simulation."));
 
   dt_gui_box_add(self->widget, g->notebook);
 }
@@ -1228,6 +1982,23 @@ void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
     p->exposure = powf(2.0f, p->exposure);
   }
 
+  if(!w || w == g->engine)
+  {
+    if(w == g->engine && p->engine != DT_NEGADOCTOR_ENGINE_CLASSIC
+       && p->film_stock == DT_FILMSTOCK_COLOR
+       && p->crosstalk <= 1e-4f && p->highlight_desat <= 1e-4f)
+    {
+      /* Switching an old Classic XMP to Cineon: enable Epson de-crosstalk & clean-white defaults */
+      p->crosstalk = 1.0f;
+      p->highlight_desat = 0.50f;
+      DT_ENTER_GUI_UPDATE();
+      dt_bauhaus_slider_set(g->crosstalk, p->crosstalk);
+      dt_bauhaus_slider_set(g->highlight_desat, p->highlight_desat);
+      DT_LEAVE_GUI_UPDATE();
+    }
+    _update_print_tab_labels(self);
+  }
+
   if(!w || w == g->wb_high_R || w == g->wb_high_G || w == g->wb_high_B)
   {
     WB_high_picker_update(self);
@@ -1242,18 +2013,24 @@ void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
 
 void gui_update(dt_iop_module_t *const self)
 {
-  // let gui slider match current parameters:
   dt_iop_negadoctor_gui_data_t *const g = self->gui_data;
-  const dt_iop_negadoctor_params_t *const p = self->params;
+  dt_iop_negadoctor_params_t *const p = self->params;
+
+  /* Normalize any earlier test enum value 2 cleanly to DT_NEGADOCTOR_ENGINE_CINEON (1) */
+  if((int)p->engine > (int)DT_NEGADOCTOR_ENGINE_CINEON)
+  {
+    p->engine = DT_NEGADOCTOR_ENGINE_CINEON;
+    dt_bauhaus_combobox_set(g->engine, DT_NEGADOCTOR_ENGINE_CINEON);
+  }
 
   dt_iop_color_picker_reset(self, TRUE);
   g->has_robust_stats = FALSE;
+  g->has_robust_hi_density = FALSE;
+  g->has_robust_lo_density = FALSE;
 
+  dt_bauhaus_slider_set(g->exposure, log2f(p->exposure));
+  dt_bauhaus_slider_set_default(g->exposure, log2f(1.0f));
 
-  dt_bauhaus_slider_set(g->exposure, log2f(p->exposure));     // warning: GUI is in EV
-  dt_bauhaus_slider_set_default(g->exposure, log2f(p->exposure)); // otherwise always showes as "changed"
-
-  // Update custom stuff
   gui_changed(self, NULL, NULL);
 }
 

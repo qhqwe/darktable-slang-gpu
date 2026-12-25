@@ -172,10 +172,14 @@ static double INNER_PADDING = 4.0;
 static void _popup_reject(void);
 static void _popup_hide(void);
 static gboolean _popup_draw(GtkWidget *widget, cairo_t *cr, gpointer user_data);
+static void _window_motion_handle_local(GtkWidget *widget,
+                                        gdouble ex_f,
+                                        gdouble ey_f,
+                                        GdkModifierType state);
 static void _window_motion_handle(GtkWidget *widget,
-                                    gdouble root_x,
-                                    gdouble root_y,
-                                    GdkModifierType state);
+                                  gdouble root_x,
+                                  gdouble root_y,
+                                  GdkModifierType state);
 static gboolean _popup_key_press(GtkEventControllerKey *controller,
                                   guint keyval,
                                   guint keycode,
@@ -561,7 +565,21 @@ static void _window_moved_to_rect(GdkWindow *window,
                                   gboolean flipped_y,
                                   gpointer user_data)
 {
-  darktable.bauhaus->popup.offcut += final_rect->y - flipped_rect->y;
+  dt_bauhaus_popup_t *pop = &darktable.bauhaus->popup;
+  const int delta_y = final_rect->y - flipped_rect->y;
+  const int old_offcut = pop->offcut;
+#ifdef GDK_WINDOWING_WAYLAND
+  if(GDK_IS_WAYLAND_DISPLAY(gtk_widget_get_display(pop->window)))
+    pop->offcut += delta_y;
+  else
+#endif
+    /* When a popup near the bottom of the screen slides UP (delta_y < 0) to stay above
+       the macOS Dock or Windows Taskbar, the top of the popup is NOT cut off: allowing
+       offcut < 0 shifts hit-testing up by 1+ rows ("clicks the row above"). */
+    pop->offcut = MAX(0, pop->offcut + delta_y);
+
+  if(pop->offcut != old_offcut && pop->area)
+    gtk_widget_queue_draw(pop->area);
 }
 
 static void _window_position(const int offset)
@@ -600,8 +618,10 @@ static void _window_position(const int offset)
   if(pop->offcut > 0)
     pop->offcut = MAX(0, pop->offcut + offset);
 
+  const int target_h = MAX(1, height - pop->offcut);
+  gtk_window_resize(GTK_WINDOW(pop->window), pop->position.width, target_h);
   GdkWindow *window = gtk_widget_get_window(pop->window);
-  gdk_window_resize(window, pop->position.width, height - pop->offcut);
+  gdk_window_resize(window, pop->position.width, target_h);
   gdk_window_move_to_rect(window, &pop->position,
                           GDK_GRAVITY_NORTH_WEST,
                           GDK_GRAVITY_NORTH_WEST,
@@ -609,25 +629,28 @@ static void _window_position(const int offset)
                           0, - pop->offset + pop->offcut);
 }
 
-static void _window_motion_handle(GtkWidget *widget,
-                                    gdouble root_x,
-                                    gdouble root_y,
-                                    GdkModifierType state)
+static void _window_motion_handle_local(GtkWidget *widget,
+                                        gdouble ex_f,
+                                        gdouble ey_f,
+                                        GdkModifierType state)
 {
   dt_bauhaus_t *bh = darktable.bauhaus;
   dt_bauhaus_popup_t *pop = &bh->popup;
   dt_bauhaus_widget_t *w = bh->current;
+  if(!w) return;
 
   GtkAllocation allocation;
-  gtk_widget_get_allocation(widget, &allocation);
+  gtk_widget_get_allocation(pop->area ? pop->area : widget, &allocation);
+  GdkWindow *area_win = pop->area ? gtk_widget_get_window(pop->area) : NULL;
+  if(area_win)
+  {
+    allocation.width  = gdk_window_get_width(area_win);
+    allocation.height = gdk_window_get_height(area_win);
+  }
 
   const GtkBorder *padding = &pop->padding;
-
-  // recalculate event coords so we get useful values outside window
-  GdkWindow *window = gtk_widget_get_window(pop->area);
-  gdk_window_get_origin(window, &allocation.x, &allocation.y);
-  const gint ex = root_x - allocation.x;
-  const gint ey = root_y - allocation.y;
+  const gint ex = (gint)round(ex_f);
+  const gint ey = (gint)round(ey_f);
 
   // a popup tagged "dt-bauhaus-static-popup" opened where its caller placed
   // it (dt_bauhaus_widget_set_popup_position), not at the pointer, which may
@@ -703,7 +726,7 @@ static void _window_motion_handle(GtkWidget *widget,
   else if(w->type == DT_BAUHAUS_COMBOBOX)
   {
     dt_bauhaus_combobox_data_t *d = &w->combobox;
-    const int active = (bh->mouse_y - w->top_gap) / bh->line_height;
+    const int active = (int)floorf((bh->mouse_y - w->top_gap) / (float)bh->line_height);
     if(active >= 0 && active < d->entries->len)
     {
       if(_combobox_entry(d, active)->sensitive && state & GDK_BUTTON1_MASK)
@@ -715,6 +738,18 @@ static void _window_motion_handle(GtkWidget *widget,
   }
 
   gtk_widget_queue_draw(pop->area);
+}
+
+static void _window_motion_handle(GtkWidget *widget,
+                                  gdouble root_x,
+                                  gdouble root_y,
+                                  GdkModifierType state)
+{
+  dt_bauhaus_popup_t *pop = &darktable.bauhaus->popup;
+  gint ox = 0, oy = 0;
+  GdkWindow *window = gtk_widget_get_window(pop->area);
+  if(window) gdk_window_get_origin(window, &ox, &oy);
+  _window_motion_handle_local(widget, root_x - ox, root_y - oy, state);
 }
 
 // GTK4 TODO: This popup uses GTK_WINDOW_POPUP which has compatibility issues
@@ -750,10 +785,24 @@ static void _window_motion_handler(GtkEventControllerMotion *controller,
 static gboolean _window_motion_handler(GtkWidget *widget, GdkEventMotion *event,
                                         gpointer user_data)
 {
-  _window_motion_handle(widget,
-                        dt_gdk_event_get_root_x(event),
-                        dt_gdk_event_get_root_y(event),
-                        dt_gdk_event_get_state(event));
+  dt_bauhaus_popup_t *pop = &darktable.bauhaus->popup;
+  GdkWindow *ev_win   = dt_gdk_event_get_window(event);
+  GdkWindow *area_win = pop->area ? gtk_widget_get_window(pop->area) : NULL;
+  GdkWindow *pop_win  = pop->window ? gtk_widget_get_window(pop->window) : NULL;
+  if(ev_win && (ev_win == area_win || ev_win == pop_win))
+  {
+    _window_motion_handle_local(widget,
+                                dt_gdk_event_get_x(event),
+                                dt_gdk_event_get_y(event),
+                                dt_gdk_event_get_state(event));
+  }
+  else
+  {
+    _window_motion_handle(widget,
+                          dt_gdk_event_get_root_x(event),
+                          dt_gdk_event_get_root_y(event),
+                          dt_gdk_event_get_state(event));
+  }
   return TRUE;
 }
 #endif
@@ -811,30 +860,40 @@ static void _popup_button_press_cb(GtkGestureSingle *gesture,
     gtk_widget_set_state_flags(GTK_WIDGET(w),
                                GTK_STATE_FLAG_FOCUSED, FALSE);
 
+    const GdkEvent *current_event = gtk_gesture_get_last_event(GTK_GESTURE(gesture), NULL);
+    const dt_bauhaus_popup_t *pop = &bh->popup;
+    const int clicked_row = (w->type == DT_BAUHAUS_COMBOBOX)
+      ? (int)floorf((y + pop->offcut - pop->padding.top - w->top_gap) / (float)bh->line_height)
+      : -1;
+
     if(w->type == DT_BAUHAUS_COMBOBOX
-       && !dt_gui_long_click(gdk_event_get_time(gtk_gesture_get_last_event(GTK_GESTURE(gesture), NULL)), bh->opentime))
+       && current_event
+       && !dt_gui_long_click(gdk_event_get_time(current_event), bh->opentime)
+       && clicked_row == bh->open_active
+       && !gtk_drag_check_threshold(GTK_WIDGET(w),
+                                    (gint)bh->open_root_x, (gint)bh->open_root_y,
+                                    (gint)dt_gdk_event_get_root_x(current_event),
+                                    (gint)dt_gdk_event_get_root_y(current_event)))
     {
-      // counts as double click, reset:
+      // Genuine in-place double click on the already-active row -> reset and close cleanly
+      // (never trigger reset when the user quickly moved to click a different dropdown row!)
       const GdkModifierType state =
         dt_gui_get_current_event_state(GTK_EVENT_CONTROLLER(gesture));
       if(!(dt_modifier_is(state, GDK_CONTROL_MASK) && w->field
           && dt_gui_presets_autoapply_for_module((dt_iop_module_t *)w->module,
                                                  GTK_WIDGET(w))))
         dt_bauhaus_widget_reset(GTK_WIDGET(w));
+      bh->change_active = TRUE;
+      return;
     }
 
     bh->change_active = TRUE;
     GtkWidget *w_current = dt_gui_get_widget(gesture);
-    const GdkEvent *current_event = gtk_gesture_get_last_event(GTK_GESTURE(gesture), NULL);
-    if(current_event)
-    {
-      GdkModifierType motion_state = dt_gdk_event_get_state(current_event);
-      motion_state |= GDK_BUTTON1_MASK;
-      _window_motion_handle(w_current,
-                                dt_gdk_event_get_root_x(current_event),
-                                dt_gdk_event_get_root_y(current_event),
-                                motion_state);
-    }
+    GdkModifierType motion_state = current_event ? dt_gdk_event_get_state(current_event) : 0;
+    motion_state |= GDK_BUTTON1_MASK;
+    /* Use GtkGestureSingle's exact pop->area-local (x, y) coordinates directly instead of
+       root_y - gdk_window_get_origin(), which can lag by 1 row on macOS Quartz / Windows HiDPI. */
+    _window_motion_handle_local(w_current, x, y, motion_state);
   }
   else if(button == GDK_BUTTON_MIDDLE && w->type == DT_BAUHAUS_SLIDER)
     _slider_zoom_range(w, 0);
@@ -2793,7 +2852,7 @@ static gboolean _popup_draw(GtkWidget *widget,
       gboolean first_label = w->label != NULL;
       gboolean show_box_label = TRUE;
       const int ht = bh->line_height;
-      const int hovered = (bh->mouse_y - w->top_gap) / ht;
+      const int hovered = (int)floorf((bh->mouse_y - w->top_gap) / (float)ht);
       gchar *keys = g_utf8_casefold(bh->keys, bh->keys_cnt);
       const PangoEllipsizeMode ellipsis = d->entries_ellipsis;
 
@@ -3452,6 +3511,7 @@ static void _popup_show(GtkWidget *widget)
   gdk_window_set_transient_for(gtk_widget_get_window(pop->window), top);
   _window_position(0);
   gtk_widget_show_all(pop->window);
+  _window_position(0);
   gtk_widget_grab_focus(pop->area);
 }
 
@@ -3470,9 +3530,12 @@ void dt_bauhaus_widget_show_popup(GtkWidget *widget)
   if(event)
   {
     bh->opentime = gdk_event_get_time(event);
+    bh->open_root_x = dt_gdk_event_get_root_x(event);
+    bh->open_root_y = dt_gdk_event_get_root_y(event);
     gdk_event_free(event);
   }
 #endif
+  bh->open_active = (w->type == DT_BAUHAUS_COMBOBOX) ? w->combobox.active : -1;
   bh->mouse_x = 0;
   bh->mouse_y = 0;
   _popup_show(widget);
@@ -4159,7 +4222,13 @@ static void _widget_button_press(GtkGestureSingle *gesture,
   else if(button == GDK_BUTTON_SECONDARY || w->type == DT_BAUHAUS_COMBOBOX)
   {
     const GdkEvent *const event = gtk_gesture_get_last_event(GTK_GESTURE(gesture), NULL);
-    if(event) bh->opentime = gdk_event_get_time((GdkEvent *)event);
+    if(event)
+    {
+      bh->opentime = gdk_event_get_time((GdkEvent *)event);
+      bh->open_root_x = dt_gdk_event_get_root_x(event);
+      bh->open_root_y = dt_gdk_event_get_root_y(event);
+    }
+    bh->open_active = (w->type == DT_BAUHAUS_COMBOBOX) ? w->combobox.active : -1;
     bh->mouse_x = x;
     bh->mouse_y = y;
     _popup_show(widget);

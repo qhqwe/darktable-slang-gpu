@@ -47,15 +47,21 @@ typedef struct dt_gpu_colorout_clut_params_t
 typedef struct dt_gpu_negadoctor_params_t
 {
   int32_t width, height, in_stride, out_stride;
+  int32_t engine, is_color, _pad0, _pad1;
   float Dmin[4];
   float wb_high[4];
   float offset[4];
+  float mat_r0[4];
+  float mat_r1[4];
+  float mat_r2[4];
   float exposure;
   float black;
   float gamma;
   float soft_clip;
   float soft_clip_comp;
-  float _pad[3];
+  float red_tail_eps;
+  float _reserved0;
+  float highlight_desat;
 } dt_gpu_negadoctor_params_t;
 
 typedef struct dt_gpu_sharpen_params_t
