@@ -821,17 +821,19 @@ static gboolean _input_specific_copy_allowed(const dt_imgid_t imgid,
   return is_allowed;
 }
 
-static gboolean _skip_copy(const char *op,
-                           const int flags,
+static gboolean _is_geometry_reset_on_copy(const char *op)
+{
+  return op
+         && (g_strcmp0(op, "crop") == 0
+             || g_strcmp0(op, "clipping") == 0
+             || g_strcmp0(op, "ashift") == 0
+             || g_strcmp0(op, "flip") == 0);
+}
+
+static gboolean _skip_copy(const int flags,
                            const dt_imgid_t imgid,
                            const dt_imgid_t dest_imgid)
 {
-  if(op && imgid != dest_imgid
-     && (g_strcmp0(op, "crop") == 0
-         || g_strcmp0(op, "clipping") == 0
-         || g_strcmp0(op, "ashift") == 0
-         || g_strcmp0(op, "flip") == 0))
-    return TRUE;
   return dt_history_module_skip_copy(flags)
     || ((flags & IOP_FLAGS_INPUT_SPECIFIC_COPY)
         && !_input_specific_copy_allowed(imgid, dest_imgid));
@@ -951,7 +953,7 @@ static gboolean _history_copy_and_paste_on_image_merge(const dt_imgid_t imgid,
               && !memcmp(mod_src->params, mod_src->default_params, mod_src->params_size)
               // it's not a enabled by default module with unmodified settings
               && !dt_iop_is_hidden(mod_src))
-         && (copy_full || !_skip_copy(mod_src->op, mod_src->flags(), imgid, dest_imgid))
+         && (copy_full || !_skip_copy(mod_src->flags(), imgid, dest_imgid))
         )
       {
         const gboolean autoinit = FALSE;
@@ -976,6 +978,17 @@ static gboolean _history_copy_and_paste_on_image_merge(const dt_imgid_t imgid,
   {
     dt_iop_module_t *mod = l->data;
     const gboolean autoinit = GPOINTER_TO_INT(ai->data);
+
+    /* Keep geometry tools (crop, clipping, ashift, flip) enabled in Active Modules
+     * on the destination image, but reset their parameters to blank defaults so
+     * previous photo framing/rotation never leaks onto another photo. */
+    if(imgid != dest_imgid && !copy_full && _is_geometry_reset_on_copy(mod->op))
+    {
+      if(mod->params && mod->default_params && mod->params_size > 0)
+        memcpy(mod->params, mod->default_params, mod->params_size);
+      if(mod->blend_params && mod->default_blendop_params)
+        memcpy(mod->blend_params, mod->default_blendop_params, sizeof(dt_develop_blend_params_t));
+    }
 
     dt_history_merge_module_into_history
       (dev_dest, dev_src, mod, &modules_used, FALSE, autoinit);
@@ -1051,7 +1064,7 @@ static gboolean _history_copy_and_paste_on_image_overwrite(const dt_imgid_t imgi
       {
         dt_iop_module_so_t *module = modules->data;
 
-        if(_skip_copy(module->op, module->flags(), imgid, dest_imgid))
+        if(_skip_copy(module->flags(), imgid, dest_imgid))
         {
           if(skip_modules)
             dt_util_str_cat(&skip_modules, ",");
@@ -1159,11 +1172,24 @@ static gboolean _history_copy_and_paste_on_image_overwrite(const dt_imgid_t imgi
     sqlite3_step(stmt);
     sqlite3_finalize(stmt);
 
-    if(dev_locked)
+    gboolean has_geom_reset = FALSE;
+    if(imgid != dest_imgid && !copy_full)
     {
-      // the copy above went straight through the database, so the locked
-      // masks go back on the copied history loaded like any other. Every
-      // module in it counts as pasted
+      DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+                                  "SELECT 1 FROM main.history"
+                                  " WHERE imgid = ?1"
+                                  "   AND operation IN ('crop', 'clipping', 'ashift', 'flip')"
+                                  " LIMIT 1",
+                                  -1, &stmt, NULL);
+      DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, dest_imgid);
+      has_geom_reset = (sqlite3_step(stmt) == SQLITE_ROW);
+      sqlite3_finalize(stmt);
+    }
+
+    if(dev_locked || has_geom_reset)
+    {
+      // Load copied history so we can reset geometry module parameters to blank
+      // defaults (keeping them enabled in Active Modules) and/or restore locked masks.
       dt_develop_t _dev_dest = { 0 };
       dt_develop_t *dev_dest = &_dev_dest;
       dt_dev_init(dev_dest, FALSE);
@@ -1172,20 +1198,43 @@ static gboolean _history_copy_and_paste_on_image_overwrite(const dt_imgid_t imgi
       dt_dev_read_history_ext(dev_dest, dest_imgid, TRUE);
       dt_dev_pop_history_items_ext(dev_dest, dev_dest->history_end);
 
-      GList *pasted = NULL;
-      for(const GList *h = dev_dest->history; h; h = g_list_next(h))
+      if(has_geom_reset)
       {
-        const dt_dev_history_item_t *hist = h->data;
-        if(hist->module && !g_list_find(pasted, hist->module))
-          pasted = g_list_append(pasted, hist->module);
+        for(const GList *h = dev_dest->history; h; h = g_list_next(h))
+        {
+          dt_dev_history_item_t *hist = h->data;
+          if(hist && hist->module && _is_geometry_reset_on_copy(hist->module->op))
+          {
+            if(hist->params && hist->module->default_params && hist->module->params_size > 0)
+              memcpy(hist->params, hist->module->default_params, hist->module->params_size);
+            if(hist->blend_params && hist->module->default_blendop_params)
+              memcpy(hist->blend_params, hist->module->default_blendop_params,
+                     sizeof(dt_develop_blend_params_t));
+          }
+        }
       }
-      _locked_masks_restore(dev_dest, dev_locked, pasted);
+
+      if(dev_locked)
+      {
+        GList *pasted = NULL;
+        for(const GList *h = dev_dest->history; h; h = g_list_next(h))
+        {
+          const dt_dev_history_item_t *hist = h->data;
+          if(hist->module && !g_list_find(pasted, hist->module))
+            pasted = g_list_append(pasted, hist->module);
+        }
+        _locked_masks_restore(dev_dest, dev_locked, pasted);
+        g_list_free(pasted);
+      }
+
       dt_dev_write_history_ext(dev_dest, dest_imgid);
 
-      g_list_free(pasted);
       dt_dev_cleanup(dev_dest);
-      dt_dev_cleanup(dev_locked);
-      g_free(dev_locked);
+      if(dev_locked)
+      {
+        dt_dev_cleanup(dev_locked);
+        g_free(dev_locked);
+      }
     }
     return FALSE;
   }

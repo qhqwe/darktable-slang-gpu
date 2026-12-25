@@ -2719,6 +2719,13 @@
     <shortdescription/>
     <longdescription/>
   </dtconfig>
+  <dtconfig prefs="darkroom">
+    <name>darkroom/show_load_progress</name>
+    <type>bool</type>
+    <default>true</default>
+    <shortdescription>show darkroom loading progress bar</shortdescription>
+    <longdescription>display a live loading progress bar on the darkroom canvas when opening or reloading large images.\ndisable this on fast computers if you prefer minimal canvas redraws while loading.</longdescription>
+  </dtconfig>
   <dtconfig prefs="processing" section="general">
     <name>display/enable_hdr</name>
     <type>bool</type>

@@ -1138,8 +1138,10 @@ void expose(dt_view_t *self,
         dt_mipmap_cache_release(&preview_mbuf);
       }
 
-      const float raw_prog = dt_imageio_get_load_progress(dev->image_storage.id);
-      const float load_prog = (raw_prog >= 0.0f) ? raw_prog : 0.05f;
+      const gboolean show_prog = dt_conf_get_bool("darkroom/show_load_progress");
+      const float raw_prog = show_prog ? dt_imageio_get_load_progress(dev->image_storage.id) : -1.0f;
+      const float load_prog = show_prog ? ((raw_prog >= 0.0f) ? raw_prog : 0.05f) : -1.0f;
+      if(show_prog)
       {
         const int pct = (int)(CLAMP(load_prog, 0.0f, 1.0f) * 100.0f + 0.5f);
         char *with_pct = g_strdup_printf("%s  %d%%", load_txt, pct);

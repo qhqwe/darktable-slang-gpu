@@ -1029,7 +1029,17 @@ static int _pq_peak_effective(void)
 
 static void _update_pq_peak_visibility(dt_lib_export_t *d)
 {
-  gtk_widget_set_visible(d->pq_peak, _export_may_be_pq(dt_conf_get_int(CONFIG_PREFIX "icctype")));
+  gtk_widget_set_visible(d->pq_peak,
+                         dt_conf_get_bool("display/enable_hdr")
+                         && _export_may_be_pq(dt_conf_get_int(CONFIG_PREFIX "icctype")));
+}
+
+static void _preferences_changed_callback(gpointer instance,
+                                          dt_lib_module_t *self)
+{
+  dt_lib_export_t *d = self->data;
+  if(d && d->pq_peak)
+    _update_pq_peak_visibility(d);
 }
 
 static void _set_profile_conf(GtkWidget *widget)
@@ -1690,6 +1700,7 @@ void gui_init(dt_lib_module_t *self)
                               _("the brightest highlight of a PQ (HDR) export, in nits.\n"
                                 "tone mappers that follow the output map their white to it.\n"
                                 "HLG exports always peak at 1000 nits."));
+  gtk_widget_set_no_show_all(d->pq_peak, TRUE);
 
   //  Add intent combo
 
@@ -1889,6 +1900,7 @@ void gui_init(dt_lib_module_t *self)
   DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_COLLECTION_CHANGED, _collection_updated_callback);
   DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_IMAGEIO_STORAGE_EXPORT_ENABLE, _export_enable_callback);
   DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_PRESETS_CHANGED, _export_presets_changed_callback);
+  DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_PREFERENCES_CHANGE, _preferences_changed_callback);
 }
 
 void gui_cleanup(dt_lib_module_t *self)

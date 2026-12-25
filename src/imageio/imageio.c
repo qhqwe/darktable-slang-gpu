@@ -118,6 +118,8 @@ void dt_imageio_set_load_progress(const dt_imgid_t imgid, const float progress)
     }
     return;
   }
+  if(!dt_conf_get_bool("darkroom/show_load_progress"))
+    return;
   const gint new_milli = (gint)(CLAMP(progress, 0.0f, 1.0f) * 1000.0f);
   const gint old_imgid = g_atomic_int_get(&_g_load_prog_imgid);
   const gint old_milli = g_atomic_int_get(&_g_load_prog_milli);
@@ -132,6 +134,8 @@ void dt_imageio_set_load_progress(const dt_imgid_t imgid, const float progress)
 
 float dt_imageio_get_load_progress(const dt_imgid_t imgid)
 {
+  if(!dt_conf_get_bool("darkroom/show_load_progress"))
+    return -1.0f;
   if(g_atomic_int_get(&_g_load_prog_imgid) != (gint)imgid)
     return -1.0f;
   const gint m = g_atomic_int_get(&_g_load_prog_milli);
@@ -140,6 +144,8 @@ float dt_imageio_get_load_progress(const dt_imgid_t imgid)
 
 gboolean dt_imageio_has_active_load_progress(void)
 {
+  if(!dt_conf_get_bool("darkroom/show_load_progress"))
+    return FALSE;
   return g_atomic_int_get(&_g_load_prog_imgid) >= 0
          && g_atomic_int_get(&_g_load_prog_milli) >= 0;
 }

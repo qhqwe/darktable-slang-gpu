@@ -44329,3 +44329,16 @@ msgstr "反转片（薄 / 普通密度・RDP3）"
 
 msgid "reversal slide (dense / RVP / Velvia / Kodachrome)"
 msgstr "反转片（厚 / 高密度・RVP / Velvia / Kodachrome）"
+
+msgid "show darkroom loading progress bar"
+msgstr "在暗房中显示图像加载进度条"
+
+msgid ""
+"display a live loading progress bar on the darkroom canvas when opening or reloading large images.\n"
+"disable this on fast computers if you prefer minimal canvas redraws while loading."
+msgstr ""
+"打开或重新加载大图时在暗房画布上实时显示加载进度条。\n"
+"如果电脑性能较强、希望减少加载期间的画布重绘并获得更利落的切换手感，可以关闭此开关。"
+
+msgid "not enough memory to export this ultra-large image, please close other programs or the darkroom image and try again"
+msgstr "内存不足，无法导出此超大图像，请关闭其他程序或退出暗房中的当前图片后重试"
