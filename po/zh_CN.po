@@ -44481,3 +44481,9 @@ msgid ""
 msgstr ""
 "在负片处理模块中自动通过 EXIF 识别爱普生 V700/V750（CCFL）与 V800/V850（LED）扫描底片，自动启用光源去串扰并显示对应选项。\n"
 "其他扫描仪或关闭此开关时，去串扰自动关闭且相关选项保持隐藏。"
+
+msgid "✓ infrared layer detected (not for B&W film)"
+msgstr "✓ 已检测到红外图层（黑白底片不可使用）"
+
+msgid "file does not contain an infrared layer"
+msgstr "文件不包含红外图层"

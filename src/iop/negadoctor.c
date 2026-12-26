@@ -897,6 +897,7 @@ static void _negadoctor_sample_robust_picker(dt_iop_module_t *const self,
     const float m_top = (cd_hi_top[0] + cd_hi_top[1] + cd_hi_top[2]) * (1.0f / 3.0f);
     const float m_lo  = fmaxf(0.05f, (cd_hi_lo[0] + cd_hi_lo[1] + cd_hi_lo[2]) * (1.0f / 3.0f) - 0.02f);
     const float m_hi  = m_top + 0.02f;
+    const float base_br = fmaxf(0.0f, cd_hi_top[2] - cd_hi_top[0]);
 
     const float s_lo = fmaxf(0.015f, (cd_sh_lo[0] + cd_sh_lo[1] + cd_sh_lo[2]) * (1.0f / 3.0f) + 0.008f);
     const float s_hi = fmaxf(s_lo + 0.06f, (cd_sh_hi[0] + cd_sh_hi[1] + cd_sh_hi[2]) * (1.0f / 3.0f) + 0.02f);
@@ -926,12 +927,14 @@ static void _negadoctor_sample_robust_picker(dt_iop_module_t *const self,
 
         if(m >= m_lo && m <= m_hi)
         {
-          /* Tight achromatic weighting + blue-sky highlight guard (down-weight pixels where
-             Blue density exceeds Red density so outdoor blue sky is not neutralized into warm/yellow) */
+          /* Tight achromatic weighting + relative blue-sky guard:
+             Subtract 80% of the frame's top-highlight B-R baseline so global blue casts
+             (e.g. Nikon narrowband RGB LED or deep open shade) do not suppress neutral white walls,
+             while outdoor blue sky on already-balanced scans is still down-weighted. */
           const float rel_ch = (cmax - cmin) / fmaxf(m, 0.15f);
           const float q = rel_ch / 0.12f;
           const double q2 = (double)(q * q);
-          const float sky_excess = fmaxf(0.0f, (cd[2] - cd[0]) / fmaxf(m, 0.15f));
+          const float sky_excess = fmaxf(0.0f, ((cd[2] - cd[0]) - 0.80f * base_br) / fmaxf(m, 0.15f));
           const float sq = sky_excess / 0.08f;
           const double w = 1.0 / ((1.0 + q2) * (1.0 + q2) * (1.0 + (double)(sq * sq)));
           wsum_hi[0] += w * (double)cd[0];
@@ -1786,7 +1789,22 @@ static void apply_auto_WB_high(dt_iop_module_t *self)
     const float gm = 0.5f * (log_r + log_b) - log_g;
     const float rb = 0.5f * (log_r - log_b);
     const float gm_corr = 0.85f * gm;
-    const float rb_corr = (rb > 0.0f ? 0.45f : 0.78f) * rb;
+    /* Soft-knee warm-vs-cool damping:
+       - Small warming shifts (0..0.11, R/B <= ~1.25) use gentle 0.45 damping to protect
+         outdoor blue-sky highlights from turning yellow.
+       - Large systematic blue casts (rb > 0.11, e.g. Nikon Coolscan narrowband RGB LED
+         channel-slope mismatch, deep open shade, or tungsten film in daylight) apply 0.85
+         correction to the excess cast so highlights converge cleanly to neutral white. */
+    float rb_corr;
+    if(rb > 0.0f)
+    {
+      const float knee = 0.11f;
+      rb_corr = 0.45f * fminf(rb, knee) + 0.62f * fmaxf(0.0f, rb - knee);
+    }
+    else
+    {
+      rb_corr = 0.78f * rb;
+    }
     dt_aligned_pixel_t adj = { expf(gm_corr + rb_corr), 1.0f, expf(gm_corr - rb_corr), 1.0f };
     const float amin = fmaxf(v_minf(adj), 1e-5f);
     for(int c = 0; c < 3; c++)

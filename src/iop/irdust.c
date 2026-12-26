@@ -1299,13 +1299,13 @@ static void _irdust_update_status_banner(dt_iop_module_t *self)
   {
     gtk_label_set_text(
         GTK_LABEL(g->status_label),
-        _("✓ 64-bit RGBI infrared channel detected (do not enable on silver-halide B&W film)"));
+        _("✓ infrared layer detected (not for B&W film)"));
   }
   else
   {
     gtk_label_set_text(
         GTK_LABEL(g->status_label),
-        _("ℹ no dedicated 64-bit infrared channel detected; module will safely pass through"));
+        _("file does not contain an infrared layer"));
   }
 }
 
