@@ -54,9 +54,20 @@ static gchar *_get_lib_view_path(const dt_lib_module_t *module,
                                  const dt_view_t *cv,
                                  char *suffix);
 
+gboolean dt_lib_is_retired_panel_module(const dt_lib_module_t *module)
+{
+  if(!module)
+    return FALSE;
+  return !g_strcmp0(module->plugin_name, "select")
+      || !g_strcmp0(module->plugin_name, "image");
+}
+
 gboolean dt_lib_is_visible_in_view(dt_lib_module_t *module,
                                    const dt_view_t *view)
 {
+  if(dt_lib_is_retired_panel_module(module))
+    return FALSE;
+
   if(!module->views)
   {
     dt_print(DT_DEBUG_ALWAYS,

@@ -830,6 +830,200 @@ static gboolean _is_geometry_reset_on_copy(const char *op)
              || g_strcmp0(op, "flip") == 0);
 }
 
+typedef enum _geom_slot_t
+{
+  GEOM_SLOT_CROP = 0,
+  GEOM_SLOT_FLIP = 1,
+  GEOM_SLOT_ASHIFT = 2,
+  GEOM_SLOT_CLIPPING = 3,
+  GEOM_SLOT_COUNT = 4
+} _geom_slot_t;
+
+typedef struct _geom_saved_item_t
+{
+  gboolean present;
+  int module_version;
+  int enabled;
+  void *params;
+  int params_size;
+  void *blendop_params;
+  int blendop_params_size;
+  int blendop_version;
+} _geom_saved_item_t;
+
+typedef struct _geom_snapshot_t
+{
+  _geom_saved_item_t items[GEOM_SLOT_COUNT];
+  gboolean has_any;
+} _geom_snapshot_t;
+
+static int _geom_slot_index(const char *op)
+{
+  if(!op) return -1;
+  if(g_strcmp0(op, "crop") == 0)     return GEOM_SLOT_CROP;
+  if(g_strcmp0(op, "flip") == 0)     return GEOM_SLOT_FLIP;
+  if(g_strcmp0(op, "ashift") == 0)   return GEOM_SLOT_ASHIFT;
+  if(g_strcmp0(op, "clipping") == 0) return GEOM_SLOT_CLIPPING;
+  return -1;
+}
+
+static void _free_geom_snapshot(_geom_snapshot_t *snap)
+{
+  if(!snap) return;
+  for(int i = 0; i < GEOM_SLOT_COUNT; i++)
+  {
+    g_free(snap->items[i].params);
+    g_free(snap->items[i].blendop_params);
+  }
+  memset(snap, 0, sizeof(*snap));
+}
+
+static void _snapshot_dest_custom_geometry(const dt_imgid_t src_imgid,
+                                           const dt_imgid_t dest_imgid,
+                                           _geom_snapshot_t *snap)
+{
+  memset(snap, 0, sizeof(*snap));
+  if(!dt_is_valid_imgid(dest_imgid)) return;
+
+  sqlite3_stmt *stmt = NULL;
+  gboolean same_source_file = FALSE;
+  DT_DEBUG_SQLITE3_PREPARE_V2
+    (dt_database_get(darktable.db),
+     "SELECT 1 FROM main.images AS s JOIN main.images AS d ON s.film_id = d.film_id AND s.filename = d.filename "
+     "WHERE s.id = ?1 AND d.id = ?2 LIMIT 1",
+     -1, &stmt, NULL);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, src_imgid);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, dest_imgid);
+  same_source_file = (sqlite3_step(stmt) == SQLITE_ROW);
+  sqlite3_finalize(stmt);
+
+  const dt_image_t *dimg = dt_image_cache_get(dest_imgid, 'r');
+  const dt_image_orientation_t base_orient = dimg ? dt_image_orientation(dimg) : ORIENTATION_NONE;
+  dt_image_cache_read_release(dimg);
+
+  DT_DEBUG_SQLITE3_PREPARE_V2
+    (dt_database_get(darktable.db),
+     "SELECT h.module, h.operation, h.op_params, h.enabled, h.blendop_params, h.blendop_version "
+     "FROM main.history AS h JOIN main.images AS i ON i.id = h.imgid "
+     "WHERE h.imgid = ?1 AND h.num < IFNULL(i.history_end, 0) "
+     "  AND h.operation IN ('crop', 'clipping', 'ashift', 'flip') "
+     "ORDER BY h.num ASC",
+     -1, &stmt, NULL);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, dest_imgid);
+
+  while(sqlite3_step(stmt) == SQLITE_ROW)
+  {
+    const int mod_ver = sqlite3_column_int(stmt, 0);
+    const char *op = (const char *)sqlite3_column_text(stmt, 1);
+    const void *pblob = sqlite3_column_blob(stmt, 2);
+    const int pbytes = sqlite3_column_bytes(stmt, 2);
+    const int enabled = sqlite3_column_int(stmt, 3);
+    const void *bblob = sqlite3_column_blob(stmt, 4);
+    const int bbytes = sqlite3_column_bytes(stmt, 4);
+    const int bver = sqlite3_column_int(stmt, 5);
+
+    const int slot = _geom_slot_index(op);
+    if(slot < 0 || !pblob || pbytes <= 0) continue;
+
+    gboolean is_custom = FALSE;
+    if(slot == GEOM_SLOT_CROP && enabled && pbytes >= (int)(4 * sizeof(float)))
+    {
+      const float *f = (const float *)pblob;
+      is_custom = (f[0] > 1e-4f || f[1] > 1e-4f || f[2] < 0.9999f || f[3] < 0.9999f);
+    }
+    else if(slot == GEOM_SLOT_FLIP && enabled && pbytes >= (int)sizeof(dt_image_orientation_t))
+    {
+      const dt_image_orientation_t fo = *(const dt_image_orientation_t *)pblob;
+      is_custom = same_source_file || (fo != ORIENTATION_NULL && fo != base_orient);
+    }
+    else if(slot == GEOM_SLOT_ASHIFT && enabled && pbytes >= (int)(4 * sizeof(float)))
+    {
+      const float *f = (const float *)pblob;
+      is_custom = (fabsf(f[0]) > 1e-4f || fabsf(f[1]) > 1e-4f
+                   || fabsf(f[2]) > 1e-4f || fabsf(f[3]) > 1e-4f);
+    }
+    else if(slot == GEOM_SLOT_CLIPPING && enabled && same_source_file)
+    {
+      is_custom = TRUE;
+    }
+
+    _geom_saved_item_t *it = &snap->items[slot];
+    g_free(it->params);
+    g_free(it->blendop_params);
+    memset(it, 0, sizeof(*it));
+    if(is_custom)
+    {
+      it->present = TRUE;
+      it->module_version = mod_ver;
+      it->enabled = enabled;
+      it->params_size = pbytes;
+      it->params = g_malloc((gsize)pbytes);
+      memcpy(it->params, pblob, (size_t)pbytes);
+      if(bblob && bbytes > 0)
+      {
+        it->blendop_params_size = bbytes;
+        it->blendop_params = g_malloc((gsize)bbytes);
+        memcpy(it->blendop_params, bblob, (size_t)bbytes);
+        it->blendop_version = bver;
+      }
+      snap->has_any = TRUE;
+    }
+  }
+  sqlite3_finalize(stmt);
+}
+
+static void _apply_geom_item_to_history_entry(dt_dev_history_item_t *hist,
+                                              const _geom_saved_item_t *it)
+{
+  if(!hist || !hist->module || !it || !it->present) return;
+  if(hist->module->params_size == it->params_size && hist->params && it->params)
+    memcpy(hist->params, it->params, (size_t)it->params_size);
+  if(hist->blend_params && it->blendop_params
+     && it->blendop_params_size == (int)sizeof(dt_develop_blend_params_t))
+    memcpy(hist->blend_params, it->blendop_params, sizeof(dt_develop_blend_params_t));
+  hist->enabled = it->enabled;
+}
+
+static void _append_geom_snapshot_to_dev(dt_develop_t *dev_dest,
+                                         const _geom_snapshot_t *snap,
+                                         const gboolean touched[GEOM_SLOT_COUNT])
+{
+  if(!dev_dest || !snap || !snap->has_any) return;
+  static const char *slot_ops[GEOM_SLOT_COUNT] = { "crop", "flip", "ashift", "clipping" };
+  for(int s = 0; s < GEOM_SLOT_COUNT; s++)
+  {
+    if(!snap->items[s].present || (touched && touched[s])) continue;
+    dt_iop_module_t *mod = dt_iop_get_module_from_list(dev_dest->iop, slot_ops[s]);
+    if(!mod) continue;
+    const _geom_saved_item_t *it = &snap->items[s];
+    if(mod->params_size != it->params_size) continue;
+
+    dt_dev_history_item_t *hist = malloc(sizeof(dt_dev_history_item_t));
+    if(!hist) continue;
+    hist->module = mod;
+    hist->enabled = it->enabled;
+    hist->iop_order = mod->iop_order;
+    hist->multi_priority = mod->multi_priority;
+    g_strlcpy(hist->op_name, mod->op, sizeof(hist->op_name));
+    g_strlcpy(hist->multi_name, mod->multi_name, sizeof(hist->multi_name));
+    hist->multi_name_hand_edited = mod->multi_name_hand_edited;
+    hist->forms = NULL;
+    hist->num = dev_dest->history_end;
+    hist->params = malloc((size_t)mod->params_size);
+    memcpy(hist->params, it->params, (size_t)mod->params_size);
+    hist->blend_params = malloc(sizeof(dt_develop_blend_params_t));
+    if(it->blendop_params && it->blendop_params_size == (int)sizeof(dt_develop_blend_params_t))
+      memcpy(hist->blend_params, it->blendop_params, sizeof(dt_develop_blend_params_t));
+    else if(mod->default_blendop_params)
+      memcpy(hist->blend_params, mod->default_blendop_params, sizeof(dt_develop_blend_params_t));
+    else
+      memset(hist->blend_params, 0, sizeof(dt_develop_blend_params_t));
+
+    dev_dest->history = g_list_append(dev_dest->history, hist);
+    dev_dest->history_end++;
+  }
+}
+
 static void _reset_geometry_params_to_default(dt_iop_module_t *mod,
                                               void *params,
                                               dt_develop_blend_params_t *blend_params)
@@ -868,9 +1062,18 @@ static gboolean _history_copy_and_paste_on_image_merge(const dt_imgid_t imgid,
                                                        GList *ops,
                                                        const gboolean copy_iop_order,
                                                        const gboolean copy_full,
-                                                       dt_develop_t *dev_locked)
+                                                       dt_develop_t *dev_locked,
+                                                       const _geom_snapshot_t *ext_geom_snap)
 {
   GList *modules_used = NULL;
+
+  _geom_snapshot_t local_snap = { 0 };
+  const _geom_snapshot_t *geom_snap = ext_geom_snap;
+  if(!geom_snap && imgid != dest_imgid && !copy_full)
+  {
+    _snapshot_dest_custom_geometry(imgid, dest_imgid, &local_snap);
+    geom_snap = &local_snap;
+  }
 
   dt_develop_t _dev_src = { 0 };
   dt_develop_t _dev_dest = { 0 };
@@ -997,22 +1200,53 @@ static gboolean _history_copy_and_paste_on_image_merge(const dt_imgid_t imgid,
     dt_ioppr_update_for_modules(dev_dest, mod_list, FALSE);
 
   GList *ai = autoinit_list;
+  gboolean touched_geom[GEOM_SLOT_COUNT] = { FALSE, FALSE, FALSE, FALSE };
 
   for(GList *l = mod_list; l; l = g_list_next(l))
   {
     dt_iop_module_t *mod = l->data;
     const gboolean autoinit = GPOINTER_TO_INT(ai->data);
 
-    /* Keep geometry tools (crop, clipping, ashift, flip) enabled in Active Modules
-     * on the destination image, but reset their parameters to blank defaults so
-     * previous photo framing/rotation never leaks onto another photo. */
+    /* Preserve destination image's custom framing/rotation/perspective (e.g. film-strip split frames)
+     * when pasting edits from another frame; otherwise reset geometry tools to blank defaults. */
     if(imgid != dest_imgid && !copy_full && _is_geometry_reset_on_copy(mod->op))
-      _reset_geometry_params_to_default(mod, mod->params, mod->blend_params);
+    {
+      const int slot = _geom_slot_index(mod->op);
+      if(geom_snap && slot >= 0 && geom_snap->items[slot].present)
+      {
+        if(!ext_geom_snap)
+        {
+          touched_geom[slot] = TRUE;
+          ai = g_list_next(ai);
+          continue;
+        }
+        /* In overwrite-with-ops mode, dest history was deleted before merge, so restore dest's saved item */
+        const _geom_saved_item_t *it = &geom_snap->items[slot];
+        if(it->params && mod->params_size == it->params_size)
+        {
+          memcpy(mod->params, it->params, (size_t)it->params_size);
+          mod->enabled = it->enabled;
+          if(mod->blend_params && it->blendop_params
+             && it->blendop_params_size == (int)sizeof(dt_develop_blend_params_t))
+            memcpy(mod->blend_params, it->blendop_params, sizeof(dt_develop_blend_params_t));
+          touched_geom[slot] = TRUE;
+        }
+        else
+          _reset_geometry_params_to_default(mod, mod->params, mod->blend_params);
+      }
+      else
+      {
+        _reset_geometry_params_to_default(mod, mod->params, mod->blend_params);
+      }
+    }
 
     dt_history_merge_module_into_history
       (dev_dest, dev_src, mod, &modules_used, FALSE, autoinit);
     ai = g_list_next(ai);
   }
+
+  if(ext_geom_snap && ext_geom_snap->has_any)
+    _append_geom_snapshot_to_dev(dev_dest, ext_geom_snap, touched_geom);
 
   // update iop-order list to have entries for the new modules
   if(!copy_iop_order)
@@ -1029,6 +1263,7 @@ static gboolean _history_copy_and_paste_on_image_merge(const dt_imgid_t imgid,
   dt_dev_cleanup(dev_src);
   dt_dev_cleanup(dev_dest);
 
+  _free_geom_snapshot(&local_snap);
   g_list_free(mod_list);
   g_list_free(modules_used);
   g_list_free(autoinit_list);
@@ -1045,6 +1280,10 @@ static gboolean _history_copy_and_paste_on_image_overwrite(const dt_imgid_t imgi
   sqlite3_stmt *stmt;
 
   dt_develop_t *dev_locked = _locked_masks_load(dest_imgid);
+
+  _geom_snapshot_t geom_snap = { 0 };
+  if(imgid != dest_imgid && !copy_full)
+    _snapshot_dest_custom_geometry(imgid, dest_imgid, &geom_snap);
 
   // replace history stack
   DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
@@ -1205,10 +1444,10 @@ static gboolean _history_copy_and_paste_on_image_overwrite(const dt_imgid_t imgi
       sqlite3_finalize(stmt);
     }
 
-    if(dev_locked || has_geom_reset)
+    if(dev_locked || has_geom_reset || geom_snap.has_any)
     {
-      // Load copied history so we can reset geometry module parameters to blank
-      // defaults (keeping them enabled in Active Modules) and/or restore locked masks.
+      // Load copied history so we can preserve destination split crop/flip/perspective
+      // or reset geometry module parameters to blank defaults (keeping them enabled).
       dt_develop_t _dev_dest = { 0 };
       dt_develop_t *dev_dest = &_dev_dest;
       dt_dev_init(dev_dest, FALSE);
@@ -1217,14 +1456,27 @@ static gboolean _history_copy_and_paste_on_image_overwrite(const dt_imgid_t imgi
       dt_dev_read_history_ext(dev_dest, dest_imgid, TRUE);
       dt_dev_pop_history_items_ext(dev_dest, dev_dest->history_end);
 
-      if(has_geom_reset)
+      if(has_geom_reset || geom_snap.has_any)
       {
+        gboolean touched[GEOM_SLOT_COUNT] = { FALSE, FALSE, FALSE, FALSE };
         for(const GList *h = dev_dest->history; h; h = g_list_next(h))
         {
           dt_dev_history_item_t *hist = h->data;
           if(hist && hist->module && _is_geometry_reset_on_copy(hist->module->op))
-            _reset_geometry_params_to_default(hist->module, hist->params, hist->blend_params);
+          {
+            const int slot = _geom_slot_index(hist->module->op);
+            if(slot >= 0 && geom_snap.items[slot].present)
+            {
+              _apply_geom_item_to_history_entry(hist, &geom_snap.items[slot]);
+              touched[slot] = TRUE;
+            }
+            else
+            {
+              _reset_geometry_params_to_default(hist->module, hist->params, hist->blend_params);
+            }
+          }
         }
+        _append_geom_snapshot_to_dev(dev_dest, &geom_snap, touched);
       }
 
       if(dev_locked)
@@ -1249,13 +1501,15 @@ static gboolean _history_copy_and_paste_on_image_overwrite(const dt_imgid_t imgi
         g_free(dev_locked);
       }
     }
+    _free_geom_snapshot(&geom_snap);
     return FALSE;
   }
   else
   {
     // since the history and masks where deleted we can do a merge
     const gboolean ret = _history_copy_and_paste_on_image_merge
-      (imgid, dest_imgid, ops, copy_iop_order, copy_full, dev_locked);
+      (imgid, dest_imgid, ops, copy_iop_order, copy_full, dev_locked, &geom_snap);
+    _free_geom_snapshot(&geom_snap);
     if(dev_locked)
     {
       dt_dev_cleanup(dev_locked);
@@ -1315,7 +1569,7 @@ gboolean dt_history_copy_and_paste_on_image(const dt_imgid_t imgid,
 
   const gboolean ret_val = merge
     ? _history_copy_and_paste_on_image_merge(imgid, dest_imgid, ops, copy_iop_order,
-                                             copy_full, NULL)
+                                             copy_full, NULL, NULL)
     : _history_copy_and_paste_on_image_overwrite(imgid, dest_imgid, ops, copy_iop_order, copy_full);
 
   // params travel verbatim, so raster entries they reference must too;

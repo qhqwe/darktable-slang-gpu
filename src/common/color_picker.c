@@ -25,6 +25,7 @@
 #include "develop/format.h"
 #include "develop/imageop.h"
 #include "develop/imageop_math.h"
+#include "libs/lib.h"
 
 typedef DT_ALIGNED_PIXEL uint32_t dt_aligned_weights_t[4];
 
@@ -450,10 +451,26 @@ gboolean dt_color_picker_box(dt_iop_module_t *module,
   box[2] = MAX(box[2], box[0] + 1);
   box[3] = MAX(box[3], box[1] + 1);
 
-  // FIXME: on invalid box, caller should set sample to something like
-  // NaN to flag it as invalid
-  if(box[0] >= width || box[1] >= height || box[2] < 0 || box[3] < 0)
+  // Fallback if remembered box from an uncropped/other split frame lies outside current cropped ROI
+  if(box[0] >= width || box[1] >= height || box[2] <= 0 || box[3] <= 0)
+  {
+    if(isbox && width >= 4 && height >= 4)
+    {
+      box[0] = (int)(0.03f * width);
+      box[1] = (int)(0.03f * height);
+      box[2] = MAX(box[0] + 1, (int)(0.97f * width));
+      box[3] = MAX(box[1] + 1, (int)(0.97f * height));
+      if(sample == darktable.lib->proxy.colorpicker.primary_sample
+         && dev->preview_pipe->processed_width >= 1)
+      {
+        const dt_boundingbox_t fallback_v = { 0.03f, 0.03f, 0.97f, 0.97f };
+        dt_color_picker_backtransform_box(dev, 2, fallback_v,
+                                          ((dt_colorpicker_sample_t *)sample)->box);
+      }
+      return FALSE;
+    }
     return TRUE;
+  }
 
   // clamp bounding box to roi
   box[0] = CLAMP(box[0], 0, width - 1);

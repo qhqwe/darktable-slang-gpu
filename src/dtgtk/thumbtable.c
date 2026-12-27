@@ -23,12 +23,14 @@
 #include "common/collection.h"
 #include "common/colorlabels.h"
 #include "common/debug.h"
+#include "common/grouping.h"
 #include "common/history.h"
 #include "common/image_cache.h"
 #include "common/ratings.h"
 #include "common/selection.h"
 #include "common/undo.h"
 #include "control/control.h"
+#include "control/jobs/control_jobs.h"
 #include "gui/accelerators.h"
 #include "gui/drag_and_drop.h"
 #include "gui/gtk.h"
@@ -37,6 +39,9 @@
 
 #ifdef GDK_WINDOWING_QUARTZ
 #include "osx/osx.h"
+#endif
+#ifdef _WIN32
+#include "win/dtwin.h"
 #endif
 
 static void _list_remove_thumb(gpointer user_data)
@@ -1570,6 +1575,599 @@ static gboolean _do_select_single(gpointer user_data)
   return FALSE;
 }
 
+typedef struct _thumb_ctx_t
+{
+  dt_thumbtable_t *table;
+  dt_imgid_t clicked_id;
+  dt_imgid_t group_id;
+  int group_others;
+  gboolean any_grouped;
+  GList *visible_imgs;
+  GList *all_imgs;
+  dt_view_type_flags_t view;
+} _thumb_ctx_t;
+
+static void _thumb_ctx_free(gpointer data)
+{
+  _thumb_ctx_t *ctx = (_thumb_ctx_t *)data;
+  if(!ctx) return;
+  g_list_free(ctx->visible_imgs);
+  g_list_free(ctx->all_imgs);
+  g_free(ctx);
+}
+
+static void _ctx_open_darkroom(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  _thumb_ctx_t *ctx = (_thumb_ctx_t *)user_data;
+  if(!ctx || !dt_is_valid_imgid(ctx->clicked_id)) return;
+  dt_selection_select_single(darktable.selection, ctx->clicked_id);
+  dt_control_set_mouse_over_id(ctx->clicked_id);
+  dt_ctl_switch_mode_to("darkroom");
+}
+
+static void _ctx_switch_filmstrip(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  _thumb_ctx_t *ctx = (_thumb_ctx_t *)user_data;
+  if(!ctx || !dt_is_valid_imgid(ctx->clicked_id)) return;
+  dt_selection_select_single(darktable.selection, ctx->clicked_id);
+  DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_VIEWMANAGER_THUMBTABLE_ACTIVATE, ctx->clicked_id);
+}
+
+static void _ctx_copy_history(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  _thumb_ctx_t *ctx = (_thumb_ctx_t *)user_data;
+  if(ctx && dt_is_valid_imgid(ctx->clicked_id))
+    dt_history_copy(ctx->clicked_id);
+}
+
+static void _ctx_copy_history_parts(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  _thumb_ctx_t *ctx = (_thumb_ctx_t *)user_data;
+  if(ctx && dt_is_valid_imgid(ctx->clicked_id))
+    dt_history_copy_parts(ctx->clicked_id);
+}
+
+static void _ctx_paste_history(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  _thumb_ctx_t *ctx = (_thumb_ctx_t *)user_data;
+  if(!ctx || !ctx->all_imgs) return;
+  dt_dev_undo_start_record(darktable.develop);
+  dt_control_paste_history(g_list_copy(ctx->all_imgs));
+  dt_dev_undo_end_record(darktable.develop);
+}
+
+static void _ctx_paste_history_parts(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  _thumb_ctx_t *ctx = (_thumb_ctx_t *)user_data;
+  if(!ctx || !ctx->all_imgs) return;
+  dt_dev_undo_start_record(darktable.develop);
+  dt_control_paste_parts_history(g_list_copy(ctx->all_imgs));
+  dt_dev_undo_end_record(darktable.develop);
+}
+
+static void _ctx_discard_history(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  _thumb_ctx_t *ctx = (_thumb_ctx_t *)user_data;
+  if(!ctx || !ctx->all_imgs) return;
+  const int number = g_list_length(ctx->all_imgs);
+  if(!dt_conf_get_bool("ask_before_discard")
+     || dt_gui_show_yes_no_dialog(_("delete images' history?"), "",
+          ngettext("do you really want to clear history of %d selected image?",
+                   "do you really want to clear history of %d selected images?", number),
+                                  number))
+  {
+    dt_control_discard_history(g_list_copy(ctx->all_imgs));
+    dt_control_queue_redraw_center();
+  }
+}
+
+static void _ctx_rotate_ccw(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  _thumb_ctx_t *ctx = (_thumb_ctx_t *)user_data;
+  if(ctx && ctx->all_imgs)
+    dt_control_flip_images_list(1, g_list_copy(ctx->all_imgs));
+}
+
+static void _ctx_rotate_cw(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  _thumb_ctx_t *ctx = (_thumb_ctx_t *)user_data;
+  if(ctx && ctx->all_imgs)
+    dt_control_flip_images_list(0, g_list_copy(ctx->all_imgs));
+}
+
+static void _ctx_rotate_reset(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  _thumb_ctx_t *ctx = (_thumb_ctx_t *)user_data;
+  if(ctx && ctx->all_imgs)
+    dt_control_flip_images_list(2, g_list_copy(ctx->all_imgs));
+}
+
+static void _ctx_duplicate(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  _thumb_ctx_t *ctx = (_thumb_ctx_t *)user_data;
+  if(ctx && ctx->visible_imgs)
+    dt_control_duplicate_images_list(FALSE, g_list_copy(ctx->visible_imgs));
+}
+
+static void _ctx_toggle_sequence(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  _thumb_ctx_t *ctx = (_thumb_ctx_t *)user_data;
+  if(!ctx || !dt_is_valid_imgid(ctx->group_id)) return;
+
+  const gboolean is_collapsed = (darktable.gui->grouping
+                                 && darktable.gui->expanded_group_id != ctx->group_id);
+  if(is_collapsed)
+  {
+    darktable.gui->expanded_group_id = ctx->group_id;
+  }
+  else
+  {
+    darktable.gui->grouping = TRUE;
+    dt_conf_set_bool("ui_last/grouping", TRUE);
+    darktable.gui->expanded_group_id = NO_IMGID;
+
+    const gchar *col_q = dt_collection_get_query_no_group(darktable.collection);
+    if(col_q && col_q[0])
+    {
+      sqlite3_stmt *stmt = NULL;
+      gchar *chk_q = g_strdup_printf(
+        "SELECT 1 FROM main.selected_images AS s "
+        "JOIN main.images AS i ON i.id = s.imgid "
+        "WHERE i.group_id = %d LIMIT 1",
+        ctx->group_id);
+      DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), chk_q, -1, &stmt, NULL);
+      const gboolean has_sel = (stmt && sqlite3_step(stmt) == SQLITE_ROW);
+      if(stmt) sqlite3_finalize(stmt);
+      g_free(chk_q);
+
+      if(has_sel)
+      {
+        gchar *ins_q = g_strdup_printf(
+          "INSERT OR IGNORE INTO main.selected_images (imgid) "
+          "SELECT id FROM main.images WHERE group_id = %d AND id IN (%s)",
+          ctx->group_id, col_q);
+        DT_DEBUG_SQLITE3_EXEC(dt_database_get(darktable.db), ins_q, NULL, NULL, NULL);
+        g_free(ins_q);
+        DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_SELECTION_CHANGED);
+      }
+    }
+  }
+
+  dt_collection_update_query(darktable.collection,
+                             DT_COLLECTION_CHANGE_RELOAD,
+                             DT_COLLECTION_PROP_UNDEF, NULL);
+  dt_control_queue_redraw_center();
+}
+
+static void _ctx_group(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  _thumb_ctx_t *ctx = (_thumb_ctx_t *)user_data;
+  if(!ctx || !ctx->all_imgs) return;
+
+  dt_imgid_t new_group_id = darktable.gui->grouping
+    ? darktable.gui->expanded_group_id
+    : NO_IMGID;
+  for(const GList *l = ctx->all_imgs; l; l = g_list_next(l))
+  {
+    const dt_imgid_t id = GPOINTER_TO_INT(l->data);
+    if(!dt_is_valid_imgid(new_group_id))
+      new_group_id = id;
+    dt_grouping_add_to_group(new_group_id, id);
+  }
+  darktable.gui->expanded_group_id = darktable.gui->grouping ? new_group_id : NO_IMGID;
+  dt_collection_update_query(darktable.collection,
+                             DT_COLLECTION_CHANGE_RELOAD,
+                             DT_COLLECTION_PROP_UNDEF,
+                             g_list_copy(ctx->all_imgs));
+  dt_control_queue_redraw_center();
+}
+
+static void _ctx_ungroup(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  _thumb_ctx_t *ctx = (_thumb_ctx_t *)user_data;
+  if(!ctx || !ctx->all_imgs) return;
+
+  GList *changed = NULL;
+  for(const GList *l = ctx->all_imgs; l; l = g_list_next(l))
+  {
+    const dt_imgid_t id = GPOINTER_TO_INT(l->data);
+    const dt_imgid_t new_group_id = dt_grouping_remove_from_group(id);
+    if(dt_is_valid_imgid(new_group_id))
+      changed = g_list_prepend(changed, GINT_TO_POINTER(id));
+  }
+  if(changed)
+  {
+    darktable.gui->expanded_group_id = NO_IMGID;
+    dt_collection_update_query(darktable.collection,
+                               DT_COLLECTION_CHANGE_RELOAD,
+                               DT_COLLECTION_PROP_UNDEF,
+                               g_list_reverse(changed));
+    dt_control_queue_redraw_center();
+  }
+}
+
+static void _ctx_reveal_in_fm(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  _thumb_ctx_t *ctx = (_thumb_ctx_t *)user_data;
+  if(!ctx || !dt_is_valid_imgid(ctx->clicked_id)) return;
+  char pathname[PATH_MAX] = { 0 };
+  gboolean from_cache = TRUE;
+  dt_image_full_path(ctx->clicked_id, pathname, sizeof(pathname), &from_cache);
+  if(!pathname[0]) return;
+#ifdef __APPLE__
+  const gchar *argv[] = { "/usr/bin/open", "-R", pathname, NULL };
+  g_spawn_async(NULL, (gchar **)argv, NULL, G_SPAWN_DEFAULT, NULL, NULL, NULL, NULL);
+#elif defined(_WIN32)
+  dt_win_reveal_in_explorer(pathname);
+#else
+  gchar *dir = g_path_get_dirname(pathname);
+  gchar *uri = g_filename_to_uri(dir, NULL, NULL);
+  if(uri)
+  {
+    g_app_info_launch_default_for_uri(uri, NULL, NULL);
+    g_free(uri);
+  }
+  g_free(dir);
+#endif
+}
+
+static void _ctx_move(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  _thumb_ctx_t *ctx = (_thumb_ctx_t *)user_data;
+  if(ctx && ctx->all_imgs)
+    dt_control_move_images_list(g_list_copy(ctx->all_imgs));
+}
+
+static void _ctx_copy(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  _thumb_ctx_t *ctx = (_thumb_ctx_t *)user_data;
+  if(ctx && ctx->all_imgs)
+    dt_control_copy_images_list(g_list_copy(ctx->all_imgs));
+}
+
+static void _ctx_load_xmp(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  _thumb_ctx_t *ctx = (_thumb_ctx_t *)user_data;
+  if(!ctx || !ctx->all_imgs) return;
+
+  GtkWidget *win = dt_ui_main_window(darktable.gui->ui);
+  GtkFileChooserNative *filechooser = gtk_file_chooser_native_new(
+    _("open sidecar file"), GTK_WINDOW(win), GTK_FILE_CHOOSER_ACTION_OPEN,
+    _("_open"), _("_cancel"));
+  gtk_file_chooser_set_select_multiple(GTK_FILE_CHOOSER(filechooser), FALSE);
+
+  if(g_list_is_singleton(ctx->all_imgs))
+  {
+    const dt_imgid_t imgid = GPOINTER_TO_INT(ctx->all_imgs->data);
+    const dt_image_t *img = dt_image_cache_get(imgid, 'r');
+    if(img && img->film_id != -1)
+    {
+      char pathname[PATH_MAX] = { 0 };
+      dt_image_film_roll_directory(img, pathname, sizeof(pathname));
+      gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(filechooser), pathname);
+    }
+    else
+    {
+      dt_conf_get_folder_to_file_chooser("ui_last/import_path",
+                                         GTK_FILE_CHOOSER(filechooser));
+    }
+    dt_image_cache_read_release(img);
+  }
+  else
+  {
+    dt_conf_get_folder_to_file_chooser("ui_last/import_path",
+                                       GTK_FILE_CHOOSER(filechooser));
+  }
+
+  GtkFileFilter *filter = GTK_FILE_FILTER(gtk_file_filter_new());
+  gtk_file_filter_add_pattern(filter, "*.xmp");
+  gtk_file_filter_add_pattern(filter, "*.XMP");
+  gtk_file_filter_set_name(filter, _("XMP sidecar files"));
+  gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(filechooser), filter);
+
+  filter = GTK_FILE_FILTER(gtk_file_filter_new());
+  gtk_file_filter_add_pattern(filter, "*");
+  gtk_file_filter_set_name(filter, _("all files"));
+  gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(filechooser), filter);
+
+  if(gtk_native_dialog_run(GTK_NATIVE_DIALOG(filechooser)) == GTK_RESPONSE_ACCEPT)
+  {
+    gchar *dtfilename = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(filechooser));
+    if(dt_history_load_and_apply_on_list(dtfilename, ctx->all_imgs) != 0)
+    {
+      GtkWidget *dialog = gtk_message_dialog_new(
+        GTK_WINDOW(win),
+        GTK_DIALOG_DESTROY_WITH_PARENT, GTK_MESSAGE_ERROR,
+        GTK_BUTTONS_CLOSE,
+        _("error loading file '%s'"), dtfilename);
+#ifdef GDK_WINDOWING_QUARTZ
+      dt_osx_disallow_fullscreen(dialog);
+#endif
+      gtk_dialog_run(GTK_DIALOG(dialog));
+      gtk_widget_destroy(dialog);
+    }
+    else
+    {
+      dt_control_queue_redraw_center();
+    }
+    g_free(dtfilename);
+  }
+  g_object_unref(filechooser);
+}
+
+static void _ctx_write_xmp(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  _thumb_ctx_t *ctx = (_thumb_ctx_t *)user_data;
+  if(ctx && ctx->all_imgs)
+    dt_control_write_sidecar_files_list(g_list_copy(ctx->all_imgs));
+}
+
+static void _ctx_select_all(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  dt_selection_select_all(darktable.selection);
+}
+
+static void _ctx_select_none(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  dt_selection_clear(darktable.selection);
+}
+
+static void _ctx_select_film(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  dt_selection_select_filmroll(darktable.selection);
+}
+
+static void _ctx_remove(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  _thumb_ctx_t *ctx = (_thumb_ctx_t *)user_data;
+  if(ctx && ctx->all_imgs)
+    dt_control_remove_images_list(g_list_copy(ctx->all_imgs));
+}
+
+static void _ctx_delete(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  _thumb_ctx_t *ctx = (_thumb_ctx_t *)user_data;
+  if(ctx && ctx->all_imgs)
+    dt_control_delete_images_list(g_list_copy(ctx->all_imgs));
+}
+
+static void _thumbtable_ctx_popover_closed(GtkPopover *popover, dt_thumbtable_t *table)
+{
+  if(table && table->widget
+     && g_object_get_data(G_OBJECT(table->widget), "dt-thumbtable-ctx-popover") == popover)
+    g_object_set_data(G_OBJECT(table->widget), "dt-thumbtable-ctx-popover", NULL);
+  if(!gtk_widget_in_destruction(GTK_WIDGET(popover)))
+    gtk_widget_destroy(GTK_WIDGET(popover));
+}
+
+static void _thumbtable_context_menu_popup(dt_thumbtable_t *table,
+                                           const gdouble x,
+                                           const gdouble y)
+{
+  const dt_view_type_flags_t cv = dt_view_get_current();
+  if(cv != DT_VIEW_LIGHTTABLE && cv != DT_VIEW_DARKROOM)
+    return;
+
+  if(table->sel_single_cb != 0)
+  {
+    g_source_remove(table->sel_single_cb);
+    table->sel_single_cb = 0;
+  }
+
+  GtkWidget *old_popover =
+    g_object_get_data(G_OBJECT(table->widget), "dt-thumbtable-ctx-popover");
+  if(old_popover && GTK_IS_WIDGET(old_popover))
+    gtk_widget_destroy(old_popover);
+  g_object_set_data(G_OBJECT(table->widget), "dt-thumbtable-ctx-popover", NULL);
+
+  dt_thumbnail_t *clicked_th = _thumb_get_at_pos(table, (int)x, (int)y);
+  const dt_imgid_t id = clicked_th ? clicked_th->imgid : dt_control_get_mouse_over_id();
+
+  _thumb_ctx_t *ctx = g_malloc0(sizeof(_thumb_ctx_t));
+  ctx->table = table;
+  ctx->clicked_id = id;
+  ctx->view = cv;
+
+  if(dt_is_valid_imgid(id))
+  {
+    sqlite3_stmt *stmt = NULL;
+    DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+      "SELECT 1 FROM main.selected_images WHERE imgid = ?1 LIMIT 1", -1, &stmt, NULL);
+    sqlite3_bind_int(stmt, 1, id);
+    const gboolean already_sel = (stmt && sqlite3_step(stmt) == SQLITE_ROW);
+    if(stmt) sqlite3_finalize(stmt);
+
+    if(!already_sel)
+    {
+      dt_selection_select_single(darktable.selection, id);
+      table->key_pos = id;
+    }
+    dt_control_set_mouse_over_id(id);
+
+    ctx->visible_imgs = dt_selection_get_list(darktable.selection, TRUE, TRUE);
+    if(!ctx->visible_imgs)
+      ctx->visible_imgs = g_list_append(NULL, GINT_TO_POINTER(id));
+
+    ctx->all_imgs = dt_selection_get_list(darktable.selection, FALSE, TRUE);
+    if(!ctx->all_imgs)
+      ctx->all_imgs = g_list_append(NULL, GINT_TO_POINTER(id));
+    else if(!g_list_find(ctx->all_imgs, GINT_TO_POINTER(id)))
+      ctx->all_imgs = g_list_prepend(ctx->all_imgs, GINT_TO_POINTER(id));
+
+    const dt_image_t *cimg = dt_image_cache_get(id, 'r');
+    if(cimg)
+    {
+      ctx->group_id = cimg->group_id;
+      dt_image_cache_read_release(cimg);
+      ctx->group_others = dt_grouping_count_others(ctx->group_id, id);
+    }
+
+    for(const GList *l = ctx->all_imgs; l; l = g_list_next(l))
+    {
+      const dt_imgid_t gid_check_id = GPOINTER_TO_INT(l->data);
+      const dt_image_t *img = dt_image_cache_get(gid_check_id, 'r');
+      if(img)
+      {
+        const dt_imgid_t gid = img->group_id;
+        dt_image_cache_read_release(img);
+        if(dt_grouping_count_others(gid, gid_check_id) > 0)
+        {
+          ctx->any_grouped = TRUE;
+          break;
+        }
+      }
+    }
+  }
+
+  GtkWidget *main_window = dt_ui_main_window(darktable.gui->ui);
+  GSimpleActionGroup *action_group = g_simple_action_group_new();
+  const GActionEntry entries[] = {
+    { "open_darkroom",      _ctx_open_darkroom,      NULL, NULL, NULL },
+    { "switch_filmstrip",   _ctx_switch_filmstrip,   NULL, NULL, NULL },
+    { "copy_history",       _ctx_copy_history,       NULL, NULL, NULL },
+    { "copy_history_parts", _ctx_copy_history_parts, NULL, NULL, NULL },
+    { "paste_history",      _ctx_paste_history,      NULL, NULL, NULL },
+    { "paste_history_parts",_ctx_paste_history_parts,NULL, NULL, NULL },
+    { "discard_history",    _ctx_discard_history,    NULL, NULL, NULL },
+    { "rotate_ccw",         _ctx_rotate_ccw,         NULL, NULL, NULL },
+    { "rotate_cw",          _ctx_rotate_cw,          NULL, NULL, NULL },
+    { "rotate_reset",       _ctx_rotate_reset,       NULL, NULL, NULL },
+    { "duplicate",          _ctx_duplicate,          NULL, NULL, NULL },
+    { "toggle_sequence",    _ctx_toggle_sequence,    NULL, NULL, NULL },
+    { "group",              _ctx_group,              NULL, NULL, NULL },
+    { "ungroup",            _ctx_ungroup,            NULL, NULL, NULL },
+    { "reveal_in_fm",       _ctx_reveal_in_fm,       NULL, NULL, NULL },
+    { "move",               _ctx_move,               NULL, NULL, NULL },
+    { "copy",               _ctx_copy,               NULL, NULL, NULL },
+    { "load_xmp",           _ctx_load_xmp,           NULL, NULL, NULL },
+    { "write_xmp",          _ctx_write_xmp,          NULL, NULL, NULL },
+    { "select_all",         _ctx_select_all,         NULL, NULL, NULL },
+    { "select_none",        _ctx_select_none,        NULL, NULL, NULL },
+    { "select_film",        _ctx_select_film,        NULL, NULL, NULL },
+    { "remove",             _ctx_remove,             NULL, NULL, NULL },
+    { "delete",             _ctx_delete,             NULL, NULL, NULL },
+  };
+  g_action_map_add_action_entries(G_ACTION_MAP(action_group), entries, G_N_ELEMENTS(entries), ctx);
+  g_object_set_data_full(G_OBJECT(action_group), "dt-thumb-ctx", ctx, _thumb_ctx_free);
+
+  const dt_imgid_t copied_id = darktable.view_manager->copy_paste.copied_imageid;
+  const gboolean can_paste = dt_is_valid_imgid(copied_id)
+    && (g_list_length(ctx->all_imgs) > 1 || copied_id != id);
+  GAction *paste_act = g_action_map_lookup_action(G_ACTION_MAP(action_group), "paste_history");
+  GAction *paste_parts_act = g_action_map_lookup_action(G_ACTION_MAP(action_group), "paste_history_parts");
+  if(paste_act) g_simple_action_set_enabled(G_SIMPLE_ACTION(paste_act), can_paste);
+  if(paste_parts_act) g_simple_action_set_enabled(G_SIMPLE_ACTION(paste_parts_act), can_paste);
+
+  gtk_widget_insert_action_group(main_window, "thumbctx", G_ACTION_GROUP(action_group));
+  g_object_unref(action_group);
+
+  GMenu *menu = g_menu_new();
+  if(!dt_is_valid_imgid(id))
+  {
+    g_menu_append(menu, _("select all"), "thumbctx.select_all");
+    g_menu_append(menu, _("select none"), "thumbctx.select_none");
+  }
+  else
+  {
+    if(cv == DT_VIEW_LIGHTTABLE)
+    {
+      GMenu *sec_open = g_menu_new();
+      g_menu_append(sec_open, _("open in darkroom"), "thumbctx.open_darkroom");
+      g_menu_append_section(menu, NULL, G_MENU_MODEL(sec_open));
+      g_object_unref(sec_open);
+    }
+    else if(cv == DT_VIEW_DARKROOM && id != darktable.develop->image_storage.id)
+    {
+      GMenu *sec_open = g_menu_new();
+      g_menu_append(sec_open, _("switch to this image"), "thumbctx.switch_filmstrip");
+      g_menu_append_section(menu, NULL, G_MENU_MODEL(sec_open));
+      g_object_unref(sec_open);
+    }
+
+    GMenu *sec_hist = g_menu_new();
+    g_menu_append(sec_hist, _("copy develop settings"), "thumbctx.copy_history");
+    g_menu_append(sec_hist, _("selective copy settings..."), "thumbctx.copy_history_parts");
+    g_menu_append(sec_hist, _("paste develop settings"), "thumbctx.paste_history");
+    g_menu_append(sec_hist, _("selective paste settings..."), "thumbctx.paste_history_parts");
+    g_menu_append(sec_hist, _("reset develop settings"), "thumbctx.discard_history");
+    g_menu_append_section(menu, NULL, G_MENU_MODEL(sec_hist));
+    g_object_unref(sec_hist);
+
+    GMenu *sec_rot = g_menu_new();
+    g_menu_append(sec_rot, _("rotate 90° left"), "thumbctx.rotate_ccw");
+    g_menu_append(sec_rot, _("rotate 90° right"), "thumbctx.rotate_cw");
+    g_menu_append(sec_rot, _("reset rotation"), "thumbctx.rotate_reset");
+    g_menu_append_section(menu, NULL, G_MENU_MODEL(sec_rot));
+    g_object_unref(sec_rot);
+
+    GMenu *sec_seq = g_menu_new();
+    g_menu_append(sec_seq, _("create virtual copy"), "thumbctx.duplicate");
+    if(cv == DT_VIEW_LIGHTTABLE && darktable.gui->grouping && ctx->group_others > 0)
+    {
+      const gboolean is_expanded = (darktable.gui->expanded_group_id == ctx->group_id);
+      g_menu_append(sec_seq,
+                    is_expanded ? _("collapse sequence") : _("expand sequence"),
+                    "thumbctx.toggle_sequence");
+    }
+    if(g_list_length(ctx->all_imgs) > 1)
+      g_menu_append(sec_seq, _("group into sequence"), "thumbctx.group");
+    if(ctx->any_grouped)
+      g_menu_append(sec_seq, _("ungroup sequence"), "thumbctx.ungroup");
+    g_menu_append_section(menu, NULL, G_MENU_MODEL(sec_seq));
+    g_object_unref(sec_seq);
+
+    GMenu *sec_file = g_menu_new();
+#ifdef __APPLE__
+    g_menu_append(sec_file, _("reveal in Finder"), "thumbctx.reveal_in_fm");
+#elif defined(_WIN32)
+    g_menu_append(sec_file, _("show in Explorer"), "thumbctx.reveal_in_fm");
+#else
+    g_menu_append(sec_file, _("show in file manager"), "thumbctx.reveal_in_fm");
+#endif
+
+    GMenu *sub_more = g_menu_new();
+    g_menu_append(sub_more, _("move to folder..."), "thumbctx.move");
+    g_menu_append(sub_more, _("copy to folder..."), "thumbctx.copy");
+    g_menu_append(sub_more, _("load XMP sidecar..."), "thumbctx.load_xmp");
+    g_menu_append(sub_more, _("write XMP sidecar"), "thumbctx.write_xmp");
+    g_menu_append(sub_more, _("select entire film roll"), "thumbctx.select_film");
+    g_menu_append(sub_more, _("select all"), "thumbctx.select_all");
+    g_menu_append_submenu(sec_file, _("more actions"), G_MENU_MODEL(sub_more));
+    g_object_unref(sub_more);
+
+    g_menu_append(sec_file, _("remove from library"), "thumbctx.remove");
+    if(dt_conf_get_bool("send_to_trash"))
+    {
+#ifdef __APPLE__
+      g_menu_append(sec_file, _("delete from disk (move to Trash)..."), "thumbctx.delete");
+#else
+      g_menu_append(sec_file, _("delete from disk (move to Recycle Bin)..."), "thumbctx.delete");
+#endif
+    }
+    else
+    {
+      g_menu_append(sec_file, _("delete permanently from disk..."), "thumbctx.delete");
+    }
+    g_menu_append_section(menu, NULL, G_MENU_MODEL(sec_file));
+    g_object_unref(sec_file);
+  }
+
+  gint ax = (gint)x;
+  gint ay = (gint)y;
+  GtkWidget *anchor = table->widget;
+  if(main_window && gtk_widget_translate_coordinates(table->widget, main_window, (gint)x, (gint)y, &ax, &ay))
+    anchor = main_window;
+
+  GtkWidget *popover_menu = dt_gui_popover_menu_from_model(anchor, menu);
+  g_object_unref(menu);
+  g_object_set_data(G_OBJECT(table->widget), "dt-thumbtable-ctx-popover", popover_menu);
+  g_signal_connect(popover_menu, "closed", G_CALLBACK(_thumbtable_ctx_popover_closed), table);
+
+  GdkRectangle rect = { ax, ay, 1, 1 };
+  gtk_popover_set_pointing_to(GTK_POPOVER(popover_menu), &rect);
+  gtk_popover_popup(GTK_POPOVER(popover_menu));
+}
+
 static void _event_button_press_cb(GtkGestureSingle *gesture,
                                      gint n_press,
                                      gdouble x,
@@ -1580,6 +2178,18 @@ static void _event_button_press_cb(GtkGestureSingle *gesture,
 
   const guint button = gtk_gesture_single_get_current_button(gesture);
   const dt_imgid_t id = dt_control_get_mouse_over_id();
+
+  if(button == GDK_BUTTON_SECONDARY && n_press == 1)
+  {
+    if(table->mode == DT_THUMBTABLE_MODE_FILEMANAGER
+       || table->mode == DT_THUMBTABLE_MODE_ZOOM
+       || table->mode == DT_THUMBTABLE_MODE_FILMSTRIP)
+    {
+      _thumbtable_context_menu_popup(table, x, y);
+      dt_gui_claim(gesture);
+      return;
+    }
+  }
 
   if(button == GDK_BUTTON_PRIMARY && n_press == 2)
   {
@@ -1828,6 +2438,9 @@ static void _event_button_release_cb(GtkGestureSingle *gesture,
   //  Left now if not in zoom mode
 
   if(table->mode != DT_THUMBTABLE_MODE_ZOOM)
+    return;
+
+  if(gtk_gesture_single_get_current_button(gesture) != GDK_BUTTON_PRIMARY)
     return;
 
   // in some case, image_over_id can get out of sync at the end of dragging

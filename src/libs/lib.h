@@ -284,6 +284,9 @@ gboolean dt_handle_dialog_enter(GtkEventControllerKey *key,
                                 GdkModifierType state,
                                 gpointer data);
 
+/** utility panels retired from the side panel UI while keeping their actions/shortcuts active */
+gboolean dt_lib_is_retired_panel_module(const struct dt_lib_module_t *module);
+
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent

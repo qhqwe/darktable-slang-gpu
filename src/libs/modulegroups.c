@@ -46,6 +46,11 @@
 
 DT_MODULE(1)
 
+static inline gboolean _is_merged_into_crop_ui(const char *op)
+{
+  return op && (g_strcmp0(op, "flip") == 0 || g_strcmp0(op, "ashift") == 0);
+}
+
 // the T_ macros are for the translation engine to take them into account
 #define FALLBACK_PRESET_NAME     "workflow: scene-referred"
 #define T_FALLBACK_PRESET_NAME _("workflow: scene-referred")
@@ -940,6 +945,13 @@ static void _lib_modulegroups_update_iop_visibility(dt_lib_module_t *self)
       /* skip modules without an gui */
       if(dt_iop_is_hidden(module)) continue;
 
+      if(_is_merged_into_crop_ui(module->op))
+      {
+        if(dt_dev_gui_module() == module) dt_iop_request_focus(NULL);
+        if(w) gtk_widget_hide(w);
+        continue;
+      }
+
       // do not show non-active modules
       // we don't want the user to mess with those
       if(module->iop_order == INT_MAX)
@@ -1326,7 +1338,8 @@ static gchar *_preset_retrieve_old_layout_updated()
     {
       dt_iop_module_so_t *module = modules->data;
 
-      if(!dt_iop_so_is_hidden(module) && !(module->flags() & IOP_FLAGS_DEPRECATED))
+      if(!dt_iop_so_is_hidden(module) && !_is_merged_into_crop_ui(module->op)
+         && !(module->flags() & IOP_FLAGS_DEPRECATED))
       {
         // get previous visibility values
         const int group = module->default_group();
@@ -1385,7 +1398,8 @@ static gchar *_preset_retrieve_old_layout(const char *list, const char *list_fav
     {
       dt_iop_module_so_t *module = modules->data;
 
-      if(!dt_iop_so_is_hidden(module) && !(module->flags() & IOP_FLAGS_DEPRECATED))
+      if(!dt_iop_so_is_hidden(module) && !_is_merged_into_crop_ui(module->op)
+         && !(module->flags() & IOP_FLAGS_DEPRECATED))
       {
         gchar *search = g_strdup_printf("|%s|", module->op);
         gchar *key;
@@ -2586,7 +2600,8 @@ static void _manage_module_add_popup(GtkWidget *widget,
   {
     dt_iop_module_so_t *module = modules->data;
 
-    if(!dt_iop_so_is_hidden(module) && !(module->flags() & IOP_FLAGS_DEPRECATED))
+    if(!dt_iop_so_is_hidden(module) && !_is_merged_into_crop_ui(module->op)
+       && !(module->flags() & IOP_FLAGS_DEPRECATED))
     {
       if(!g_list_find_custom(gr->modules, module->op, _iop_compare))
       {

@@ -163,6 +163,12 @@ typedef struct dt_iop_negadoctor_gui_data_t
   gboolean has_robust_stats;
   gboolean has_robust_hi_density;
   gboolean has_robust_lo_density;
+  /* Full-strip preview input buffer captured while crop/split is focused */
+  float *preview_strip_buf;
+  size_t preview_strip_cap;
+  int preview_strip_w;
+  int preview_strip_h;
+  dt_imgid_t preview_strip_imgid;
 } dt_iop_negadoctor_gui_data_t;
 
 
@@ -976,6 +982,40 @@ static void _negadoctor_sample_robust_picker(dt_iop_module_t *const self,
   free(hist);
 }
 
+static void _negadoctor_capture_strip_preview(dt_iop_module_t *const self,
+                                            dt_dev_pixelpipe_iop_t *const piece,
+                                            const float *const in,
+                                            const dt_iop_roi_t *const roi_in)
+{
+  dt_iop_negadoctor_gui_data_t *const g = self ? self->gui_data : NULL;
+  if(!g || !self->dev || !self->dev->gui_attached
+     || !piece || piece->pipe != self->dev->preview_pipe
+     || !self->dev->gui_module || !dt_iop_module_is(self->dev->gui_module, "crop")
+     || !in || roi_in->width < 16 || roi_in->height < 16)
+    return;
+
+  const size_t nfloats = (size_t)roi_in->width * roi_in->height * 4;
+  dt_iop_gui_enter_critical_section(self);
+  if(g->preview_strip_cap < nfloats)
+  {
+    float *nb = (float *)dt_alloc_align_float(nfloats);
+    if(nb)
+    {
+      dt_free_align(g->preview_strip_buf);
+      g->preview_strip_buf = nb;
+      g->preview_strip_cap = nfloats;
+    }
+  }
+  if(g->preview_strip_buf && g->preview_strip_cap >= nfloats)
+  {
+    memcpy(g->preview_strip_buf, in, nfloats * sizeof(float));
+    g->preview_strip_w = roi_in->width;
+    g->preview_strip_h = roi_in->height;
+    g->preview_strip_imgid = piece->pipe->image.id;
+  }
+  dt_iop_gui_leave_critical_section(self);
+}
+
 void process(dt_iop_module_t *const self, dt_dev_pixelpipe_iop_t *const piece,
              const void *const restrict ivoid, void *const restrict ovoid,
              const dt_iop_roi_t *const restrict roi_in, const dt_iop_roi_t *const restrict roi_out)
@@ -986,6 +1026,7 @@ void process(dt_iop_module_t *const self, dt_dev_pixelpipe_iop_t *const piece,
   const float *const restrict in = (float *)ivoid;
   float *const restrict out = (float *)ovoid;
 
+  _negadoctor_capture_strip_preview(self, piece, in, roi_in);
   _negadoctor_sample_robust_picker(self, piece, in, roi_in);
 
   DT_OMP_FOR()
@@ -1060,6 +1101,7 @@ int process_gpu(dt_iop_module_t *const self,
                 const dt_iop_roi_t *const roi_in,
                 const dt_iop_roi_t *const roi_out)
 {
+  _negadoctor_capture_strip_preview(self, piece, (const float *)i, roi_in);
   _negadoctor_sample_robust_picker(self, piece, (const float *)i, roi_in);
   const dt_iop_negadoctor_data_t *const d = piece->data;
   const size_t row_bytes = (size_t)roi_in->width * 4 * sizeof(float);
@@ -1936,6 +1978,11 @@ void color_picker_apply(dt_iop_module_t *self, GtkWidget *picker,
   DT_GUARD_GUI_UPDATE();
   dt_iop_negadoctor_gui_data_t *g = self->gui_data;
 
+  if(!g->has_robust_stats
+     && (!isfinite(self->picked_color_min[0]) || self->picked_color_min[0] > 1e6f
+         || !isfinite(self->picked_color_max[0]) || self->picked_color_max[0] <= 0.0f))
+    return;
+
   if     (picker == g->Dmin_sampler)
     apply_auto_Dmin(self);
   else if(picker == g->WB_high_sampler)
@@ -1952,6 +1999,364 @@ void color_picker_apply(dt_iop_module_t *self, GtkWidget *picker,
     apply_auto_black(self);
   else
     dt_print(DT_DEBUG_ALWAYS, "[negadoctor] unknown color picker");
+}
+
+/* Shared per-frame auto D_max + highlight/shadow WB estimator for Film-Strip Splitter
+ * Samples strictly inside an 8% safe inner margin of each frame box to exclude black borders. */
+static gboolean _negadoctor_auto_box_proxy(const dt_image_t *img,
+                                           const float *linear_rgba,
+                                           const int buf_w,
+                                           const int buf_h,
+                                           const float x0_norm,
+                                           const float y0_norm,
+                                           const float x1_norm,
+                                           const float y1_norm,
+                                           void *inout_neg_params,
+                                           const int32_t neg_params_size)
+{
+  if(!inout_neg_params || neg_params_size != (int32_t)sizeof(dt_iop_negadoctor_params_t))
+    return FALSE;
+
+  /* Prefer negadoctor's own pre-inversion preview buffer (matching exact colorin space),
+     falling back to crop's linear_rgba snapshot when unavailable. */
+  float *owned_buf = NULL;
+  const float *src_rgba = linear_rgba;
+  int src_w = buf_w;
+  int src_h = buf_h;
+  if(img && darktable.develop && darktable.develop->gui_attached)
+  {
+    for(GList *iter = darktable.develop->iop; iter; iter = g_list_next(iter))
+    {
+      dt_iop_module_t *mod = (dt_iop_module_t *)iter->data;
+      if(dt_iop_module_is(mod, "negadoctor") && mod->gui_data)
+      {
+        dt_iop_negadoctor_gui_data_t *ng = (dt_iop_negadoctor_gui_data_t *)mod->gui_data;
+        dt_iop_gui_enter_critical_section(mod);
+        if(ng->preview_strip_buf && ng->preview_strip_imgid == img->id
+           && ng->preview_strip_w >= 16 && ng->preview_strip_h >= 16)
+        {
+          const size_t nf = (size_t)ng->preview_strip_w * ng->preview_strip_h * 4;
+          owned_buf = (float *)malloc(nf * sizeof(float));
+          if(owned_buf)
+          {
+            memcpy(owned_buf, ng->preview_strip_buf, nf * sizeof(float));
+            src_rgba = owned_buf;
+            src_w = ng->preview_strip_w;
+            src_h = ng->preview_strip_h;
+          }
+        }
+        dt_iop_gui_leave_critical_section(mod);
+        break;
+      }
+    }
+  }
+
+  if(!src_rgba || src_w < 8 || src_h < 8)
+  {
+    free(owned_buf);
+    return FALSE;
+  }
+
+  dt_iop_negadoctor_params_t *const p = (dt_iop_negadoctor_params_t *)inout_neg_params;
+
+  /* Inset 8% safe margin on all 4 sides to exclude black film borders, sprockets & edge text */
+  const float bw = fmaxf(0.02f, x1_norm - x0_norm);
+  const float bh = fmaxf(0.02f, y1_norm - y0_norm);
+  const float ix0 = CLAMP(x0_norm + 0.08f * bw, 0.0f, 1.0f);
+  const float iy0 = CLAMP(y0_norm + 0.08f * bh, 0.0f, 1.0f);
+  const float ix1 = CLAMP(x1_norm - 0.08f * bw, ix0 + 0.01f, 1.0f);
+  const float iy1 = CLAMP(y1_norm - 0.08f * bh, iy0 + 0.01f, 1.0f);
+
+  const int x0 = CLAMP((int)floorf(ix0 * src_w), 0, src_w - 1);
+  const int y0 = CLAMP((int)floorf(iy0 * src_h), 0, src_h - 1);
+  const int x1 = CLAMP((int)ceilf(ix1 * src_w), x0 + 1, src_w);
+  const int y1 = CLAMP((int)ceilf(iy1 * src_h), y0 + 1, src_h);
+
+  uint32_t *hist = (uint32_t *)calloc(3 * DT_NEGADOCTOR_HIST_BINS, sizeof(uint32_t));
+  if(!hist)
+  {
+    free(owned_buf);
+    return FALSE;
+  }
+
+  const float log_min = log10f(DT_NEGADOCTOR_HIST_MIN);
+  const float log_max = log10f(DT_NEGADOCTOR_HIST_MAX);
+  const float inv_span = (float)(DT_NEGADOCTOR_HIST_BINS - 1) / (log_max - log_min);
+  size_t valid_count[3] = { 0, 0, 0 };
+
+  const int step_x = MAX(1, (x1 - x0) / 240);
+  const int step_y = MAX(1, (y1 - y0) / 240);
+  for(int y = y0; y < y1; y += step_y)
+  {
+    const float *row = src_rgba + (size_t)y * src_w * 4;
+    for(int x = x0; x < x1; x += step_x)
+    {
+      const float *px = row + (size_t)x * 4;
+      for(int c = 0; c < 3; c++)
+      {
+        const float v = px[c];
+        if(!(v > DT_NEGADOCTOR_HIST_MIN) || !isfinite(v)) continue;
+        const float lv = (v >= DT_NEGADOCTOR_HIST_MAX) ? log_max : log10f(v);
+        const int bin = CLAMP((int)((lv - log_min) * inv_span + 0.5f), 0, DT_NEGADOCTOR_HIST_BINS - 1);
+        hist[c * DT_NEGADOCTOR_HIST_BINS + bin]++;
+        valid_count[c]++;
+      }
+    }
+  }
+
+  gboolean ok = TRUE;
+  const float bin_step = (log_max - log_min) / (float)(DT_NEGADOCTOR_HIST_BINS - 1);
+  float robust_min[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+  float hi_zone_trans[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+  float lo_zone_trans[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+  float robust_max[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+  for(int c = 0; c < 3; c++)
+  {
+    if(valid_count[c] < 16)
+    {
+      ok = FALSE;
+      break;
+    }
+    const size_t target_low     = (size_t)((double)valid_count[c] * DT_NEGADOCTOR_LOW_PCT);
+    const size_t target_hi_zone = (size_t)((double)valid_count[c] * 0.06);
+    const size_t target_lo_zone = (size_t)((double)valid_count[c] * 0.78);
+    const size_t target_high    = (size_t)((double)valid_count[c] * DT_NEGADOCTOR_HIGH_PCT);
+    const uint32_t *ch = hist + c * DT_NEGADOCTOR_HIST_BINS;
+    size_t acc = 0;
+    int low_bin = 0, hi_zone_bin = 0, lo_zone_bin = DT_NEGADOCTOR_HIST_BINS - 1, high_bin = DT_NEGADOCTOR_HIST_BINS - 1;
+    gboolean found_low = FALSE, found_hi_zone = FALSE, found_lo_zone = FALSE;
+    for(int b = 0; b < DT_NEGADOCTOR_HIST_BINS; b++)
+    {
+      acc += ch[b];
+      if(!found_low && acc > target_low)         { low_bin = b;     found_low = TRUE; }
+      if(!found_hi_zone && acc > target_hi_zone) { hi_zone_bin = b; found_hi_zone = TRUE; }
+      if(!found_lo_zone && acc > target_lo_zone) { lo_zone_bin = b; found_lo_zone = TRUE; }
+      if(acc > target_high)                      { high_bin = b;    break; }
+    }
+    robust_min[c]    = powf(10.0f, log_min + (float)low_bin * bin_step);
+    hi_zone_trans[c] = powf(10.0f, log_min + (float)hi_zone_bin * bin_step);
+    lo_zone_trans[c] = powf(10.0f, log_min + (float)lo_zone_bin * bin_step);
+    robust_max[c]    = powf(10.0f, log_min + (float)high_bin * bin_step);
+  }
+  free(hist);
+  if(!ok)
+  {
+    free(owned_buf);
+    return FALSE;
+  }
+
+  const dt_iop_negadoctor_scanner_t eff_scanner = _negadoctor_resolve_scanner(p, img);
+
+  /* Sample highlight-zone and shadow-zone densities inside the 8% safe area */
+  gboolean have_hi_d = FALSE, have_lo_d = FALSE;
+  dt_aligned_pixel_t corr_d_hi = { 0 }, corr_d_lo = { 0 };
+  if(p->film_stock == DT_FILMSTOCK_COLOR)
+  {
+    dt_aligned_pixel_t cd_hi_top = { 0 }, cd_hi_lo = { 0 }, cd_sh_hi = { 0 }, cd_sh_lo = { 0 };
+    _negadoctor_compute_density(p, eff_scanner, robust_min, cd_hi_top);
+    _negadoctor_compute_density(p, eff_scanner, hi_zone_trans, cd_hi_lo);
+    _negadoctor_compute_density(p, eff_scanner, lo_zone_trans, cd_sh_hi);
+    _negadoctor_compute_density(p, eff_scanner, robust_max, cd_sh_lo);
+
+    const float m_top = (cd_hi_top[0] + cd_hi_top[1] + cd_hi_top[2]) * (1.0f / 3.0f);
+    const float m_lo  = fmaxf(0.05f, (cd_hi_lo[0] + cd_hi_lo[1] + cd_hi_lo[2]) * (1.0f / 3.0f) - 0.02f);
+    const float m_hi  = m_top + 0.02f;
+    const float base_br = fmaxf(0.0f, cd_hi_top[2] - cd_hi_top[0]);
+
+    const float s_lo = fmaxf(0.015f, (cd_sh_lo[0] + cd_sh_lo[1] + cd_sh_lo[2]) * (1.0f / 3.0f) + 0.008f);
+    const float s_hi = fmaxf(s_lo + 0.06f, (cd_sh_hi[0] + cd_sh_hi[1] + cd_sh_hi[2]) * (1.0f / 3.0f) + 0.02f);
+
+    double wsum_hi[3] = { 0.0, 0.0, 0.0 }, tw_hi = 0.0;
+    double wsum_lo[3] = { 0.0, 0.0, 0.0 }, tw_lo = 0.0;
+    for(int y = y0; y < y1; y += step_y)
+    {
+      const float *row_base = src_rgba + (size_t)y * src_w * 4;
+      for(int x = x0; x < x1; x += step_x)
+      {
+        const float *px = row_base + (size_t)x * 4;
+        if(!(px[0] > DT_NEGADOCTOR_HIST_MIN) || !(px[1] > DT_NEGADOCTOR_HIST_MIN) || !(px[2] > DT_NEGADOCTOR_HIST_MIN)
+           || px[0] >= 0.94f || px[1] >= 0.94f || px[2] >= 0.94f)
+          continue;
+
+        dt_aligned_pixel_t cd = { 0 };
+        _negadoctor_compute_density(p, eff_scanner, px, cd);
+        const float m = (cd[0] + cd[1] + cd[2]) * (1.0f / 3.0f);
+        const float cmax = fmaxf(cd[0], fmaxf(cd[1], cd[2]));
+        const float cmin = fminf(cd[0], fminf(cd[1], cd[2]));
+
+        if(m >= m_lo && m <= m_hi)
+        {
+          const float rel_ch = (cmax - cmin) / fmaxf(m, 0.15f);
+          const float q = rel_ch / 0.12f;
+          const double q2 = (double)(q * q);
+          const float sky_excess = fmaxf(0.0f, ((cd[2] - cd[0]) - 0.80f * base_br) / fmaxf(m, 0.15f));
+          const float sq = sky_excess / 0.08f;
+          const double w = 1.0 / ((1.0 + q2) * (1.0 + q2) * (1.0 + (double)(sq * sq)));
+          wsum_hi[0] += w * (double)cd[0];
+          wsum_hi[1] += w * (double)cd[1];
+          wsum_hi[2] += w * (double)cd[2];
+          tw_hi += w;
+        }
+        if(m >= s_lo && m <= s_hi)
+        {
+          const float rel_ch = (cmax - cmin) / fmaxf(m, 0.08f);
+          const float q = rel_ch / 0.30f;
+          const double w = 1.0 / (1.0 + (double)(q * q));
+          wsum_lo[0] += w * (double)cd[0];
+          wsum_lo[1] += w * (double)cd[1];
+          wsum_lo[2] += w * (double)cd[2];
+          tw_lo += w;
+        }
+      }
+    }
+    if(tw_hi > 1e-6)
+    {
+      corr_d_hi[0] = (float)(wsum_hi[0] / tw_hi);
+      corr_d_hi[1] = (float)(wsum_hi[1] / tw_hi);
+      corr_d_hi[2] = (float)(wsum_hi[2] / tw_hi);
+      have_hi_d = TRUE;
+    }
+    if(tw_lo > 1e-6)
+    {
+      corr_d_lo[0] = (float)(wsum_lo[0] / tw_lo);
+      corr_d_lo[1] = (float)(wsum_lo[1] / tw_lo);
+      corr_d_lo[2] = (float)(wsum_lo[2] / tw_lo);
+      have_lo_d = TRUE;
+    }
+  }
+  free(owned_buf);
+
+  dt_aligned_pixel_t d_peak = { 0 };
+  _negadoctor_compute_density(p, eff_scanner, robust_min, d_peak);
+
+  if(p->film_stock != DT_FILMSTOCK_COLOR)
+  {
+    p->D_max = CLAMP(v_maxf(d_peak), 0.15f, 6.0f);
+    return TRUE;
+  }
+
+  float base_wb_low[4], base_wb_high[4];
+  memcpy(base_wb_low, p->wb_low, sizeof(base_wb_low));
+  memcpy(base_wb_high, p->wb_high, sizeof(base_wb_high));
+  if(have_lo_d)
+    for(int c = 0; c < 4; c++) p->wb_low[c] = 1.0f;
+  if(have_hi_d)
+    for(int c = 0; c < 4; c++) p->wb_high[c] = 1.0f;
+
+  const float eff_off = _negadoctor_eff_offset(p->offset);
+  for(int pass = 0; pass < 2; pass++)
+  {
+    /* 1. D_max */
+    dt_aligned_pixel_t dm_rgb = { d_peak[0], d_peak[1], d_peak[2], 0.0f };
+    if(p->engine != DT_NEGADOCTOR_ENGINE_CLASSIC)
+    {
+      for(int c = 0; c < 3; c++)
+      {
+        const float off_term = p->wb_high[c] * (p->offset + eff_off * (p->wb_low[c] - 1.0f));
+        const float denom = CLAMP(0.92f + fminf(off_term, 0.0f), 0.55f, 1.0f);
+        dm_rgb[c] = (p->wb_high[c] * dm_rgb[c]) / denom;
+      }
+    }
+    p->D_max = CLAMP(v_maxf(dm_rgb), 0.15f, 6.0f);
+
+    /* 2. Shadow color offset (wb_low) */
+    if(have_lo_d)
+    {
+      if(p->engine != DT_NEGADOCTOR_ENGINE_CLASSIC)
+      {
+        dt_aligned_pixel_t s = { 0 };
+        for(int c = 0; c < 3; c++) s[c] = fmaxf(corr_d_lo[c] / p->D_max, 0.0f);
+        if(eff_off < 0.0f)
+        {
+          const float target = v_minf(s);
+          for(int c = 0; c < 3; c++)
+            p->wb_low[c] = CLAMP(1.0f + 0.75f * (s[c] - target) / eff_off, 0.68f, 1.00f);
+        }
+        else
+        {
+          const float target = v_maxf(s);
+          for(int c = 0; c < 3; c++)
+            p->wb_low[c] = CLAMP(1.0f + 0.75f * (s[c] - target) / fmaxf(eff_off, 0.02f), 0.68f, 1.00f);
+        }
+        p->wb_low[3] = 1.0f;
+      }
+      else
+      {
+        dt_aligned_pixel_t RGB_min = { 0 };
+        for(int c = 0; c < 3; c++) RGB_min[c] = corr_d_lo[c] / p->D_max;
+        const float RGB_v_min = v_minf(RGB_min);
+        for(int c = 0; c < 3; c++)
+          p->wb_low[c] = (fabsf(RGB_min[c]) > 1e-4f) ? CLAMP(RGB_v_min / RGB_min[c], 0.25f, 2.0f) : 1.0f;
+        p->wb_low[3] = 1.0f;
+      }
+    }
+    else
+    {
+      memcpy(p->wb_low, base_wb_low, sizeof(base_wb_low));
+    }
+
+    /* 3. Highlights white balance (wb_high) */
+    if(have_hi_d)
+    {
+      if(p->engine != DT_NEGADOCTOR_ENGINE_CLASSIC)
+      {
+        dt_aligned_pixel_t inv_net = { 0 };
+        for(int c = 0; c < 3; c++)
+        {
+          const float net = corr_d_hi[c] / p->D_max - (p->offset + eff_off * (p->wb_low[c] - 1.0f));
+          inv_net[c] = 1.0f / fmaxf(net, 0.15f);
+        }
+        const float log_r = logf(inv_net[0]);
+        const float log_g = logf(inv_net[1]);
+        const float log_b = logf(inv_net[2]);
+        const float gm = 0.5f * (log_r + log_b) - log_g;
+        const float rb = 0.5f * (log_r - log_b);
+        const float gm_corr = 0.85f * gm;
+        float rb_corr;
+        if(rb > 0.0f)
+        {
+          const float knee = 0.11f;
+          rb_corr = 0.45f * fminf(rb, knee) + 0.62f * fmaxf(0.0f, rb - knee);
+        }
+        else
+        {
+          rb_corr = 0.78f * rb;
+        }
+        dt_aligned_pixel_t adj = { expf(gm_corr + rb_corr), 1.0f, expf(gm_corr - rb_corr), 1.0f };
+        const float amin = fmaxf(v_minf(adj), 1e-5f);
+        for(int c = 0; c < 3; c++)
+          p->wb_high[c] = CLAMP(adj[c] / amin, 0.25f, 2.0f);
+        p->wb_high[3] = 1.0f;
+      }
+      else
+      {
+        dt_aligned_pixel_t RGB_min = { 0 };
+        for(int c = 0; c < 3; c++)
+          RGB_min[c] = fabsf(-1.0f / (p->offset * p->wb_low[c] - corr_d_hi[c] / p->D_max));
+        const float RGB_v_min = fmaxf(v_minf(RGB_min), 1e-5f);
+        for(int c = 0; c < 3; c++) p->wb_high[c] = CLAMP(RGB_min[c] / RGB_v_min, 0.25f, 2.0f);
+        p->wb_high[3] = 1.0f;
+      }
+    }
+    else
+    {
+      memcpy(p->wb_high, base_wb_high, sizeof(base_wb_high));
+    }
+  }
+
+  /* Final D_max headroom pass synchronized with solved wb_low & wb_high */
+  dt_aligned_pixel_t dm_final = { d_peak[0], d_peak[1], d_peak[2], 0.0f };
+  if(p->engine != DT_NEGADOCTOR_ENGINE_CLASSIC)
+  {
+    for(int c = 0; c < 3; c++)
+    {
+      const float off_term = p->wb_high[c] * (p->offset + eff_off * (p->wb_low[c] - 1.0f));
+      const float denom = CLAMP(0.92f + fminf(off_term, 0.0f), 0.55f, 1.0f);
+      dm_final[c] = (p->wb_high[c] * dm_final[c]) / denom;
+    }
+  }
+  p->D_max = CLAMP(v_maxf(dm_final), 0.15f, 6.0f);
+  return TRUE;
 }
 
 void gui_init(dt_iop_module_t *self)
@@ -2172,6 +2577,9 @@ void gui_init(dt_iop_module_t *self)
   dt_gui_box_add(self->widget, g->notebook);
 
   DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_PREFERENCES_CHANGE, _prefs_changed_callback);
+
+  if(self->dev)
+    self->dev->cropping_ext.negadoctor_auto_box = _negadoctor_auto_box_proxy;
 }
 
 
@@ -2262,6 +2670,19 @@ void gui_reset(dt_iop_module_t *self)
   dt_iop_negadoctor_gui_data_t *const g = self->gui_data;
   dt_iop_color_picker_reset(self, TRUE);
   if(g) g->has_robust_stats = FALSE;
+}
+
+void gui_cleanup(dt_iop_module_t *self)
+{
+  dt_iop_negadoctor_gui_data_t *const g = self ? self->gui_data : NULL;
+  if(self && self->dev && self->dev->cropping_ext.negadoctor_auto_box == _negadoctor_auto_box_proxy)
+    self->dev->cropping_ext.negadoctor_auto_box = NULL;
+  if(g)
+  {
+    dt_free_align(g->preview_strip_buf);
+    g->preview_strip_buf = NULL;
+    g->preview_strip_cap = 0;
+  }
 }
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py

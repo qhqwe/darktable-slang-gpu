@@ -2267,33 +2267,33 @@ filmstrip-thumbnail-boxes as for the canvas background */
   color: @bg_color;
 }
 
-/* Set border color around grouped thumbnails */
+/* Set high-visibility amber sequence border around grouped thumbnails */
 .dt_group_left #thumb-back,
 #thumb-main.dt_group_left:selected #thumb-back,
 #thumbtable-filmstrip .dt_group_left #thumb-back
 {
-  border-left: 0.07em solid rgb(255, 187, 0);
+  border-left: 2.5px solid #ff9f1c;
 }
 
 .dt_group_top #thumb-back,
 #thumb-main.dt_group_top:selected #thumb-back,
 #thumbtable-filmstrip .dt_group_top #thumb-back
 {
-  border-top: 0.07em solid rgb(255, 187, 0);
+  border-top: 2.5px solid #ff9f1c;
 }
 
 .dt_group_right #thumb-back,
 #thumb-main.dt_group_right:selected #thumb-back,
 #thumbtable-filmstrip .dt_group_right #thumb-back
 {
-  border-right: 0.07em solid rgb(255, 187, 0);
+  border-right: 2.5px solid #ff9f1c;
 }
 
 .dt_group_bottom #thumb-back,
 #thumb-main.dt_group_bottom:selected #thumb-back,
 #thumbtable-filmstrip .dt_group_bottom #thumb-back
 {
-  border-bottom: 0.07em solid rgb(255, 187, 0);
+  border-bottom: 2.5px solid #ff9f1c;
 }
 
 .dt_thumbtable_reorder #thumb-main:hover #thumb-back
@@ -2490,6 +2490,27 @@ filmstrip-thumbnail-boxes as for the canvas background */
   color: @lighttable_bg_color;
 }
 
+/* Always display sequence pill badge in Lighttable & Filmstrip (unless overlays=none or duplicate manager) */
+#thumb-main #thumb-group-pill,
+.dt_overlays_hover #thumb-main #thumb-group-pill,
+.dt_overlays_hover_extended #thumb-main #thumb-group-pill,
+.dt_overlays_always #thumb-main #thumb-group-pill,
+.dt_overlays_always_extended #thumb-main #thumb-group-pill,
+.dt_overlays_mixed #thumb-main #thumb-group-pill,
+.dt_overlays_hover_block #thumb-main #thumb-group-pill
+{
+  color: #ffffff;
+}
+
+.dt_overlays_none #thumb-main #thumb-group-pill,
+.dt_overlays_none #thumb-main:hover #thumb-group-pill,
+.dt_duplicate_ui #thumb-main #thumb-group-pill,
+.dt_duplicate_ui #thumb-main:hover #thumb-group-pill
+{
+  color: transparent;
+  background-color: transparent;
+}
+
 /* Set hover group and audio effect */
 .dt_overlays_hover #thumb-main:hover #thumb-group-audio:hover,
 .dt_overlays_hover_extended #thumb-main:hover #thumb-group-audio:hover,
@@ -2539,11 +2560,11 @@ filmstrip-thumbnail-boxes as for the canvas background */
 
 .dt_group_right #thumb-localcopy
 {
-  border-right: 0.07em solid rgb(255, 187, 0); /* to not overlay thumb borders */
+  border-right: 2.5px solid #ff9f1c; /* to not overlay thumb borders */
 }
 .dt_group_top #thumb-localcopy
 {
-  border-top: 0.07em solid rgb(255, 187, 0); /* to not overlay thumb borders */
+  border-top: 2.5px solid #ff9f1c; /* to not overlay thumb borders */
 }
 
 /*---------------------------------------------------------

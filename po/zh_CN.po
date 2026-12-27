@@ -44487,3 +44487,328 @@ msgstr "✓ 已检测到红外图层（黑白底片不可使用）"
 
 msgid "file does not contain an infrared layer"
 msgstr "文件不包含红外图层"
+
+msgid "crop & rotate"
+msgstr "裁剪、旋转与分割"
+
+msgid "film strip split"
+msgstr "底片分割"
+
+msgctxt "section"
+msgid "orientation"
+msgstr "方向与翻转"
+
+msgctxt "section"
+msgid "framing"
+msgstr "画幅裁剪"
+
+msgctxt "section"
+msgid "straighten & perspective"
+msgstr "旋转拉直与透视"
+
+msgctxt "section"
+msgid "strip framing"
+msgstr "底片条分格设置"
+
+msgid "rotate 90° left"
+msgstr "左转 90°"
+
+msgid "rotate 90° right"
+msgstr "右转 90°"
+
+msgid "flip horizontal"
+msgstr "水平翻转"
+
+msgid "flip vertical"
+msgstr "垂直翻转"
+
+msgid "straighten angle"
+msgstr "旋转角度"
+
+msgid "rotate image to straighten horizon or film border.\nclick the ruler icon or right-click drag on image to draw a level line."
+msgstr "旋转画面以拉直地平线或底片边缘。\n点击右侧标尺图标或在画面上直接右键拖拽画一条参考线即可自动拉直。"
+
+msgid "draw straighten line on image (or right-click drag)"
+msgstr "点击后在画面上拉一条参考线自动拉直（也可直接右键拖拽）"
+
+msgid "drag a line across the horizon or film edge to straighten"
+msgstr "请在画面上沿地平线或底片边缘拖拽一条参考线"
+
+msgid "vertical perspective"
+msgstr "垂直透视"
+
+msgid "correct vertical keystone / lens tilt"
+msgstr "校正垂直方向的梯形畸变或仰俯透视"
+
+msgid "horizontal perspective"
+msgstr "水平透视"
+
+msgid "correct horizontal keystone / oblique camera angle"
+msgstr "校正水平方向的梯形畸变或斜拍透视"
+
+msgid "constrain crop to image"
+msgstr "自动裁去旋转黑边"
+
+msgid "automatically crop out black triangles created by rotation or perspective"
+msgstr "自动裁掉旋转或透视矫正后四角产生的黑边"
+
+msgid "auto level"
+msgstr "自动水平"
+
+msgid "auto vertical"
+msgstr "自动垂直"
+
+msgid "auto full"
+msgstr "自动透视"
+
+msgid "reset transform"
+msgstr "复位矫正"
+
+msgid "automatically straighten horizontal/vertical lines"
+msgstr "自动检测画面线条并水平拉直"
+
+msgid "automatically correct vertical perspective"
+msgstr "自动校正垂直透视"
+
+msgid "automatically correct full perspective and level"
+msgstr "自动全面校正水平与垂直透视"
+
+msgid "reset rotation and perspective to zero"
+msgstr "将旋转角度和透视参数全部清零"
+
+msgid "6:7, 120 6x7"
+msgstr "6:7 (120 6×7)"
+
+msgid "frame format"
+msgstr "单格画幅"
+
+msgid "35mm full (3:2)"
+msgstr "135 全画幅 (3:2)"
+
+msgid "35mm half (3:4)"
+msgstr "135 半格 (3:4)"
+
+msgid "XPan (65:24)"
+msgstr "宽幅 XPan (65:24)"
+
+msgid "120 6x4.5 (4:3)"
+msgstr "120 6×4.5 (4:3)"
+
+msgid "120 6x6 (1:1)"
+msgstr "120 6×6 (1:1)"
+
+msgid "120 6x7 (7:6)"
+msgstr "120 6×7 (7:6)"
+
+msgid "120 6x9 (3:2)"
+msgstr "120 6×9 (3:2)"
+
+msgid "flip frame box orientation between landscape and portrait"
+msgstr "切换单格选框的横/竖方向"
+
+msgid "auto-detect frames"
+msgstr "自动识别分格"
+
+msgid "reload group boxes"
+msgstr "读回序列选框"
+
+msgid "automatically detect frames along the film strip using optical-density valleys"
+msgstr "利用光密度波谷与周期网格自动识别整条底片的每一格位置"
+
+msgid "load existing crop boxes from this image's split virtual copies for re-editing"
+msgstr "从当前已分割的副本序列中读回全部选框，方便无损微调位置"
+
+msgid "+ duplicate next frame"
+msgstr "+ 复制下一格"
+
+msgid "rotate frame 90°"
+msgstr "该格旋转 90°"
+
+msgid "clone selected frame box using smart learned pitch (Shift+D)"
+msgstr "按当前选框尺寸与智能步进间距复制出下一格选框（快捷键 Shift + D）"
+
+msgid "rotate only the selected frame by 90° when splitting"
+msgstr "仅将当前选中的这一格在分割后顺时针旋转 90°（适合一条底片内横竖混拍）"
+
+msgid "delete box"
+msgstr "删除选中"
+
+msgid "delete selected frame box (Backspace / Delete)"
+msgstr "删除当前选中的分格选框（快捷键 Backspace / Delete）"
+
+msgid "clear all"
+msgstr "清空"
+
+msgid "link all frame box sizes"
+msgstr "联动调整所有选框尺寸"
+
+msgid "auto fine-tune Dmax & highlight/shadow WB per frame"
+msgstr "分割时逐格自动微调 Dmax 与高光/阴影偏移"
+
+msgid "independently fine-tune Dmax, highlight white balance and shadow color offset\n"
+"inside an 8% safe inner margin of each frame box while keeping Dmin unchanged"
+msgstr "在每格选框四周预留 8% 安全边距，逐格自动微调 Dmax、高光区白平衡与阴影色偏偏移，保持片基色（Dmin）与影调参数不变"
+
+msgid "split into frame sequence"
+msgstr "确认分割（生成副本序列）"
+
+msgid "create grouped zero-disk-space virtual copies for each box,\n"
+"apply per-frame crop/rotation/Dmax, and stack in filmstrip (Enter)"
+msgstr "零硬盘占用生成同组虚拟副本序列，自动应用每格裁剪、旋转与 Dmax/白平衡微调，并在光台/胶片栏折叠成组（快捷键 Enter）"
+
+msgid "drag on image to draw frame #1 (or click auto-detect), then press Shift+D to clone"
+msgstr "在画面上拖拽画出第 1 格（或点“自动识别分格”），再按 Shift+D 连续复制下一格"
+
+msgid "frame rotation"
+msgstr "该格旋转"
+
+msgid "no rotation (0°)"
+msgstr "不旋转 (0°)"
+
+msgid "left 90°"
+msgstr "左90°"
+
+msgid "right 90°"
+msgstr "右90°"
+
+msgid "rotate selected frame 0° / left 90° / right 90° / 180° when splitting"
+msgstr "设置当前选中这一格在分割后的旋转方向（不旋转 / 向左 90° / 向右 90° / 180°）"
+
+msgid "reset selected frame rotation to 0°"
+msgstr "重置当前选中分格的旋转角度为 0°"
+
+msgid "all frame positions along this strip are already filled"
+msgstr "该底片条两侧已排满选框"
+
+#, c-format
+msgid "%d frames boxed (selected #%d, rot %s) — drag to adjust, Shift+D clone, Backspace delete, Enter split"
+msgstr "已框选 %d 格（当前 #%d，%s）— 拖动微调，Shift+D 复制，Backspace 删除，Enter 确认分割"
+
+#, c-format
+msgid "%d frames boxed — press Enter or click below to split"
+msgstr "已框选 %d 格 — 按回车键（Enter）或点击下方按钮确认分割"
+
+#, c-format
+msgid "maximum %d frames reached"
+msgstr "最多支持单次分割 %d 格"
+
+msgid "preview not ready yet, please try again"
+msgstr "预览图尚未就绪，请稍候再试"
+
+#, c-format
+msgid "detected %d frames on film strip"
+msgstr "已在底片条上自动识别出 %d 格"
+
+#, c-format
+msgid "frame %d"
+msgstr "第 %d 帧"
+
+#, c-format
+msgid "split into %d frames (sequence grouped in filmstrip & lighttable)"
+msgstr "已成功分割为 %d 帧（已在光台与胶片栏折叠为序列）"
+
+msgctxt "tab"
+msgid "crop & rotate"
+msgstr "裁剪与旋转"
+
+msgid "crop, rotate & perspective"
+msgstr "裁剪、旋转与透视校正"
+
+msgid "split film strip into frame sequence"
+msgstr "将底片条分割为独立帧序列"
+
+msgid "pcs"
+msgstr "张"
+
+msgid "click to expand sequence"
+msgstr "点击展开该序列全部帧"
+
+msgid "click to collapse sequence (Alt+click to set as cover, Shift+click to select all)"
+msgstr "点击折叠该序列（Alt+点击设为封面，Shift+点击全选）"
+
+msgid "sequence folding ON (click to expand all sequences)"
+msgstr "序列折叠已开启（点击展开所有序列）"
+
+msgid "sequence folding OFF (click to collapse sequences)"
+msgstr "序列折叠已关闭（点击折叠同组序列）"
+
+msgid "open in darkroom"
+msgstr "在暗房中打开"
+
+msgid "switch to this image"
+msgstr "切换到此图片"
+
+msgid "copy develop settings"
+msgstr "复制调整内容"
+
+msgid "selective copy settings..."
+msgstr "选择性复制调整..."
+
+msgid "paste develop settings"
+msgstr "粘贴调整内容"
+
+msgid "selective paste settings..."
+msgstr "选择性粘贴调整..."
+
+msgid "reset develop settings"
+msgstr "重置调整（丢弃历史）"
+
+msgid "create virtual copy"
+msgstr "创建虚拟副本"
+
+msgid "collapse sequence"
+msgstr "折叠此序列"
+
+msgid "expand sequence"
+msgstr "展开此序列"
+
+msgid "group into sequence"
+msgstr "合并为序列分组"
+
+msgid "ungroup sequence"
+msgstr "取消序列分组"
+
+msgid "reveal in Finder"
+msgstr "在访达中显示"
+
+msgid "show in Explorer"
+msgstr "在资源管理器中显示"
+
+msgid "show in file manager"
+msgstr "在文件管理器中显示"
+
+msgid "more actions"
+msgstr "更多操作"
+
+msgid "move to folder..."
+msgstr "移动到其他文件夹..."
+
+msgid "copy to folder..."
+msgstr "复制到其他文件夹..."
+
+msgid "load XMP sidecar..."
+msgstr "载入 XMP 附属文件..."
+
+msgid "write XMP sidecar"
+msgstr "写出 XMP 附属文件"
+
+msgid "select entire film roll"
+msgstr "选择同胶卷全部图片"
+
+msgid "remove from library"
+msgstr "从软件中移除"
+
+msgid "delete from disk (move to Trash)..."
+msgstr "从磁盘中删除（移至废纸篓）..."
+
+msgid "delete from disk (move to Recycle Bin)..."
+msgstr "从磁盘中删除（移至回收站）..."
+
+msgid "delete permanently from disk..."
+msgstr "从磁盘彻底删除..."
+
+msgid "updated frame sequence (%d frames)"
+msgstr "已更新底片序列（共 %d 格）"
+
+msgid "cleared split frames"
+msgstr "已清空分割序列（恢复单条底片）"

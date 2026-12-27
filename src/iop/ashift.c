@@ -795,6 +795,16 @@ static dt_iop_ashift_bufgeom_t _get_buf_geometry(dt_iop_module_t *self)
   b.y_off = g->buf_y_off;
   dt_iop_gui_leave_critical_section(self);
 
+  if((b.width == 0 || b.height == 0) && self->dev && self->dev->preview_pipe)
+  {
+    const dt_dev_pixelpipe_iop_t *piece = dt_dev_distort_get_iop_pipe(self->dev, self->dev->preview_pipe, self);
+    if(piece && piece->buf_in.width > 0 && piece->buf_in.height > 0)
+    {
+      b.width = piece->buf_in.width;
+      b.height = piece->buf_in.height;
+    }
+  }
+
   return b;
 }
 
@@ -5698,8 +5708,18 @@ static void _event_process_after_preview_callback(gpointer instance, dt_iop_modu
       break;
 
     case ASHIFT_JOBCODE_FIT:
+      if(!g->lines && !_do_get_structure_auto(self, p, ASHIFT_ENHANCE_NONE))
+      {
+        dt_control_log(_("automatic correction failed, no structure lines found"));
+        break;
+      }
       do_fit(self, p, (dt_iop_ashift_fitaxis_t)jobparams);
+      _swap_shadow_crop_box(p, g);
       dt_dev_add_history_item(darktable.develop, self, TRUE);
+      _swap_shadow_crop_box(p, g);
+      dt_dev_invalidate_all(darktable.develop);
+      if(self->dev && self->dev->cropping_ext.ashift_changed_notify && self->dev->cropping.flip_handler)
+        self->dev->cropping_ext.ashift_changed_notify(self->dev->cropping.flip_handler);
       break;
 
     case ASHIFT_JOBCODE_NONE:
@@ -5777,6 +5797,9 @@ void gui_update(dt_iop_module_t *self)
   _shadow_crop_box(p,g);
 
   dt_gui_update_collapsible_section(&g->cs);
+
+  if(self->dev && self->dev->cropping_ext.ashift_changed_notify && self->dev->cropping.flip_handler)
+    self->dev->cropping_ext.ashift_changed_notify(self->dev->cropping.flip_handler);
 }
 
 void reload_defaults(dt_iop_module_t *self)
@@ -6051,6 +6074,140 @@ static GtkGestureSingle *_connect_structure_button(GtkWidget *widget,
   return gesture;
 }
 
+static void _proxy_ashift_get(dt_iop_module_t *self,
+                              float *rotation_ui_deg,
+                              float *lensshift_v,
+                              float *lensshift_h,
+                              float *shear,
+                              gboolean *auto_crop)
+{
+  if(!self || !self->params) return;
+  const dt_iop_ashift_params_t *p = self->params;
+  if(rotation_ui_deg) *rotation_ui_deg = p->rotation;
+  if(lensshift_v)     *lensshift_v     = p->lensshift_v;
+  if(lensshift_h)     *lensshift_h     = p->lensshift_h;
+  if(shear)           *shear           = p->shear;
+  if(auto_crop)       *auto_crop       = (p->cropmode != ASHIFT_CROP_OFF);
+}
+
+static void _proxy_ashift_set(dt_iop_module_t *self,
+                              const float rotation_ui_deg,
+                              const float lensshift_v,
+                              const float lensshift_h,
+                              const float shear,
+                              const gboolean auto_crop)
+{
+  if(!self || !self->params || !self->gui_data) return;
+  dt_iop_ashift_params_t *p = self->params;
+  dt_iop_ashift_gui_data_t *g = self->gui_data;
+
+  p->rotation    = CLAMP(rotation_ui_deg, -ROTATION_RANGE_SOFT, ROTATION_RANGE_SOFT);
+  p->lensshift_v = CLAMP(lensshift_v, -LENSSHIFT_RANGE_SOFT, LENSSHIFT_RANGE_SOFT);
+  p->lensshift_h = CLAMP(lensshift_h, -LENSSHIFT_RANGE_SOFT, LENSSHIFT_RANGE_SOFT);
+  p->shear       = CLAMP(shear, -SHEAR_RANGE_SOFT, SHEAR_RANGE_SOFT);
+  p->cropmode    = auto_crop ? ASHIFT_CROP_LARGEST : ASHIFT_CROP_OFF;
+
+  const gboolean active = (fabsf(p->rotation) > 1e-4f
+                           || fabsf(p->lensshift_v) > 1e-4f
+                           || fabsf(p->lensshift_h) > 1e-4f
+                           || fabsf(p->shear) > 1e-4f);
+
+  DT_ENTER_GUI_UPDATE();
+  dt_bauhaus_slider_set(g->rotation, p->rotation);
+  dt_bauhaus_slider_set(g->lensshift_v, p->lensshift_v);
+  dt_bauhaus_slider_set(g->lensshift_h, p->lensshift_h);
+  dt_bauhaus_slider_set(g->shear, p->shear);
+  dt_bauhaus_combobox_set(g->cropmode, p->cropmode);
+  DT_LEAVE_GUI_UPDATE();
+
+  const dt_iop_ashift_bufgeom_t b = _get_buf_geometry(self);
+  if(!active || !auto_crop)
+  {
+    _clear_shadow_crop_box(g);
+    _commit_crop_box(p, g);
+  }
+  else if(b.width > 0 && b.height > 0)
+  {
+    do_crop(self, p);
+    _commit_crop_box(p, g);
+  }
+  else
+  {
+    g->jobcode = ASHIFT_JOBCODE_DO_CROP;
+  }
+
+  self->enabled = active;
+  if(self->dev)
+  {
+    dt_dev_add_history_item(self->dev, self, active);
+    dt_dev_invalidate_all(self->dev);
+    dt_control_queue_redraw_center();
+  }
+}
+
+static float _proxy_ashift_straighten_line(dt_iop_module_t *self,
+                                           const float bzx, const float bzy,
+                                           const float pzx, const float pzy,
+                                           const float wd, const float ht,
+                                           const float zoom_scale)
+{
+  if(!self || !self->params || !self->gui_data) return 0.0f;
+  const dt_iop_ashift_params_t *p = self->params;
+  const float angle = _calculate_straightening(self, pzx, pzy, bzx, bzy, wd, ht, zoom_scale);
+  if(angle == 0.0f) return p->rotation;
+  const float new_rot = CLAMP(p->rotation - angle, -ROTATION_RANGE_SOFT, ROTATION_RANGE_SOFT);
+  _proxy_ashift_set(self, new_rot, p->lensshift_v, p->lensshift_h, p->shear,
+                    p->cropmode != ASHIFT_CROP_OFF);
+  dt_toast_log(_("rotation adjusted by %3.2f° to %3.2f°"), -angle, -new_rot);
+  return new_rot;
+}
+
+static void _proxy_ashift_auto_fit(dt_iop_module_t *self, const int fit_mode)
+{
+  if(!self || !self->params || !self->gui_data) return;
+  dt_iop_ashift_params_t *p = self->params;
+  dt_iop_ashift_gui_data_t *g = self->gui_data;
+
+  if(fit_mode == 0)
+  {
+    _proxy_ashift_set(self, 0.0f, 0.0f, 0.0f, 0.0f, TRUE);
+    if(self->dev && self->dev->cropping_ext.ashift_changed_notify && self->dev->cropping.flip_handler)
+      self->dev->cropping_ext.ashift_changed_notify(self->dev->cropping.flip_handler);
+    return;
+  }
+
+  dt_iop_ashift_fitaxis_t fitaxis = ASHIFT_FIT_BOTH;
+  if(fit_mode == 1)      fitaxis = ASHIFT_FIT_ROTATION_BOTH_LINES;
+  else if(fit_mode == 2) fitaxis = ASHIFT_FIT_VERTICALLY;
+  else if(fit_mode == 3) fitaxis = ASHIFT_FIT_HORIZONTALLY;
+
+  const dt_iop_ashift_bufgeom_t b = _get_buf_geometry(self);
+  if(self->enabled && b.valid && b.width > 0 && b.height > 0)
+  {
+    if(!g->lines && !_do_get_structure_auto(self, p, ASHIFT_ENHANCE_NONE))
+    {
+      dt_control_log(_("automatic correction failed, no structure lines found"));
+      return;
+    }
+    do_fit(self, p, fitaxis);
+    _swap_shadow_crop_box(p, g);
+    dt_dev_add_history_item(self->dev, self, TRUE);
+    _swap_shadow_crop_box(p, g);
+    dt_dev_invalidate_all(self->dev);
+    if(self->dev->cropping_ext.ashift_changed_notify && self->dev->cropping.flip_handler)
+      self->dev->cropping_ext.ashift_changed_notify(self->dev->cropping.flip_handler);
+  }
+  else
+  {
+    g->jobcode = ASHIFT_JOBCODE_FIT;
+    g->jobparams = g->lastfit = fitaxis;
+    _swap_shadow_crop_box(p, g);
+    dt_dev_add_history_item(self->dev, self, TRUE);
+    _swap_shadow_crop_box(p, g);
+    dt_dev_invalidate_all(self->dev);
+  }
+}
+
 void gui_init(dt_iop_module_t *self)
 {
   dt_iop_ashift_gui_data_t *g = IOP_GUI_ALLOC(ashift);
@@ -6281,12 +6438,30 @@ void gui_init(dt_iop_module_t *self)
   DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_DEVELOP_PREVIEW_PIPE_FINISHED, _event_process_after_preview_callback);
 
   darktable.develop->proxy.rotate = self;
+
+  /* Register unified geometry proxies for crop.c */
+  if(self->dev)
+  {
+    self->dev->cropping_ext.ashift_module = self;
+    self->dev->cropping_ext.ashift_get = _proxy_ashift_get;
+    self->dev->cropping_ext.ashift_set = _proxy_ashift_set;
+    self->dev->cropping_ext.ashift_straighten_line = _proxy_ashift_straighten_line;
+    self->dev->cropping_ext.ashift_auto_fit = _proxy_ashift_auto_fit;
+  }
 }
 
 void gui_cleanup(dt_iop_module_t *self)
 {
   if(darktable.develop->proxy.rotate == self)
     darktable.develop->proxy.rotate = NULL;
+  if(self->dev && self->dev->cropping_ext.ashift_module == self)
+  {
+    self->dev->cropping_ext.ashift_module = NULL;
+    self->dev->cropping_ext.ashift_get = NULL;
+    self->dev->cropping_ext.ashift_set = NULL;
+    self->dev->cropping_ext.ashift_straighten_line = NULL;
+    self->dev->cropping_ext.ashift_auto_fit = NULL;
+  }
 
   const dt_iop_ashift_gui_data_t *g = self->gui_data;
   if(g->lines) free(g->lines);

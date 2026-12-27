@@ -3370,7 +3370,7 @@ static void _add_remove_modules_at_widget(dt_action_t *action,
   for(const GList *iter = darktable.lib->plugins; iter; iter = iter->next)
   {
     dt_lib_module_t *module = iter->data;
-    if(!module->name || dt_masks_gui_is_host_lib(module)) continue;
+    if(!module->name || dt_masks_gui_is_host_lib(module) || dt_lib_is_retired_panel_module(module)) continue;
     const dt_view_type_flags_t mv = module->views(module);
     // the navigation module is not expandable but can be hidden, see
     // _lib_navigation_collapse_callback() in libs/navigation.c

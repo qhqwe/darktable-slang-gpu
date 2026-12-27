@@ -18,11 +18,15 @@
 
 #include "common/gdk_event_utils.h"
 
+#include "common/act_on.h"
 #include "common/collection.h"
 #include "common/darktable.h"
+#include "common/debug.h"
 #include "common/file_location.h"
+#include "common/selection.h"
 #include "control/conf.h"
 #include "control/control.h"
+#include "control/signal.h"
 #include "dtgtk/button.h"
 #include "dtgtk/culling.h"
 #include "dtgtk/thumbtable.h"
@@ -610,6 +614,27 @@ static void _lib_workspace_button_clicked(GtkWidget *widget, gpointer user_data)
   _workspace_menu_show(widget);
 }
 
+static void _grouping_sync_from_gui(gpointer instance,
+                                    dt_collection_change_t query_change,
+                                    dt_collection_properties_t changed_property,
+                                    gpointer imgs,
+                                    const int next,
+                                    dt_lib_module_t *self)
+{
+  dt_lib_tool_preferences_t *d = self ? self->data : NULL;
+  if(!d || !d->grouping_button || !darktable.gui) return;
+  const gboolean active = darktable.gui->grouping;
+  if(gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(d->grouping_button)) != active)
+  {
+    g_signal_handlers_block_by_func(d->grouping_button, _lib_filter_grouping_button_clicked, NULL);
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(d->grouping_button), active);
+    g_signal_handlers_unblock_by_func(d->grouping_button, _lib_filter_grouping_button_clicked, NULL);
+  }
+  gtk_widget_set_tooltip_text(d->grouping_button,
+                              active ? _("sequence folding ON (click to expand all sequences)")
+                                     : _("sequence folding OFF (click to collapse sequences)"));
+}
+
 void gui_init(dt_lib_module_t *self)
 {
   /* initialize ui widgets */
@@ -620,9 +645,9 @@ void gui_init(dt_lib_module_t *self)
   d->grouping_button = dtgtk_togglebutton_new(dtgtk_cairo_paint_grouping, 0, NULL);
   dt_action_define(&darktable.control->actions_global, NULL, N_("grouping"), d->grouping_button, &dt_action_def_toggle);
   if(darktable.gui->grouping)
-    gtk_widget_set_tooltip_text(d->grouping_button, _("expand grouped images"));
+    gtk_widget_set_tooltip_text(d->grouping_button, _("sequence folding ON (click to expand all sequences)"));
   else
-    gtk_widget_set_tooltip_text(d->grouping_button, _("collapse grouped images"));
+    gtk_widget_set_tooltip_text(d->grouping_button, _("sequence folding OFF (click to collapse sequences)"));
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(d->grouping_button), darktable.gui->grouping);
   g_signal_connect(G_OBJECT(d->grouping_button), "clicked", G_CALLBACK(_lib_filter_grouping_button_clicked),
                    NULL);
@@ -782,10 +807,12 @@ void gui_init(dt_lib_module_t *self)
                              d->help_button, d->keymap_button, d->workspace_button, d->preferences_button);
 
   DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_PREFERENCES_CHANGE, _workspace_preference_changed);
+  DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_COLLECTION_CHANGED, _grouping_sync_from_gui);
 }
 
 void gui_cleanup(dt_lib_module_t *self)
 {
+  DT_CONTROL_SIGNAL_DISCONNECT(_grouping_sync_from_gui, self);
   g_free(self->data);
   self->data = NULL;
 }
@@ -800,11 +827,33 @@ static void _lib_filter_grouping_button_clicked(GtkWidget *widget, gpointer user
 
   darktable.gui->grouping = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(widget));
   if(darktable.gui->grouping)
-    gtk_widget_set_tooltip_text(widget, _("expand grouped images"));
+    gtk_widget_set_tooltip_text(widget, _("sequence folding ON (click to expand all sequences)"));
   else
-    gtk_widget_set_tooltip_text(widget, _("collapse grouped images"));
+    gtk_widget_set_tooltip_text(widget, _("sequence folding OFF (click to collapse sequences)"));
   dt_conf_set_bool("ui_last/grouping", darktable.gui->grouping);
   darktable.gui->expanded_group_id = NO_IMGID;
+
+  if(darktable.gui->grouping)
+  {
+    const gchar *col_q = dt_collection_get_query_no_group(darktable.collection);
+    if(col_q && col_q[0])
+    {
+      gchar *ins_q = g_strdup_printf(
+        "INSERT OR IGNORE INTO main.selected_images (imgid) "
+        "SELECT i.id FROM main.images AS i "
+        "WHERE i.group_id IN (SELECT DISTINCT m.group_id FROM main.images AS m "
+        "JOIN main.selected_images AS s ON s.imgid = m.id) "
+        "AND i.id IN (%s)",
+        col_q);
+      DT_DEBUG_SQLITE3_EXEC(dt_database_get(darktable.db), ins_q, NULL, NULL, NULL);
+      g_free(ins_q);
+      dt_act_on_reset_cache(TRUE);
+      dt_act_on_reset_cache(FALSE);
+      DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_SELECTION_CHANGED);
+      dt_collection_hint_message(darktable.collection);
+    }
+  }
+
   dt_collection_update_query(darktable.collection,
                              DT_COLLECTION_CHANGE_RELOAD,
                              DT_COLLECTION_PROP_UNDEF,

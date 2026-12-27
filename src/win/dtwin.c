@@ -396,6 +396,38 @@ boolean dt_win_file_trash(GFile *file,
   return success;
 }
 
+void dt_win_reveal_in_explorer(const char *utf8_path)
+{
+  if(!utf8_path || !*utf8_path) return;
+  gchar *win_path = g_strdup(utf8_path);
+  for(gchar *p = win_path; *p; p++)
+    if(*p == '/') *p = '\\';
+
+  wchar_t *wpath = g_utf8_to_utf16(win_path, -1, NULL, NULL, NULL);
+  if(wpath)
+  {
+    PIDLIST_ABSOLUTE pidl = ILCreateFromPathW(wpath);
+    if(pidl)
+    {
+      SHOpenFolderAndSelectItems(pidl, 0, NULL, 0);
+      ILFree(pidl);
+    }
+    else
+    {
+      gchar *param = g_strdup_printf("/select,\"%s\"", win_path);
+      wchar_t *wparam = g_utf8_to_utf16(param, -1, NULL, NULL, NULL);
+      if(wparam)
+      {
+        ShellExecuteW(NULL, L"open", L"explorer.exe", wparam, NULL, SW_SHOWNORMAL);
+        g_free(wparam);
+      }
+      g_free(param);
+    }
+    g_free(wpath);
+  }
+  g_free(win_path);
+}
+
 // SetClipboardData() fails without a real owner window
 gboolean dtwin_clipboard_set_files(GList *files, HWND owner)
 {

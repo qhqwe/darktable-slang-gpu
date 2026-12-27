@@ -288,18 +288,23 @@ static void _control_image_enumerator_cleanup(void *p)
 
 typedef enum {PROGRESS_NONE, PROGRESS_SIMPLE, PROGRESS_CANCELLABLE, PROGRESS_BLOCKING} progress_type_t;
 
-static dt_job_t *_control_generic_images_job_create(dt_job_execute_callback execute,
-                                                      const char *message,
-                                                      const int flag,
-                                                      gpointer data,
-                                                      const progress_type_t progress_type,
-                                                      const gboolean only_visible)
+static dt_job_t *_control_generic_images_list_job_create(dt_job_execute_callback execute,
+                                                           const char *message,
+                                                           const int flag,
+                                                           gpointer data,
+                                                           const progress_type_t progress_type,
+                                                           GList *imgs)
 {
   dt_job_t *job = dt_control_job_create(execute, "%s", message);
-  if(!job) return NULL;
+  if(!job)
+  {
+    g_list_free(imgs);
+    return NULL;
+  }
   dt_control_image_enumerator_t *params = _control_image_enumerator_alloc();
   if(!params)
   {
+    g_list_free(imgs);
     dt_control_job_dispose(job);
     return NULL;
   }
@@ -313,13 +318,25 @@ static dt_job_t *_control_generic_images_job_create(dt_job_execute_callback exec
   if(progress_type != PROGRESS_NONE)
     dt_control_job_add_progress(job, _(message), progress_type == PROGRESS_CANCELLABLE
                                               || progress_type == PROGRESS_BLOCKING);
-  params->index = dt_act_on_get_images(only_visible, TRUE, FALSE);
+  params->index = imgs;
 
   dt_control_job_set_params(job, params, _control_image_enumerator_cleanup);
 
   params->flag = flag;
   params->data = data;
   return job;
+}
+
+static dt_job_t *_control_generic_images_job_create(dt_job_execute_callback execute,
+                                                      const char *message,
+                                                      const int flag,
+                                                      gpointer data,
+                                                      const progress_type_t progress_type,
+                                                      const gboolean only_visible)
+{
+  return _control_generic_images_list_job_create(
+    execute, message, flag, data, progress_type,
+    dt_act_on_get_images(only_visible, TRUE, FALSE));
 }
 
 static dt_job_t *_control_generic_image_job_create(dt_job_execute_callback execute,
@@ -2242,21 +2259,31 @@ void dt_control_gpx_apply(const gchar *filename,
   dt_control_add_job(DT_JOB_QUEUE_USER_FG, _control_gpx_apply_job_create(filename, filmid, tz, imgs));
 }
 
-void dt_control_duplicate_images(const gboolean virgin)
+void dt_control_duplicate_images_list(const gboolean virgin, GList *imgs)
 {
   dt_control_add_job(DT_JOB_QUEUE_USER_FG,
-     _control_generic_images_job_create(&_control_duplicate_images_job_run,
-                                          N_("duplicate images"),
-                                          0, GINT_TO_POINTER(virgin),
-                                          PROGRESS_CANCELLABLE, TRUE));
+     _control_generic_images_list_job_create(&_control_duplicate_images_job_run,
+                                               N_("duplicate images"),
+                                               0, GINT_TO_POINTER(virgin),
+                                               PROGRESS_CANCELLABLE, imgs));
+}
+
+void dt_control_duplicate_images(const gboolean virgin)
+{
+  dt_control_duplicate_images_list(virgin, dt_act_on_get_images(TRUE, TRUE, FALSE));
+}
+
+void dt_control_flip_images_list(const int32_t cw, GList *imgs)
+{
+  dt_control_add_job(DT_JOB_QUEUE_USER_FG,
+     _control_generic_images_list_job_create(&_control_flip_images_job_run,
+                                               N_("flip images"), cw,
+                                               NULL, PROGRESS_CANCELLABLE, imgs));
 }
 
 void dt_control_flip_images(const int32_t cw)
 {
-  dt_control_add_job(DT_JOB_QUEUE_USER_FG,
-     _control_generic_images_job_create(&_control_flip_images_job_run,
-                                          N_("flip images"), cw,
-                                          NULL, PROGRESS_CANCELLABLE, TRUE));
+  dt_control_flip_images_list(cw, dt_act_on_get_images(TRUE, TRUE, FALSE));
 }
 
 void dt_control_monochrome_images(const int32_t mode)
@@ -2267,12 +2294,12 @@ void dt_control_monochrome_images(const int32_t mode)
                                           NULL, PROGRESS_CANCELLABLE, TRUE));
 }
 
-gboolean dt_control_remove_images()
+gboolean dt_control_remove_images_list(GList *imgs)
 {
   // get all selected images now, to avoid the set changing during ui interaction
-  dt_job_t *job = _control_generic_images_job_create(&_control_remove_images_job_run,
-                                                       N_("remove images"), 0,
-                                                       NULL, PROGRESS_CANCELLABLE, FALSE);
+  dt_job_t *job = _control_generic_images_list_job_create(&_control_remove_images_job_run,
+                                                            N_("remove images"), 0,
+                                                            NULL, PROGRESS_CANCELLABLE, imgs);
   if(dt_conf_get_bool("ask_before_remove"))
   {
     const dt_control_image_enumerator_t *e = (dt_control_image_enumerator_t *)dt_control_job_get_params(job);
@@ -2297,12 +2324,17 @@ gboolean dt_control_remove_images()
   return TRUE;
 }
 
-void dt_control_delete_images()
+gboolean dt_control_remove_images()
+{
+  return dt_control_remove_images_list(dt_act_on_get_images(FALSE, TRUE, FALSE));
+}
+
+void dt_control_delete_images_list(GList *imgs)
 {
   // first get all selected images, to avoid the set changing during ui interaction
-  dt_job_t *job = _control_generic_images_job_create(&_control_delete_images_job_run,
-                                                       N_("delete images"), 0,
-                                                       NULL, PROGRESS_SIMPLE, FALSE);
+  dt_job_t *job = _control_generic_images_list_job_create(&_control_delete_images_job_run,
+                                                            N_("delete images"), 0,
+                                                            NULL, PROGRESS_SIMPLE, imgs);
   const gboolean send_to_trash = dt_conf_get_bool("send_to_trash");
   if(dt_conf_get_bool("ask_before_delete"))
   {
@@ -2329,6 +2361,11 @@ void dt_control_delete_images()
     }
   }
   dt_control_add_job(DT_JOB_QUEUE_USER_FG, job);
+}
+
+void dt_control_delete_images()
+{
+  dt_control_delete_images_list(dt_act_on_get_images(FALSE, TRUE, FALSE));
 }
 
 // This function is just a variation of the dt_control_delete_images function,
@@ -2365,15 +2402,15 @@ void dt_control_delete_duplicate(const dt_imgid_t imgid)
   dt_control_add_job(DT_JOB_QUEUE_USER_FG, job);
 }
 
-void dt_control_move_images()
+void dt_control_move_images_list(GList *imgs)
 {
   // Open file chooser dialog
   gchar *dir = NULL;
   GtkWidget *win = dt_ui_main_window(darktable.gui->ui);
 
-  dt_job_t *job = _control_generic_images_job_create
+  dt_job_t *job = _control_generic_images_list_job_create
     (&_control_move_images_job_run, N_("move images"), 0, dir,
-     PROGRESS_CANCELLABLE, FALSE);
+     PROGRESS_CANCELLABLE, imgs);
   const dt_control_image_enumerator_t *e = dt_control_job_get_params(job);
   const int number = g_list_length(e->index);
   if(number == 0)
@@ -2422,14 +2459,19 @@ abort:
   dt_control_job_dispose(job);
 }
 
-void dt_control_copy_images()
+void dt_control_move_images()
+{
+  dt_control_move_images_list(dt_act_on_get_images(FALSE, TRUE, FALSE));
+}
+
+void dt_control_copy_images_list(GList *imgs)
 {
   // Open file chooser dialog
   gchar *dir = NULL;
   GtkWidget *win = dt_ui_main_window(darktable.gui->ui);
-  dt_job_t *job = _control_generic_images_job_create
+  dt_job_t *job = _control_generic_images_list_job_create
     (&_control_copy_images_job_run, N_("copy images"), 0, dir,
-     PROGRESS_CANCELLABLE, FALSE);
+     PROGRESS_CANCELLABLE, imgs);
   const dt_control_image_enumerator_t *e = dt_control_job_get_params(job);
   const int number = g_list_length(e->index);
   if(number == 0)
@@ -2477,6 +2519,11 @@ void dt_control_copy_images()
 abort:
   g_free(dir);
   dt_control_job_dispose(job);
+}
+
+void dt_control_copy_images()
+{
+  dt_control_copy_images_list(dt_act_on_get_images(FALSE, TRUE, FALSE));
 }
 
 void dt_control_set_local_copy_images()
@@ -2988,12 +3035,17 @@ void dt_control_datetime(const GTimeSpan offset,
                      _control_datetime_job_create(offset, datetime, imgs));
 }
 
-void dt_control_write_sidecar_files()
+void dt_control_write_sidecar_files_list(GList *imgs)
 {
   dt_control_add_job(DT_JOB_QUEUE_USER_FG,
-     _control_generic_images_job_create(&_control_write_sidecar_files_job_run,
-                                          N_("write sidecar files"), 0, NULL, PROGRESS_CANCELLABLE,
-                                          FALSE));
+     _control_generic_images_list_job_create(&_control_write_sidecar_files_job_run,
+                                               N_("write sidecar files"), 0, NULL,
+                                               PROGRESS_CANCELLABLE, imgs));
+}
+
+void dt_control_write_sidecar_files()
+{
+  dt_control_write_sidecar_files_list(dt_act_on_get_images(FALSE, TRUE, FALSE));
 }
 
 static int _control_import_image_copy(const char *filename,

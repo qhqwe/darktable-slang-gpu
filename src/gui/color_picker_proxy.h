@@ -76,6 +76,12 @@ typedef struct dt_iop_color_picker_t
   // the next arm samples pick_box at once, deferred or not (see
   // dt_iop_color_picker_reuse_area)
   gboolean sample_on_arm;
+  // viewport-relative memory so switching between cropped/split frames remaps cleanly
+  dt_imgid_t pick_imgid;
+  dt_boundingbox_t pick_view_box;
+  dt_pickerpoint_t pick_view_pos;
+  gboolean view_box_valid;
+  gboolean view_pos_valid;
 } dt_iop_color_picker_t;
 
 

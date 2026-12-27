@@ -725,6 +725,25 @@ static void _flip_v(GtkWidget *widget, dt_iop_module_t *self)
   _crop_callback(self, ORIENTATION_FLIP_VERTICALLY);
 }
 
+static void _proxy_flip_apply(dt_iop_module_t *self, const dt_image_orientation_t action_mode)
+{
+  if(!self || !self->params) return;
+  if(action_mode == ORIENTATION_ROTATE_CW_90_DEG)
+    do_rotate(self, 1);
+  else if(action_mode == ORIENTATION_ROTATE_CCW_90_DEG)
+    do_rotate(self, 0);
+  else if(action_mode == ORIENTATION_FLIP_HORIZONTALLY)
+    _flip_h(NULL, self);
+  else if(action_mode == ORIENTATION_FLIP_VERTICALLY)
+    _flip_v(NULL, self);
+  else if(action_mode == ORIENTATION_NULL)
+  {
+    dt_iop_flip_params_t *p = self->params;
+    p->orientation = ORIENTATION_NULL;
+    dt_dev_add_history_item(darktable.develop, self, TRUE);
+  }
+}
+
 void gui_init(dt_iop_module_t *self)
 {
   self->gui_data = NULL;
@@ -749,10 +768,21 @@ void gui_init(dt_iop_module_t *self)
   dt_iop_button_new(self, N_("flip vertically"),
                     G_CALLBACK(_flip_v), FALSE, 0, 0, dtgtk_cairo_paint_flip, 0,
                     self->widget);
+
+  if(self->dev)
+  {
+    self->dev->cropping_ext.flip_module = self;
+    self->dev->cropping_ext.flip_apply = _proxy_flip_apply;
+  }
 }
 
 void gui_cleanup(dt_iop_module_t *self)
 {
+  if(self->dev && self->dev->cropping_ext.flip_module == self)
+  {
+    self->dev->cropping_ext.flip_module = NULL;
+    self->dev->cropping_ext.flip_apply = NULL;
+  }
   self->gui_data = NULL;
 }
 

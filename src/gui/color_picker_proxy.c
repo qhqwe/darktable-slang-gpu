@@ -81,7 +81,14 @@ static gboolean _record_point_area(dt_iop_color_picker_t *self)
   gboolean changed = self->changed;
   if(self && sample)
   {
+    dt_develop_t *dev = darktable.develop;
+    const gboolean have_pipe = dev && dev->preview_pipe
+      && dev->preview_pipe->iwidth >= 1 && dev->preview_pipe->processed_width >= 1;
+    if(have_pipe)
+      self->pick_imgid = dev->image_storage.id;
+
     if(sample->size == DT_LIB_COLORPICKER_SIZE_POINT)
+    {
       for(int k = 0; k < 2; k++)
       {
         if(self->pick_pos[k] != sample->point[k])
@@ -90,7 +97,20 @@ static gboolean _record_point_area(dt_iop_color_picker_t *self)
           changed = TRUE;
         }
       }
+      if(have_pipe)
+      {
+        float vpos[2] = { 0.5f, 0.5f };
+        dt_color_picker_transform_box(dev, 1, sample->point, vpos, TRUE);
+        if(vpos[0] >= 0.0f && vpos[0] <= 1.0f && vpos[1] >= 0.0f && vpos[1] <= 1.0f)
+        {
+          self->pick_view_pos[0] = vpos[0];
+          self->pick_view_pos[1] = vpos[1];
+          self->view_pos_valid = TRUE;
+        }
+      }
+    }
     else if(sample->size == DT_LIB_COLORPICKER_SIZE_BOX)
+    {
       for(int k = 0; k < 8; k++)
       {
         if(self->pick_box[k] != sample->box[k])
@@ -99,9 +119,106 @@ static gboolean _record_point_area(dt_iop_color_picker_t *self)
           changed = TRUE;
         }
       }
+      if(have_pipe)
+      {
+        dt_boundingbox_t vbox;
+        dt_color_picker_transform_box(dev, 2, sample->box, vbox, TRUE);
+        const float x0 = CLAMP(vbox[0], 0.0f, 1.0f);
+        const float y0 = CLAMP(vbox[1], 0.0f, 1.0f);
+        const float x1 = CLAMP(vbox[2], 0.0f, 1.0f);
+        const float y1 = CLAMP(vbox[3], 0.0f, 1.0f);
+        if(x1 - x0 >= 0.005f && y1 - y0 >= 0.005f)
+        {
+          self->pick_view_box[0] = x0;
+          self->pick_view_box[1] = y0;
+          self->pick_view_box[2] = x1;
+          self->pick_view_box[3] = y1;
+          self->view_box_valid = TRUE;
+        }
+      }
+    }
   }
   self->changed = FALSE;
   return changed;
+}
+
+static void _sync_picker_box_to_current_view(dt_iop_color_picker_t *self,
+                                             const gboolean first_arm)
+{
+  dt_develop_t *dev = darktable.develop;
+  if(!dev || !dev->preview_pipe
+     || dev->preview_pipe->iwidth < 1 || dev->preview_pipe->processed_width < 1)
+  {
+    if(first_arm)
+      dt_lib_colorpicker_reset_box_area(self->pick_box);
+    return;
+  }
+
+  gboolean need_remap = first_arm || (self->pick_imgid != dev->image_storage.id);
+  if(!need_remap)
+  {
+    dt_boundingbox_t cur_v;
+    dt_color_picker_transform_box(dev, 2, self->pick_box, cur_v, TRUE);
+    const float ox = fminf(cur_v[2], 1.0f) - fmaxf(cur_v[0], 0.0f);
+    const float oy = fminf(cur_v[3], 1.0f) - fmaxf(cur_v[1], 0.0f);
+    if(ox < 0.01f || oy < 0.01f)
+      need_remap = TRUE;
+  }
+
+  if(need_remap)
+  {
+    dt_boundingbox_t target_v = { 0.03f, 0.03f, 0.97f, 0.97f };
+    if(!first_arm && self->view_box_valid)
+    {
+      target_v[0] = CLAMP(self->pick_view_box[0], 0.01f, 0.95f);
+      target_v[1] = CLAMP(self->pick_view_box[1], 0.01f, 0.95f);
+      target_v[2] = CLAMP(self->pick_view_box[2], target_v[0] + 0.02f, 0.99f);
+      target_v[3] = CLAMP(self->pick_view_box[3], target_v[1] + 0.02f, 0.99f);
+    }
+    dt_color_picker_backtransform_box(dev, 2, target_v, self->pick_box);
+    memcpy(self->pick_view_box, target_v, sizeof(target_v));
+    self->view_box_valid = TRUE;
+    self->pick_imgid = dev->image_storage.id;
+    self->changed = TRUE;
+  }
+}
+
+static void _sync_picker_point_to_current_view(dt_iop_color_picker_t *self,
+                                               const gboolean first_arm)
+{
+  dt_develop_t *dev = darktable.develop;
+  if(!dev || !dev->preview_pipe
+     || dev->preview_pipe->iwidth < 1 || dev->preview_pipe->processed_width < 1)
+  {
+    if(first_arm)
+      dt_lib_colorpicker_reset_point(self->pick_pos);
+    return;
+  }
+
+  gboolean need_remap = first_arm || (self->pick_imgid != dev->image_storage.id);
+  if(!need_remap)
+  {
+    float cur_p[2] = { 0.5f, 0.5f };
+    dt_color_picker_transform_box(dev, 1, self->pick_pos, cur_p, TRUE);
+    if(cur_p[0] < 0.0f || cur_p[0] > 1.0f || cur_p[1] < 0.0f || cur_p[1] > 1.0f)
+      need_remap = TRUE;
+  }
+
+  if(need_remap)
+  {
+    dt_pickerpoint_t target_p = { 0.5f, 0.5f };
+    if(!first_arm && self->view_pos_valid)
+    {
+      target_p[0] = CLAMP(self->pick_view_pos[0], 0.01f, 0.99f);
+      target_p[1] = CLAMP(self->pick_view_pos[1], 0.01f, 0.99f);
+    }
+    dt_color_picker_backtransform_box(dev, 1, target_p, self->pick_pos);
+    self->pick_view_pos[0] = target_p[0];
+    self->pick_view_pos[1] = target_p[1];
+    self->view_pos_valid = TRUE;
+    self->pick_imgid = dev->image_storage.id;
+    self->changed = TRUE;
+  }
 }
 
 // forget this picker's box and point, so that its next arm starts blank (the
@@ -116,6 +233,9 @@ void dt_iop_color_picker_forget(GtkWidget *picker_widget)
   picker->initialized = FALSE;
   memset(picker->pick_box, 0, sizeof(picker->pick_box));
   memset(picker->pick_pos, 0, sizeof(picker->pick_pos));
+  picker->pick_imgid = NO_IMGID;
+  picker->view_box_valid = FALSE;
+  picker->view_pos_valid = FALSE;
 }
 
 // start this picker's next arm from `box` and sample it at once: a deferred
@@ -180,6 +300,9 @@ static void _init_picker(dt_iop_color_picker_t *picker,
   picker->fixed_cst   = FALSE;
   picker->initialized = FALSE;
   picker->sample_on_arm = FALSE;
+  picker->pick_imgid = NO_IMGID;
+  picker->view_box_valid = FALSE;
+  picker->view_pos_valid = FALSE;
 
   _color_picker_reset(picker);
 }
@@ -232,11 +355,11 @@ static gboolean _color_picker_callback_button_press(GtkWidget *button,
     if(kind & DT_COLOR_PICKER_AREA)
     {
       // never armed, or forgotten (dt_iop_color_picker_forget): start blank.
-      // A picker with a remembered box resumes from it
+      // A picker with a remembered box resumes from it (remapped to current cropped frame)
       if(!self->initialized && deferred_area)
         memset(self->pick_box, 0, sizeof(self->pick_box));
-      else if(!self->initialized)
-        dt_lib_colorpicker_reset_box_area(self->pick_box);
+      else
+        _sync_picker_box_to_current_view(self, !self->initialized);
       // a box sample all the same, so that darkroom.c's button_pressed lets
       // the user drag one: the zeroed pick_box is replaced by the first
       // click on the canvas
@@ -244,8 +367,7 @@ static gboolean _color_picker_callback_button_press(GtkWidget *button,
     }
     else if(kind & DT_COLOR_PICKER_POINT)
     {
-      if(!self->initialized)
-        dt_lib_colorpicker_reset_point(self->pick_pos);
+      _sync_picker_point_to_current_view(self, !self->initialized);
       dt_lib_colorpicker_set_point(darktable.lib, self->pick_pos);
     }
     else

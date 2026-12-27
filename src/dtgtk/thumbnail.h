@@ -96,6 +96,7 @@ typedef struct
   gboolean is_hdr;
   gboolean has_localcopy;
   int groupid;
+  int group_count;
 
   // all widget components
   GtkWidget *w_main;               // GtkOverlay -- contains all others widgets

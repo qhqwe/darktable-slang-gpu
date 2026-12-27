@@ -112,6 +112,11 @@ static void _darkroom_ui_second_window_cleanup(dt_develop_t *dev);
 
 static gboolean _darkroom_iop_expanded(const char *op)
 {
+  if(g_strcmp0(op, "crop") == 0)
+  {
+    dt_conf_set_bool("plugins/darkroom/crop/expanded", FALSE);
+    return FALSE;
+  }
   char option[1024];
   snprintf(option, sizeof(option), "plugins/darkroom/%s/expanded", op);
   const gboolean expanded = dt_conf_get_bool(option);
@@ -1643,6 +1648,9 @@ static void _dev_change_image(dt_develop_t *dev,
   // current pipe can still be asked. The next image gets the same framing
   // once its own dimensions are known (see restore_zoom handling in
   // dt_dev_process_image_job).
+  const dt_iop_module_t *cur_focus_mod = dt_dev_gui_module();
+  if(cur_focus_mod && dt_iop_module_is(cur_focus_mod, "crop"))
+    dt_dev_zoom_move(&dev->full, DT_ZOOM_FIT, 0.0f, 0, -1.0f, -1.0f, TRUE);
   dt_dev_snapshot_zoom_pos(&dev->full);
   dt_dev_snapshot_zoom_pos(&dev->preview2);
 
@@ -1704,8 +1712,16 @@ static void _dev_change_image(dt_develop_t *dev,
   const dt_iop_module_t *gui_module = dt_dev_gui_module();
   if(gui_module)
   {
-    dt_conf_set_string("plugins/darkroom/active",
-                       gui_module->op);
+    if(dt_iop_module_is(gui_module, "crop"))
+    {
+      dt_conf_set_string("plugins/darkroom/active", "");
+      dt_conf_set_bool("plugins/darkroom/crop/expanded", FALSE);
+    }
+    else
+    {
+      dt_conf_set_string("plugins/darkroom/active",
+                         gui_module->op);
+    }
   }
 
   // store last active group
@@ -1744,6 +1760,17 @@ static gboolean _dev_load_requested_image(gpointer user_data)
 
   if(dev->image_storage.id == NO_IMGID
      && dev->image_storage.id == imgid) return G_SOURCE_REMOVE;
+
+  if(dt_is_valid_imgid(imgid))
+  {
+    sqlite3_stmt *chk_stmt = NULL;
+    DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+                                "SELECT 1 FROM main.images WHERE id = ?1", -1, &chk_stmt, NULL);
+    DT_DEBUG_SQLITE3_BIND_INT(chk_stmt, 1, imgid);
+    const gboolean exists = (chk_stmt && sqlite3_step(chk_stmt) == SQLITE_ROW);
+    if(chk_stmt) sqlite3_finalize(chk_stmt);
+    if(!exists) return G_SOURCE_REMOVE;
+  }
 
   // make sure we can destroy and re-setup the pixel pipes.
   // we acquire the pipe locks, which will block the processing threads
@@ -2131,7 +2158,11 @@ static void _toggle_pin_second_window_action(dt_action_t *action)
 
 static void skip_b_key_accel_callback(dt_action_t *action)
 {
-  _dev_jump_image(dt_action_view(action)->data, -1, TRUE);
+  dt_develop_t *dev = dt_action_view(action)->data;
+  if(dev && dev->gui_module && dev->cropping_ext.split_delete_selected_box
+     && dev->cropping_ext.split_delete_selected_box(dev->gui_module))
+    return;
+  _dev_jump_image(dev, -1, TRUE);
 }
 
 static void _darkroom_queue_redraw_tree(GtkWidget *widget);
@@ -2912,6 +2943,41 @@ static void _brush_size_down_callback(dt_action_t *action)
 
   if(dev->form_visible)
     dt_masks_events_mouse_scrolled(dev->gui_module, 0, 0, 0, 0);
+}
+
+static gboolean _darkroom_split_key_pressed(GtkEventControllerKey *controller,
+                                            const guint keyval,
+                                            const guint keycode,
+                                            const GdkModifierType state,
+                                            gpointer user_data)
+{
+  (void)controller;
+  (void)keycode;
+  if(!dt_modifier_is(state, 0))
+    return FALSE;
+  if(dt_view_get_current() != DT_VIEW_DARKROOM)
+    return FALSE;
+  dt_develop_t *dev = (dt_develop_t *)user_data;
+  if(!dev || !dev->gui_module)
+    return FALSE;
+
+  if(keyval == GDK_KEY_BackSpace
+     || keyval == GDK_KEY_Delete
+     || keyval == GDK_KEY_KP_Delete)
+  {
+    if(dev->cropping_ext.split_delete_selected_box
+       && dev->cropping_ext.split_delete_selected_box(dev->gui_module))
+      return TRUE;
+  }
+  else if(keyval == GDK_KEY_Return
+          || keyval == GDK_KEY_KP_Enter
+          || keyval == GDK_KEY_ISO_Enter)
+  {
+    if(dev->cropping_ext.split_confirm_execute
+       && dev->cropping_ext.split_confirm_execute(dev->gui_module))
+      return TRUE;
+  }
+  return FALSE;
 }
 
 #ifdef HAVE_AI
@@ -4090,6 +4156,8 @@ void gui_init(dt_view_t *self)
   dt_action_register(DT_ACTION(self), N_("decrease brush size"),
                      _brush_size_down_callback, 0, 0);
 
+  dt_gui_connect_key(dt_ui_main_window(darktable.gui->ui), _darkroom_split_key_pressed, dev);
+
 #ifdef HAVE_AI
   // see _escape_key_pressed for why this is not an action
   dt_gui_connect_key(dt_ui_main_window(darktable.gui->ui), _escape_key_pressed, NULL);
@@ -4568,10 +4636,12 @@ void leave(dt_view_t *self)
   dt_conf_set_int("plugins/darkroom/groups", dt_dev_modulegroups_get(darktable.develop));
 
   // store last active plugin:
-  if(darktable.develop->gui_module)
+  if(darktable.develop->gui_module
+     && !dt_iop_module_is(darktable.develop->gui_module, "crop"))
     dt_conf_set_string("plugins/darkroom/active", darktable.develop->gui_module->op);
   else
     dt_conf_set_string("plugins/darkroom/active", "");
+  dt_conf_set_bool("plugins/darkroom/crop/expanded", FALSE);
 
   dt_develop_t *dev = self->data;
 

@@ -445,6 +445,47 @@ typedef struct dt_develop_t
   // When pinned, this holds its own image, history, iop modules, and pipeline
   gboolean preview2_pinned;                       // Whether the second window is pinned to a specific image
   struct dt_develop_t *preview2_pinned_dev;       // Separate develop for pinned image (NULL when not pinned)
+
+  /* Appended at tail of dt_develop_t to preserve all existing field offsets/ABI */
+  struct
+  {
+    struct dt_iop_module_t *flip_module;
+    void (*flip_apply)(struct dt_iop_module_t *flip_mod,
+                       dt_image_orientation_t action_mode);
+
+    struct dt_iop_module_t *ashift_module;
+    void (*ashift_get)(struct dt_iop_module_t *ashift_mod,
+                       float *rotation_ui_deg,
+                       float *lensshift_v,
+                       float *lensshift_h,
+                       float *shear,
+                       gboolean *auto_crop);
+    void (*ashift_set)(struct dt_iop_module_t *ashift_mod,
+                       float rotation_ui_deg,
+                       float lensshift_v,
+                       float lensshift_h,
+                       float shear,
+                       gboolean auto_crop);
+    float (*ashift_straighten_line)(struct dt_iop_module_t *ashift_mod,
+                                    float bzx, float bzy,
+                                    float pzx, float pzy,
+                                    float wd, float ht,
+                                    float zoom_scale);
+    void (*ashift_auto_fit)(struct dt_iop_module_t *ashift_mod,
+                            int fit_mode);
+    void (*ashift_changed_notify)(struct dt_iop_module_t *crop_mod);
+
+    gboolean (*negadoctor_auto_box)(const dt_image_t *img,
+                                    const float *linear_rgba,
+                                    int buf_w, int buf_h,
+                                    float x0_norm, float y0_norm,
+                                    float x1_norm, float y1_norm,
+                                    void *inout_neg_params,
+                                    int32_t neg_params_size);
+
+    gboolean (*split_delete_selected_box)(struct dt_iop_module_t *crop_mod);
+    gboolean (*split_confirm_execute)(struct dt_iop_module_t *crop_mod);
+  } cropping_ext;
 } dt_develop_t;
 
 void dt_dev_init(dt_develop_t *dev, gboolean gui_attached);

@@ -22,6 +22,7 @@
 #include "dtgtk/thumbnail.h"
 
 #include "bauhaus/bauhaus.h"
+#include "common/act_on.h"
 #include "common/collection.h"
 #include "common/colorlabels.h"
 #include "common/debug.h"
@@ -33,6 +34,7 @@
 #include "common/selection.h"
 #include "common/variables.h"
 #include "control/control.h"
+#include "control/signal.h"
 #include "dtgtk/button.h"
 #include "dtgtk/icon.h"
 #include "dtgtk/thumbnail_btn.h"
@@ -155,6 +157,7 @@ static void _image_update_group_tooltip(dt_thumbnail_t *thumb)
   if(!thumb->w_group) return;
   if(!thumb->is_grouped)
   {
+    thumb->group_count = 0;
     gtk_widget_set_has_tooltip(thumb->w_group, FALSE);
     return;
   }
@@ -171,8 +174,7 @@ static void _image_update_group_tooltip(dt_thumbnail_t *thumb)
     if(img)
     {
       tt = g_strdup_printf
-        ("%s\n\u2022 <b>%s (%s)</b>",
-         _("\nclick here to set this image as group leader\n"),
+        ("\n\u2022 <b>%s (%s)</b>",
          img->filename, _("leader"));
       dt_image_cache_read_release(img);
     }
@@ -199,13 +201,139 @@ static void _image_update_group_tooltip(dt_thumbnail_t *thumb)
   }
   g_list_free_full(members, dt_grouping_member_free);
 
+  thumb->group_count = nb;
+  const gboolean is_collapsed = (darktable.gui && darktable.gui->grouping
+                                 && darktable.gui->expanded_group_id != thumb->groupid);
+  const char *hint = is_collapsed
+    ? _("click to expand sequence")
+    : _("click to collapse sequence (Alt+click to set as cover, Shift+click to select all)");
+
   // and the number of grouped images
-  gchar *ttf = g_strdup_printf("%d %s\n%s", nb, _("grouped images"), tt);
+  gchar *ttf = g_strdup_printf("<b>%d %s</b>\n%s\n%s", nb, _("grouped images"), hint, tt ? tt : "");
   g_free(tt);
 
   // let's apply the tooltip
   gtk_widget_set_tooltip_markup(thumb->w_group, ttf);
   g_free(ttf);
+}
+
+static void _thumb_paint_group_pill(cairo_t *cr,
+                                    const gint x,
+                                    const gint y,
+                                    const gint w,
+                                    const gint h,
+                                    const gint flags,
+                                    void *data)
+{
+  const dt_thumbnail_t *thumb = (const dt_thumbnail_t *)data;
+  if(!thumb || w < 6 || h < 6) return;
+
+  const gboolean is_collapsed = (darktable.gui && darktable.gui->grouping
+                                 && darktable.gui->expanded_group_id != thumb->groupid);
+  const gboolean is_leader = (thumb->imgid == thumb->groupid);
+  const gboolean hover = (flags & CPF_PRELIGHT) != 0;
+  const int count = MAX(2, thumb->group_count);
+
+  cairo_save(cr);
+  const double rx = x + 0.5;
+  const double ry = y + 0.5;
+  const double rw = MAX(4.0, (double)w - 1.0);
+  const double rh = MAX(4.0, (double)h - 1.0);
+  const double rad = fmin(rh * 0.48, 6.0);
+
+  cairo_new_sub_path(cr);
+  cairo_arc(cr, rx + rw - rad, ry + rad, rad, -M_PI * 0.5, 0.0);
+  cairo_arc(cr, rx + rw - rad, ry + rh - rad, rad, 0.0, M_PI * 0.5);
+  cairo_arc(cr, rx + rad, ry + rh - rad, rad, M_PI * 0.5, M_PI);
+  cairo_arc(cr, rx + rad, ry + rad, rad, M_PI, M_PI * 1.5);
+  cairo_close_path(cr);
+
+  if(is_collapsed)
+  {
+    if(hover) cairo_set_source_rgba(cr, 1.0, 0.72, 0.24, 0.98);
+    else      cairo_set_source_rgba(cr, 0.98, 0.60, 0.10, 0.94);
+    cairo_fill_preserve(cr);
+    cairo_set_line_width(cr, 1.0);
+    cairo_set_source_rgba(cr, 0.15, 0.10, 0.04, 0.70);
+    cairo_stroke(cr);
+  }
+  else
+  {
+    if(hover) cairo_set_source_rgba(cr, 0.22, 0.17, 0.11, 0.95);
+    else      cairo_set_source_rgba(cr, 0.10, 0.10, 0.12, 0.88);
+    cairo_fill_preserve(cr);
+    cairo_set_line_width(cr, 1.4);
+    cairo_set_source_rgba(cr, 1.0, 0.62, 0.11, 0.96);
+    cairo_stroke(cr);
+  }
+
+  if(is_collapsed) cairo_set_source_rgb(cr, 0.10, 0.07, 0.02);
+  else             cairo_set_source_rgb(cr, 1.0, 0.72, 0.24);
+
+  const double tri_s = CLAMP(rh * 0.26, 3.5, 7.0);
+  if(is_collapsed || is_leader)
+  {
+    char label[32];
+    snprintf(label, sizeof(label), "%d%s", count, _("pcs"));
+
+    PangoFontDescription *desc = dt_gui_get_font();
+    pango_font_description_set_weight(desc, PANGO_WEIGHT_BOLD);
+    double fsize = fmax(10.0, rh * 0.54);
+    pango_font_description_set_absolute_size(desc, fsize * PANGO_SCALE);
+    PangoLayout *layout = pango_cairo_create_layout(cr);
+    pango_layout_set_font_description(layout, desc);
+    pango_layout_set_text(layout, label, -1);
+    PangoRectangle ink;
+    pango_layout_get_pixel_extents(layout, &ink, NULL);
+
+    const double gap = fmax(3.5, rh * 0.18);
+    const double max_text_w = fmax(8.0, rw - 2.0 * gap - tri_s * 1.4 - 6.0);
+    if(ink.width > max_text_w && ink.width > 1)
+    {
+      fsize = fmax(8.5, fsize * (max_text_w / (double)ink.width));
+      pango_font_description_set_absolute_size(desc, fsize * PANGO_SCALE);
+      pango_layout_set_font_description(layout, desc);
+      pango_layout_get_pixel_extents(layout, &ink, NULL);
+    }
+
+    const double total_w = ink.width + gap + tri_s * 1.3;
+    const double start_x = rx + 0.5 * (rw - total_w);
+    cairo_move_to(cr, start_x - ink.x, ry + 0.5 * (rh - ink.height) - ink.y);
+    pango_cairo_show_layout(cr, layout);
+    pango_font_description_free(desc);
+    g_object_unref(layout);
+
+    /* Crisp Cairo vector triangle chevron (right-pointing when collapsed, down-pointing when expanded) */
+    const double cx = start_x + ink.width + gap + tri_s * 0.65;
+    const double cy = ry + 0.5 * rh;
+    cairo_new_sub_path(cr);
+    if(is_collapsed)
+    {
+      cairo_move_to(cr, cx - tri_s * 0.45, cy - tri_s * 0.72);
+      cairo_line_to(cr, cx + tri_s * 0.62, cy);
+      cairo_line_to(cr, cx - tri_s * 0.45, cy + tri_s * 0.72);
+    }
+    else
+    {
+      cairo_move_to(cr, cx - tri_s * 0.72, cy - tri_s * 0.42);
+      cairo_line_to(cr, cx + tri_s * 0.72, cy - tri_s * 0.42);
+      cairo_line_to(cr, cx,                cy + tri_s * 0.62);
+    }
+    cairo_close_path(cr);
+    cairo_fill(cr);
+  }
+  else
+  {
+    const double cx = rx + 0.5 * rw;
+    const double cy = ry + 0.5 * rh;
+    cairo_new_sub_path(cr);
+    cairo_move_to(cr, cx - tri_s * 0.78, cy - tri_s * 0.45);
+    cairo_line_to(cr, cx + tri_s * 0.78, cy - tri_s * 0.45);
+    cairo_line_to(cr, cx,                cy + tri_s * 0.65);
+    cairo_close_path(cr);
+    cairo_fill(cr);
+  }
+  cairo_restore(cr);
 }
 
 static void _thumb_update_rating_class(const dt_thumbnail_t *thumb)
@@ -1078,28 +1206,62 @@ static void _event_grouping_release_cb(GtkGestureSingle *gesture,
   {
     const GdkModifierType state =
       dt_gui_get_current_event_state(GTK_EVENT_CONTROLLER(gesture));
-    //TODO: will succeed if either or *both* of Shift and Control are
-    //pressed.  Do we want this?
     if(dt_modifier_is(state, GDK_SHIFT_MASK)
        | dt_modifier_is(state, GDK_CONTROL_MASK))
     {
-      // just add the whole group to the selection. TODO: make this
-      // also work for collapsed groups.
       dt_grouping_select_members(thumb->groupid);
     }
-    else if(!darktable.gui->grouping
-            || thumb->groupid == darktable.gui->expanded_group_id)
-      // the group is already expanded, so ...
+    else if(dt_modifier_is(state, GDK_MOD1_MASK))
     {
-      if(thumb->imgid == darktable.gui->expanded_group_id
-         && darktable.gui->grouping)
-        // ... collapse it
-        darktable.gui->expanded_group_id = NO_IMGID;
-      else // ... make the image the new representative of the group
-        darktable.gui->expanded_group_id = dt_grouping_change_representative(thumb->imgid);
+      /* Alt+click promotes this frame to sequence cover */
+      darktable.gui->expanded_group_id = dt_grouping_change_representative(thumb->imgid);
     }
-    else // expand the group
-      darktable.gui->expanded_group_id = thumb->groupid;
+    else
+    {
+      const gboolean is_collapsed = (darktable.gui->grouping
+                                     && darktable.gui->expanded_group_id != thumb->groupid);
+      if(is_collapsed)
+      {
+        darktable.gui->expanded_group_id = thumb->groupid;
+      }
+      else
+      {
+        /* Collapse sequence (also ensures grouping mode is active so Lighttable folds it) */
+        darktable.gui->grouping = TRUE;
+        dt_conf_set_bool("ui_last/grouping", TRUE);
+        darktable.gui->expanded_group_id = NO_IMGID;
+
+        /* If any member of this collapsed group is selected, expand selection to all collection members */
+        const gchar *col_q = dt_collection_get_query_no_group(darktable.collection);
+        if(col_q && col_q[0])
+        {
+          sqlite3_stmt *stmt = NULL;
+          gchar *chk_q = g_strdup_printf(
+            "SELECT 1 FROM main.selected_images AS s "
+            "JOIN main.images AS i ON i.id = s.imgid "
+            "WHERE i.group_id = %d LIMIT 1",
+            thumb->groupid);
+          DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), chk_q, -1, &stmt, NULL);
+          const gboolean has_sel = (stmt && sqlite3_step(stmt) == SQLITE_ROW);
+          if(stmt) sqlite3_finalize(stmt);
+          g_free(chk_q);
+
+          if(has_sel)
+          {
+            gchar *ins_q = g_strdup_printf(
+              "INSERT OR IGNORE INTO main.selected_images (imgid) "
+              "SELECT id FROM main.images WHERE group_id = %d AND id IN (%s)",
+              thumb->groupid, col_q);
+            DT_DEBUG_SQLITE3_EXEC(dt_database_get(darktable.db), ins_q, NULL, NULL, NULL);
+            g_free(ins_q);
+            dt_act_on_reset_cache(TRUE);
+            dt_act_on_reset_cache(FALSE);
+            DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_SELECTION_CHANGED);
+            dt_collection_hint_message(darktable.collection);
+          }
+        }
+      }
+    }
     dt_collection_update_query(darktable.collection,
                                DT_COLLECTION_CHANGE_RELOAD,
                                DT_COLLECTION_PROP_UNDEF,
@@ -1620,9 +1782,9 @@ GtkWidget *dt_thumbnail_create_widget(dt_thumbnail_t *thumb,
     dt_gui_connect_motion(thumb->w_tags, NULL, _event_btn_enter_cb, _event_btn_leave_cb, thumb);
     gtk_overlay_add_overlay(GTK_OVERLAY(overlays_parent), thumb->w_tags);
 
-    // the group bouton
-    thumb->w_group = dtgtk_thumbnail_btn_new(dtgtk_cairo_paint_grouping, 0, NULL);
-    gtk_widget_set_name(thumb->w_group, "thumb-group-audio");
+    // the sequence group pill badge
+    thumb->w_group = dtgtk_thumbnail_btn_new(_thumb_paint_group_pill, 0, thumb);
+    gtk_widget_set_name(thumb->w_group, "thumb-group-pill");
     dt_gui_connect_click(thumb->w_group, _event_rating_press_cb, _event_grouping_release_cb, thumb);
     dt_gui_connect_motion(thumb->w_group, NULL, _event_btn_enter_cb, _event_btn_leave_cb, thumb);
     gtk_widget_set_valign(thumb->w_group, GTK_ALIGN_START);
@@ -1880,18 +2042,28 @@ static void _thumb_resize_overlays(dt_thumbnail_t *thumb)
     gtk_widget_set_margin_end(thumb->w_tags, thumb->img_margin->right + 2.5 * r1);
     gtk_widget_set_margin_start(thumb->w_tags, 0);
 
-    // the group bouton
-    gtk_widget_set_size_request(thumb->w_group, 2.0 * r1, 2.0 * r1);
+    // the sequence group pill badge: responsive to both thumbnail size and display DPI
+    const gboolean pill_wide = (thumb->imgid == thumb->groupid)
+      || (darktable.gui && darktable.gui->grouping && darktable.gui->expanded_group_id != thumb->groupid);
+    const int inner_w = MAX(24, width - thumb->img_margin->left - thumb->img_margin->right);
+    const int pill_h = CLAMP(MAX(roundf(inner_w * 0.105f), DT_PIXEL_APPLY_DPI(22)),
+                             DT_PIXEL_APPLY_DPI(16),
+                             MIN(DT_PIXEL_APPLY_DPI(32), MAX(16, height / 4)));
+    const int pill_w = pill_wide ? roundf(pill_h * 2.65f) : roundf(pill_h * 1.35f);
+    int right_off = thumb->img_margin->right;
+    if(thumb->is_altered) right_off += roundf(2.3f * r1);
+    if(thumb->has_tags)   right_off += roundf(2.3f * r1);
+    gtk_widget_set_size_request(thumb->w_group, pill_w, pill_h);
     gtk_widget_set_halign(thumb->w_group, GTK_ALIGN_END);
     gtk_widget_set_margin_top(thumb->w_group, thumb->img_margin->top);
-    gtk_widget_set_margin_end(thumb->w_group, thumb->img_margin->right + 5.0 * r1);
+    gtk_widget_set_margin_end(thumb->w_group, right_off);
     gtk_widget_set_margin_start(thumb->w_group, 0);
 
     // the sound icon
     gtk_widget_set_size_request(thumb->w_audio, 2.0 * r1, 2.0 * r1);
     gtk_widget_set_halign(thumb->w_audio, GTK_ALIGN_END);
     gtk_widget_set_margin_top(thumb->w_audio, thumb->img_margin->top);
-    gtk_widget_set_margin_end(thumb->w_audio, thumb->img_margin->right + 7.5 * r1);
+    gtk_widget_set_margin_end(thumb->w_audio, right_off + pill_w + roundf(0.4f * r1));
     gtk_widget_set_margin_start(thumb->w_audio, 0);
 
     // the filmstrip cursor
@@ -2011,11 +2183,12 @@ static void _thumb_resize_overlays(dt_thumbnail_t *thumb)
     gtk_widget_set_margin_top(thumb->w_tags, line3 + py);
     gtk_widget_set_margin_start(thumb->w_tags, 7.0 * r1 + px);
     gtk_widget_set_margin_end(thumb->w_tags, 0);
-    // the group bouton
-    gtk_widget_set_size_request(thumb->w_group, icon_size2, icon_size2);
+    // the group pill
+    const int hb_pill_h = MAX(roundf(icon_size2 * 1.15f), DT_PIXEL_APPLY_DPI(20));
+    gtk_widget_set_size_request(thumb->w_group, roundf(hb_pill_h * 2.5f), hb_pill_h);
     gtk_widget_set_halign(thumb->w_group, GTK_ALIGN_START);
     gtk_widget_set_margin_top(thumb->w_group, line3 + py);
-    gtk_widget_set_margin_start(thumb->w_group, 4.0 * r1 + px);
+    gtk_widget_set_margin_start(thumb->w_group, 2.4 * r1 + px);
     gtk_widget_set_margin_end(thumb->w_group, 0);
     // the sound icon
     gtk_widget_set_size_request(thumb->w_audio, icon_size2, icon_size2);

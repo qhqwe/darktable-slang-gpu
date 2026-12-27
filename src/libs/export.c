@@ -19,10 +19,12 @@
 #include "common/gdk_event_utils.h"
 
 #include "bauhaus/bauhaus.h"
+#include "common/act_on.h"
 #include "common/collection.h"
 #include "common/colorspaces.h"
 #include "common/darktable.h"
 #include "common/debug.h"
+#include "common/image_cache.h"
 #include "common/presets.h"
 #include "common/styles.h"
 #include "control/conf.h"
@@ -206,11 +208,72 @@ uint32_t container(dt_lib_module_t *self)
   return DT_UI_CONTAINER_PANEL_RIGHT_CENTER;
 }
 
+static GList *_export_expand_collapsed_groups(GList *images)
+{
+  if(!images || !darktable.gui || !darktable.gui->grouping)
+    return images;
+
+  const gchar *col_q = dt_collection_get_query_no_group(darktable.collection);
+  if(!col_q || !col_q[0])
+    return images;
+
+  GList *out = NULL;
+  GHashTable *seen = g_hash_table_new(g_direct_hash, g_direct_equal);
+
+  for(GList *l = images; l; l = g_list_next(l))
+  {
+    const dt_imgid_t imgid = GPOINTER_TO_INT(l->data);
+    dt_imgid_t group_id = NO_IMGID;
+    const dt_image_t *img = dt_image_cache_get(imgid, 'r');
+    if(img)
+    {
+      group_id = img->group_id;
+      dt_image_cache_read_release(img);
+    }
+
+    if(dt_is_valid_imgid(group_id) && darktable.gui->expanded_group_id != group_id)
+    {
+      sqlite3_stmt *stmt = NULL;
+      gchar *q = g_strdup_printf(
+        "SELECT i.id FROM main.images AS i "
+        "WHERE i.group_id = %d AND i.id IN (%s) "
+        "ORDER BY i.version ASC, i.id ASC",
+        group_id, col_q);
+      DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), q, -1, &stmt, NULL);
+      gboolean added = FALSE;
+      while(stmt && sqlite3_step(stmt) == SQLITE_ROW)
+      {
+        const dt_imgid_t mid = sqlite3_column_int(stmt, 0);
+        if(!g_hash_table_contains(seen, GINT_TO_POINTER(mid)))
+        {
+          g_hash_table_add(seen, GINT_TO_POINTER(mid));
+          out = g_list_prepend(out, GINT_TO_POINTER(mid));
+        }
+        added = TRUE;
+      }
+      if(stmt) sqlite3_finalize(stmt);
+      g_free(q);
+      if(added) continue;
+    }
+
+    if(!g_hash_table_contains(seen, GINT_TO_POINTER(imgid)))
+    {
+      g_hash_table_add(seen, GINT_TO_POINTER(imgid));
+      out = g_list_prepend(out, GINT_TO_POINTER(imgid));
+    }
+  }
+
+  g_hash_table_destroy(seen);
+  g_list_free(images);
+  return g_list_reverse(out);
+}
+
 void gui_update(dt_lib_module_t *self)
 {
   const dt_lib_export_t *d = self->data;
 
-  const gboolean has_act_on = (dt_act_on_get_images_nb(TRUE, FALSE) > 0);
+  const gboolean only_visible = (dt_view_get_current() != DT_VIEW_LIGHTTABLE);
+  const gboolean has_act_on = (dt_act_on_get_images_nb(only_visible, FALSE) > 0);
 
   const char *format_name = dt_conf_get_string_const(CONFIG_PREFIX "format_name");
   const char *storage_name = dt_conf_get_string_const(CONFIG_PREFIX "storage_name");
@@ -472,7 +535,10 @@ static void _export_with_current_settings(dt_lib_module_t *self)
   const dt_iop_color_intent_t icc_intent = dt_conf_get_int(CONFIG_PREFIX "iccintent");
   const int pq_peak_nits = dt_conf_get_int(CONFIG_PREFIX "pq_peak_nits");
 
-  GList *list = dt_act_on_get_images(TRUE, TRUE, TRUE);
+  const gboolean only_visible = (dt_view_get_current() != DT_VIEW_LIGHTTABLE);
+  GList *list = dt_act_on_get_images(only_visible, TRUE, TRUE);
+  if(!only_visible)
+    list = _export_expand_collapsed_groups(list);
   dt_control_export(list, max_width, max_height, format_index, storage_index,
                     high_quality, upscale, scaledimension,
                     is_scaling, scale_factor,
