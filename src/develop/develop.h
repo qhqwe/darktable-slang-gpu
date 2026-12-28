@@ -186,6 +186,15 @@ typedef enum dt_dev_cat_source_t
   DT_DEV_CAT_FROM_WB         // DT_ILLUMINANT_FROM_WB
 } dt_dev_cat_source_t;
 
+typedef enum dt_dev_split_auto_flags_t
+{
+  DT_SPLIT_AUTO_NONE    = 0,
+  DT_SPLIT_AUTO_DMAX    = 1 << 0,
+  DT_SPLIT_AUTO_WB_HIGH = 1 << 1,
+  DT_SPLIT_AUTO_OFFSET  = 1 << 2,
+  DT_SPLIT_AUTO_ALL     = (1 << 0) | (1 << 1) | (1 << 2)
+} dt_dev_split_auto_flags_t;
+
 typedef struct dt_develop_t
 {
   gboolean gui_attached; // != 0 if the gui should be notified of changes in hist stack and modules should be
@@ -481,7 +490,8 @@ typedef struct dt_develop_t
                                     float x0_norm, float y0_norm,
                                     float x1_norm, float y1_norm,
                                     void *inout_neg_params,
-                                    int32_t neg_params_size);
+                                    int32_t neg_params_size,
+                                    uint32_t auto_flags);
 
     gboolean (*split_delete_selected_box)(struct dt_iop_module_t *crop_mod);
     gboolean (*split_confirm_execute)(struct dt_iop_module_t *crop_mod);

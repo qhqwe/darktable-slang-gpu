@@ -20,6 +20,7 @@
 #include "common/collection.h"
 #include "common/darktable.h"
 #include "common/debug.h"
+#include "common/grouping.h"
 #include "common/image.h"
 #include "common/image_cache.h"
 #include "common/selection.h"
@@ -65,8 +66,7 @@ static void _insert_in_list(GList **list,
     dt_image_cache_read_release(image);
 
     if(!darktable.gui
-       || !darktable.gui->grouping
-       || darktable.gui->expanded_group_id == img_group_id
+       || dt_grouping_is_group_expanded(img_group_id)
        || !dt_selection_get_collection(darktable.selection))
     {
       if(!g_list_find_custom(*list, GINT_TO_POINTER(imgid), _find_custom))

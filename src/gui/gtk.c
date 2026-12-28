@@ -1333,6 +1333,17 @@ void dt_gui_gtk_quit()
   // hide main window
   gtk_widget_hide(dt_ui_main_window(darktable.gui->ui));
 
+  if(darktable.gui->expanded_groups)
+  {
+    g_hash_table_destroy(darktable.gui->expanded_groups);
+    darktable.gui->expanded_groups = NULL;
+  }
+  if(darktable.gui->collapsed_groups)
+  {
+    g_hash_table_destroy(darktable.gui->collapsed_groups);
+    darktable.gui->collapsed_groups = NULL;
+  }
+
   if(darktable.gui->main_loop)
     g_main_loop_quit(darktable.gui->main_loop);
 }
@@ -2083,7 +2094,8 @@ int dt_gui_gtk_init(dt_gui_gtk_t *gui)
     gui->ui = g_malloc0(sizeof(dt_ui_t));
   gui->hide_tooltips = dt_conf_get_bool("ui/hide_tooltips") ? 1 : 0;
   gui->grouping = dt_conf_get_bool("ui_last/grouping");
-  gui->expanded_group_id = NO_IMGID;
+  gui->expanded_groups = g_hash_table_new(g_direct_hash, g_direct_equal);
+  gui->collapsed_groups = g_hash_table_new(g_direct_hash, g_direct_equal);
   gui->show_overlays = dt_conf_get_bool("lighttable/ui/expose_statuses");
   gui->last_preset = NULL;
   gui->have_pen_pressure = FALSE;

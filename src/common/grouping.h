@@ -63,6 +63,22 @@ int dt_grouping_count_others(const dt_imgid_t group_id, const dt_imgid_t imgid);
 /** whether the group of imgid holds other images */
 gboolean dt_grouping_has_others(const dt_imgid_t imgid);
 
+/** multi-group expansion state in lighttable / filmstrip */
+gboolean dt_grouping_is_group_expanded(const dt_imgid_t group_id);
+void dt_grouping_set_group_expanded(const dt_imgid_t group_id, const gboolean expanded);
+void dt_grouping_clear_expanded_groups(void);
+gchar *dt_grouping_get_expanded_sql_list(void);
+gchar *dt_grouping_get_collapsed_sql_list(void);
+dt_imgid_t dt_grouping_get_single_expanded_group(void);
+
+/** film-strip sequence helpers (version 0 overview + N split frames) */
+gboolean dt_grouping_image_has_subframe_crop(const dt_imgid_t imgid);
+gboolean dt_grouping_get_strip_info(const dt_imgid_t group_id,
+                                    dt_imgid_t *out_overview_id,
+                                    int *out_frame_count);
+gboolean dt_grouping_is_strip_overview(const dt_imgid_t imgid);
+void dt_grouping_migrate_legacy_split_groups(void);
+
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent

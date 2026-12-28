@@ -134,7 +134,8 @@ typedef struct dt_gui_gtk_t
   GtkCssProvider *tooltip_css_provider;
 
   gboolean grouping;
-  dt_imgid_t expanded_group_id;
+  GHashTable *expanded_groups;
+  GHashTable *collapsed_groups;
 
   gboolean show_overlays;
   gboolean show_focus_peaking;

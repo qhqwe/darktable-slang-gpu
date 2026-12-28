@@ -2012,10 +2012,17 @@ static gboolean _negadoctor_auto_box_proxy(const dt_image_t *img,
                                            const float x1_norm,
                                            const float y1_norm,
                                            void *inout_neg_params,
-                                           const int32_t neg_params_size)
+                                           const int32_t neg_params_size,
+                                           const uint32_t auto_flags)
 {
   if(!inout_neg_params || neg_params_size != (int32_t)sizeof(dt_iop_negadoctor_params_t))
     return FALSE;
+  if(auto_flags == DT_SPLIT_AUTO_NONE)
+    return FALSE;
+
+  const gboolean do_dmax    = (auto_flags & DT_SPLIT_AUTO_DMAX) != 0;
+  const gboolean do_wb_high = (auto_flags & DT_SPLIT_AUTO_WB_HIGH) != 0;
+  const gboolean do_offset  = (auto_flags & DT_SPLIT_AUTO_OFFSET) != 0;
 
   /* Prefer negadoctor's own pre-inversion preview buffer (matching exact colorin space),
      falling back to crop's linear_rgba snapshot when unavailable. */
@@ -2231,36 +2238,45 @@ static gboolean _negadoctor_auto_box_proxy(const dt_image_t *img,
 
   if(p->film_stock != DT_FILMSTOCK_COLOR)
   {
+    if(!do_dmax) return FALSE;
     p->D_max = CLAMP(v_maxf(d_peak), 0.15f, 6.0f);
     return TRUE;
   }
 
+  const float base_dmax = p->D_max;
   float base_wb_low[4], base_wb_high[4];
   memcpy(base_wb_low, p->wb_low, sizeof(base_wb_low));
   memcpy(base_wb_high, p->wb_high, sizeof(base_wb_high));
-  if(have_lo_d)
+  if(do_offset && have_lo_d)
     for(int c = 0; c < 4; c++) p->wb_low[c] = 1.0f;
-  if(have_hi_d)
+  if(do_wb_high && have_hi_d)
     for(int c = 0; c < 4; c++) p->wb_high[c] = 1.0f;
 
   const float eff_off = _negadoctor_eff_offset(p->offset);
   for(int pass = 0; pass < 2; pass++)
   {
     /* 1. D_max */
-    dt_aligned_pixel_t dm_rgb = { d_peak[0], d_peak[1], d_peak[2], 0.0f };
-    if(p->engine != DT_NEGADOCTOR_ENGINE_CLASSIC)
+    if(do_dmax)
     {
-      for(int c = 0; c < 3; c++)
+      dt_aligned_pixel_t dm_rgb = { d_peak[0], d_peak[1], d_peak[2], 0.0f };
+      if(p->engine != DT_NEGADOCTOR_ENGINE_CLASSIC)
       {
-        const float off_term = p->wb_high[c] * (p->offset + eff_off * (p->wb_low[c] - 1.0f));
-        const float denom = CLAMP(0.92f + fminf(off_term, 0.0f), 0.55f, 1.0f);
-        dm_rgb[c] = (p->wb_high[c] * dm_rgb[c]) / denom;
+        for(int c = 0; c < 3; c++)
+        {
+          const float off_term = p->wb_high[c] * (p->offset + eff_off * (p->wb_low[c] - 1.0f));
+          const float denom = CLAMP(0.92f + fminf(off_term, 0.0f), 0.55f, 1.0f);
+          dm_rgb[c] = (p->wb_high[c] * dm_rgb[c]) / denom;
+        }
       }
+      p->D_max = CLAMP(v_maxf(dm_rgb), 0.15f, 6.0f);
     }
-    p->D_max = CLAMP(v_maxf(dm_rgb), 0.15f, 6.0f);
+    else
+    {
+      p->D_max = base_dmax;
+    }
 
     /* 2. Shadow color offset (wb_low) */
-    if(have_lo_d)
+    if(do_offset && have_lo_d)
     {
       if(p->engine != DT_NEGADOCTOR_ENGINE_CLASSIC)
       {
@@ -2296,7 +2312,7 @@ static gboolean _negadoctor_auto_box_proxy(const dt_image_t *img,
     }
 
     /* 3. Highlights white balance (wb_high) */
-    if(have_hi_d)
+    if(do_wb_high && have_hi_d)
     {
       if(p->engine != DT_NEGADOCTOR_ENGINE_CLASSIC)
       {
@@ -2345,17 +2361,20 @@ static gboolean _negadoctor_auto_box_proxy(const dt_image_t *img,
   }
 
   /* Final D_max headroom pass synchronized with solved wb_low & wb_high */
-  dt_aligned_pixel_t dm_final = { d_peak[0], d_peak[1], d_peak[2], 0.0f };
-  if(p->engine != DT_NEGADOCTOR_ENGINE_CLASSIC)
+  if(do_dmax)
   {
-    for(int c = 0; c < 3; c++)
+    dt_aligned_pixel_t dm_final = { d_peak[0], d_peak[1], d_peak[2], 0.0f };
+    if(p->engine != DT_NEGADOCTOR_ENGINE_CLASSIC)
     {
-      const float off_term = p->wb_high[c] * (p->offset + eff_off * (p->wb_low[c] - 1.0f));
-      const float denom = CLAMP(0.92f + fminf(off_term, 0.0f), 0.55f, 1.0f);
-      dm_final[c] = (p->wb_high[c] * dm_final[c]) / denom;
+      for(int c = 0; c < 3; c++)
+      {
+        const float off_term = p->wb_high[c] * (p->offset + eff_off * (p->wb_low[c] - 1.0f));
+        const float denom = CLAMP(0.92f + fminf(off_term, 0.0f), 0.55f, 1.0f);
+        dm_final[c] = (p->wb_high[c] * dm_final[c]) / denom;
+      }
     }
+    p->D_max = CLAMP(v_maxf(dm_final), 0.15f, 6.0f);
   }
-  p->D_max = CLAMP(v_maxf(dm_final), 0.15f, 6.0f);
   return TRUE;
 }
 

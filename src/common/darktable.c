@@ -48,6 +48,7 @@
 #include "common/action.h"
 #include "common/file_location.h"
 #include "common/film.h"
+#include "common/grouping.h"
 #include "common/grealpath.h"
 #include "common/image.h"
 #include "common/image_cache.h"
@@ -2628,6 +2629,7 @@ int dt_init(int argc,
 
   if(init_gui)
   {
+    dt_grouping_migrate_legacy_split_groups();
     dt_ctl_switch_mode_to("lighttable");
 
     // all the default shortcuts have been registered

@@ -23,6 +23,7 @@
 #include "common/darktable.h"
 #include "common/debug.h"
 #include "common/file_location.h"
+#include "common/grouping.h"
 #include "common/selection.h"
 #include "control/conf.h"
 #include "control/control.h"
@@ -831,7 +832,7 @@ static void _lib_filter_grouping_button_clicked(GtkWidget *widget, gpointer user
   else
     gtk_widget_set_tooltip_text(widget, _("sequence folding OFF (click to collapse sequences)"));
   dt_conf_set_bool("ui_last/grouping", darktable.gui->grouping);
-  darktable.gui->expanded_group_id = NO_IMGID;
+  dt_grouping_clear_expanded_groups();
 
   if(darktable.gui->grouping)
   {

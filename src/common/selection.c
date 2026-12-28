@@ -19,6 +19,7 @@
 #include "common/collection.h"
 #include "common/darktable.h"
 #include "common/debug.h"
+#include "common/grouping.h"
 #include "common/image_cache.h"
 #include "control/signal.h"
 #include "gui/gtk.h"
@@ -67,11 +68,10 @@ static void _selection_select(dt_selection_t *selection,
       const dt_imgid_t img_group_id = image->group_id;
       dt_image_cache_read_release(image);
 
+      const gboolean is_strip_ov = dt_grouping_is_strip_overview(imgid);
       gchar *query = NULL;
-      if(!darktable.gui
-         || !darktable.gui->grouping
-         || darktable.gui->expanded_group_id == img_group_id
-         || !selection->collection)
+      if(!selection->collection
+         || (!is_strip_ov && (!darktable.gui || dt_grouping_is_group_expanded(img_group_id))))
       {
         query = g_strdup_printf("INSERT OR IGNORE INTO main.selected_images (imgid)"
                                 " VALUES (%u)", imgid);
@@ -225,10 +225,9 @@ void dt_selection_deselect(dt_selection_t *selection,
       const dt_imgid_t img_group_id = image->group_id;
       dt_image_cache_read_release(image);
 
+      const gboolean is_strip_ov = dt_grouping_is_strip_overview(imgid);
       gchar *query = NULL;
-      if(!darktable.gui
-         || !darktable.gui->grouping
-         || darktable.gui->expanded_group_id == img_group_id)
+      if(!is_strip_ov && (!darktable.gui || dt_grouping_is_group_expanded(img_group_id)))
       {
         query = g_strdup_printf("DELETE FROM main.selected_images WHERE imgid = %u", imgid);
       }

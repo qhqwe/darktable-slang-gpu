@@ -19,6 +19,7 @@
 #include "common/collection.h"
 #include "common/collection_navigation.h"
 #include "common/debug.h"
+#include "common/grouping.h"
 #include "common/image.h"
 #include "common/image_cache.h"
 #include "common/metadata.h"
@@ -273,29 +274,58 @@ int dt_collection_update(const dt_collection_t *collection)
   /* grouping */
   if(darktable.gui && darktable.gui->grouping)
   {
-    // clang-format off
-    /* Show the expanded group... */
-    dt_util_str_cat
-      (&wq,
-       " AND (group_id = %d OR "
-       /* ...and, in unexpanded groups, show the representative image.
-        * It's possible that the above WHERE clauses will filter out the representative
-        * image, so we have some logic here to pick the image id closest to the
-        * representative image.
-        * The *2+CASE statement are to break ties, so that when id < group_id, it's
-        * weighted a little higher than when id > group_id. */
-       "mi.id IN (SELECT id FROM "
-       "(SELECT id,"
-       "        MIN(ABS(id-group_id)*2 + CASE WHEN (id-group_id) < 0 THEN 1 ELSE 0 END)"
-       " FROM main.images AS mi WHERE %s GROUP BY group_id)))",
-       darktable.gui->expanded_group_id, wq_no_group);
-    // clang-format on
+    gchar *exp_sql = dt_grouping_get_expanded_sql_list();
+    if(exp_sql)
+    {
+      // clang-format off
+      /* Show the expanded groups... */
+      dt_util_str_cat
+        (&wq,
+         " AND (group_id IN (%s) OR "
+         /* ...and, in unexpanded groups, show the representative image. */
+         "mi.id IN (SELECT id FROM "
+         "(SELECT id,"
+         "        MIN(ABS(id-group_id)*2 + CASE WHEN (id-group_id) < 0 THEN 1 ELSE 0 END)"
+         " FROM main.images AS mi WHERE %s GROUP BY group_id)))",
+         exp_sql, wq_no_group);
+      // clang-format on
 
-    /* Additionally, when a group is expanded, make sure the
-     * representative image wasn't filtered out.  This is important,
-     * because otherwise it may be impossible to collapse the group
-     * again. */
-    dt_util_str_cat(&wq, " OR (mi.id = %d)", darktable.gui->expanded_group_id);
+      /* Additionally, when a group is expanded, make sure the
+       * representative image wasn't filtered out. */
+      dt_util_str_cat(&wq, " OR (mi.id IN (%s))", exp_sql);
+      g_free(exp_sql);
+    }
+    else
+    {
+      // clang-format off
+      dt_util_str_cat
+        (&wq,
+         " AND (mi.id IN (SELECT id FROM "
+         "(SELECT id,"
+         "        MIN(ABS(id-group_id)*2 + CASE WHEN (id-group_id) < 0 THEN 1 ELSE 0 END)"
+         " FROM main.images AS mi WHERE %s GROUP BY group_id)))",
+         wq_no_group);
+      // clang-format on
+    }
+  }
+  else if(darktable.gui)
+  {
+    gchar *col_sql = dt_grouping_get_collapsed_sql_list();
+    if(col_sql)
+    {
+      // clang-format off
+      /* Global grouping is OFF (default expanded), except explicitly collapsed groups */
+      dt_util_str_cat
+        (&wq,
+         " AND (group_id NOT IN (%s) OR "
+         "mi.id IN (SELECT id FROM "
+         "(SELECT id,"
+         "        MIN(ABS(id-group_id)*2 + CASE WHEN (id-group_id) < 0 THEN 1 ELSE 0 END)"
+         " FROM main.images AS mi WHERE (%s) AND group_id IN (%s) GROUP BY group_id)))",
+         col_sql, wq_no_group, col_sql);
+      // clang-format on
+      g_free(col_sql);
+    }
   }
 
   // get all the sort items
@@ -2690,8 +2720,9 @@ void dt_collection_update_query(const dt_collection_t *collection,
   if(!collection->clone && query_change == DT_COLLECTION_CHANGE_NEW_QUERY
      && darktable.gui)
   {
-    // if the query has changed, we reset the expanded group
-    darktable.gui->expanded_group_id = NO_IMGID;
+    // if the query has changed, we reset expanded groups
+    dt_grouping_clear_expanded_groups();
+    dt_grouping_migrate_legacy_split_groups();
   }
 
   if(!collection->clone)

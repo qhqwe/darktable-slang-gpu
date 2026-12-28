@@ -1950,7 +1950,7 @@ static dt_imgid_t _image_duplicate_with_version(const dt_imgid_t imgid,
     dt_image_cache_read_release(img);
     if(darktable.gui && darktable.gui->grouping)
     {
-      darktable.gui->expanded_group_id = grpid;
+      dt_grouping_set_group_expanded(grpid, TRUE);
     }
     dt_grouping_add_to_group(grpid, newid);
 
@@ -1985,8 +1985,12 @@ void dt_image_remove(const dt_imgid_t imgid)
   dt_image_cache_remove(imgid);
 
   const dt_imgid_t new_group_id = dt_grouping_remove_from_group(imgid);
-  if(darktable.gui && darktable.gui->expanded_group_id == old_group_id)
-    darktable.gui->expanded_group_id = new_group_id;
+  if(darktable.gui && dt_grouping_is_group_expanded(old_group_id))
+  {
+    dt_grouping_set_group_expanded(old_group_id, FALSE);
+    if(dt_is_valid_imgid(new_group_id) && dt_grouping_count_others(new_group_id, NO_IMGID) >= 1)
+      dt_grouping_set_group_expanded(new_group_id, TRUE);
+  }
 
   // due to foreign keys added in db version 33,
   // all entries from tables having references to the images are deleted as well

@@ -2236,6 +2236,20 @@ filmstrip-thumbnail-boxes as for the canvas background */
   background-color: @thumbnail_hover_bg_color;
 }
 
+/* Strip overview master card distinction (整条总览): keep normal background, add orange border */
+.dt_thumb_strip_overview #thumb-back
+{
+  border: 2px solid #f0921c;
+}
+
+.dt_act_on_hover .dt_thumb_strip_overview:hover #thumb-back,
+.dt_act_on_selection .dt_thumb_strip_overview:selected #thumb-back,
+.dt_act_on_selection .dt_thumb_strip_overview:active #thumb-back,
+.dt_act_on_selection .dt_thumb_strip_overview:hover #thumb-back
+{
+  border: 2px solid #ffb33f;
+}
+
 /*-----------------
   - Image options -
   -----------------*/

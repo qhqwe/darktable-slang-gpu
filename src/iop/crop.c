@@ -29,6 +29,7 @@
 #include "common/metadata.h"
 #include "common/mipmap_cache.h"
 #include "common/opencl.h"
+#include "common/undo.h"
 #ifdef HAVE_DT_GPU
 #include "common/gpu/gpu_ops.h"
 #endif
@@ -152,11 +153,14 @@ typedef struct dt_iop_crop_gui_data_t
   size_t preview_cap;
   int preview_w;
   int preview_h;
+  dt_imgid_t preview_imgid;
+  gboolean preview_inverted_upstream;
 
   /* Film-strip multi-frame splitter state */
   gboolean split_mode;
   gboolean split_suppress_commit;
   gboolean split_pending_create;
+  gboolean split_pending_autodetect;
   int split_hover_idx;
   _grab_region_t split_hover_grab;
   dt_crop_split_box_t split_boxes[DT_SPLIT_MAX_FRAMES];
@@ -172,7 +176,9 @@ typedef struct dt_iop_crop_gui_data_t
   float split_cross_delta;
   gboolean has_learned_step;
   gboolean split_link_size;
-  gboolean split_auto_grade;
+  gboolean split_auto_dmax;
+  gboolean split_auto_wb_high;
+  gboolean split_auto_offset;
   int split_aspect_idx;
   gboolean split_aspect_portrait;
   gboolean split_rot_syncing;
@@ -186,8 +192,9 @@ typedef struct dt_iop_crop_gui_data_t
   GtkWidget *split_aspect;
   GtkWidget *split_rot_combo;
   GtkWidget *split_link_chk;
-  GtkWidget *split_autograde_chk;
-  GtkWidget *split_status_lbl;
+  GtkWidget *split_auto_dmax_chk;
+  GtkWidget *split_auto_wb_high_chk;
+  GtkWidget *split_auto_offset_chk;
   GtkWidget *split_exec_btn;
 } dt_iop_crop_gui_data_t;
 
@@ -680,15 +687,38 @@ void modify_roi_in(dt_iop_module_t *self,
 static void _capture_preview_snapshot(dt_iop_module_t *self,
                                       dt_dev_pixelpipe_iop_t *piece,
                                       const float *const src,
-                                      const int w,
-                                      const int h)
+                                      const dt_iop_roi_t *const roi_in)
 {
   dt_iop_crop_gui_data_t *g = self ? self->gui_data : NULL;
   if(!g || !self->dev || !self->dev->gui_attached || !dt_pipe_is_preview(piece->pipe)
-     || !src || w <= 0 || h <= 0)
+     || !src || !roi_in || roi_in->width <= 0 || roi_in->height <= 0)
     return;
 
+  /* Reject sub-frame cropped ROIs: only capture uncropped full-strip snapshots */
+  const dt_iop_crop_data_t *d = (const dt_iop_crop_data_t *)piece->data;
+  if(!d || d->cx > 1e-4f || d->cy > 1e-4f || d->cw < 0.9999f || d->ch < 0.9999f
+     || roi_in->x != 0 || roi_in->y != 0)
+    return;
+
+  const int w = roi_in->width;
+  const int h = roi_in->height;
   const size_t nfloats = (size_t)w * h * 4;
+  gboolean inverted_upstream = FALSE;
+  if(piece->pipe && piece->pipe->nodes)
+  {
+    for(const GList *n = piece->pipe->nodes; n; n = g_list_next(n))
+    {
+      const dt_dev_pixelpipe_iop_t *np = (const dt_dev_pixelpipe_iop_t *)n->data;
+      if(np == piece) break;
+      if(np && np->enabled && np->module
+         && (dt_iop_module_is(np->module, "negadoctor")
+             || dt_iop_module_is(np->module, "invert")))
+      {
+        inverted_upstream = TRUE;
+        break;
+      }
+    }
+  }
   dt_iop_gui_enter_critical_section(self);
   if(g->preview_cap < nfloats)
   {
@@ -705,6 +735,8 @@ static void _capture_preview_snapshot(dt_iop_module_t *self,
     memcpy(g->preview_buf, src, nfloats * sizeof(float));
     g->preview_w = w;
     g->preview_h = h;
+    g->preview_imgid = piece->pipe->image.id;
+    g->preview_inverted_upstream = inverted_upstream;
   }
   dt_iop_gui_leave_critical_section(self);
 }
@@ -716,7 +748,7 @@ void process(dt_iop_module_t *self,
              const dt_iop_roi_t *const roi_in,
              const dt_iop_roi_t *const roi_out)
 {
-  _capture_preview_snapshot(self, piece, (const float *)ivoid, roi_in->width, roi_in->height);
+  _capture_preview_snapshot(self, piece, (const float *)ivoid, roi_in);
   dt_iop_copy_image_roi(ovoid, ivoid, 4, roi_in, roi_out);
 }
 
@@ -737,7 +769,7 @@ int process_cl(dt_iop_module_t *self,
     {
       if(dt_opencl_copy_image_to_host(piece->pipe->devid, tmp, dev_in,
                                       roi_in->width, roi_in->height, sizeof(float) * 4) == CL_SUCCESS)
-        _capture_preview_snapshot(self, piece, tmp, roi_in->width, roi_in->height);
+        _capture_preview_snapshot(self, piece, tmp, roi_in);
       dt_free_align(tmp);
     }
   }
@@ -754,7 +786,7 @@ int process_gpu(dt_iop_module_t *self,
                 const dt_iop_roi_t *const roi_in,
                 const dt_iop_roi_t *const roi_out)
 {
-  _capture_preview_snapshot(self, piece, (const float *)ivoid, roi_in->width, roi_in->height);
+  _capture_preview_snapshot(self, piece, (const float *)ivoid, roi_in);
   /* Pure host-to-host ROI copy is faster directly via memcpy than a PCIe round-trip when
      not already GPU-resident; keep crop instant and zero-VRAM on 300MP images. */
   dt_iop_copy_image_roi(ovoid, ivoid, 4, roi_in, roi_out);
@@ -818,8 +850,13 @@ static void _event_preview_updated_callback(gpointer instance, dt_iop_module_t *
   // force max size to be recomputed
   g->clip_max_pipe_hash = DT_INVALID_HASH;
 
-  if(g->split_mode && !g->split_format_user_set && self->dev
-     && g->split_detected_imgid != self->dev->image_storage.id)
+  if(g->split_mode && g->split_pending_autodetect)
+  {
+    g->split_pending_autodetect = FALSE;
+    _split_analyze_strip(self, TRUE, !g->split_format_user_set);
+  }
+  else if(g->split_mode && !g->split_format_user_set && self->dev
+          && g->split_detected_imgid != self->dev->image_storage.id)
   {
     _split_analyze_strip(self, FALSE, TRUE);
   }
@@ -1372,14 +1409,620 @@ void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
   _commit_box(self, TRUE);
 }
 
+static void _split_update_status(dt_iop_module_t *self);
+static void _crop_upright_reset(GtkWidget *w, dt_iop_module_t *self);
+static void _upsert_image_history_op(const dt_imgid_t imgid,
+                                     const char *op,
+                                     const int modversion,
+                                     const void *params,
+                                     const int params_size,
+                                     const int enabled);
+static void _split_delete_copy_with_sidecars(const dt_imgid_t rem_id);
+
+typedef struct _dt_split_undo_hist_row_t
+{
+  int num;
+  int module;
+  char *operation;
+  void *op_params;
+  int op_params_len;
+  int enabled;
+  void *blendop_params;
+  int blendop_params_len;
+  int blendop_version;
+  int multi_priority;
+  char *multi_name;
+  int multi_name_hand_edited;
+} _dt_split_undo_hist_row_t;
+
+typedef struct _dt_split_undo_mask_row_t
+{
+  int num;
+  int formid;
+  int form;
+  char *name;
+  int version;
+  void *points;
+  int points_len;
+  int points_count;
+  int source;
+} _dt_split_undo_mask_row_t;
+
+typedef struct _dt_split_undo_modord_row_t
+{
+  int version;
+  char *iop_list;
+} _dt_split_undo_modord_row_t;
+
+typedef struct _dt_split_undo_frame_t
+{
+  int history_end;
+  int flags;
+  char *version_name;
+  GArray *history;      // _dt_split_undo_hist_row_t
+  GArray *masks;        // _dt_split_undo_mask_row_t
+  gboolean has_modord;
+  _dt_split_undo_modord_row_t modord;
+  GArray *color_labels; // int
+} _dt_split_undo_frame_t;
+
+typedef struct _dt_split_undo_snap_t
+{
+  dt_imgid_t base_id;
+  int curr_was_idx;
+  int n_frames;
+  _dt_split_undo_frame_t *frames;
+} _dt_split_undo_snap_t;
+
+static void _split_reset_undo_free(gpointer user_data)
+{
+  _dt_split_undo_snap_t *snap = (_dt_split_undo_snap_t *)user_data;
+  if(!snap) return;
+  if(snap->frames)
+  {
+    for(int i = 0; i < snap->n_frames; i++)
+    {
+      _dt_split_undo_frame_t *f = &snap->frames[i];
+      g_free(f->version_name);
+      g_free(f->modord.iop_list);
+      if(f->history)
+      {
+        for(guint j = 0; j < f->history->len; j++)
+        {
+          _dt_split_undo_hist_row_t *hr = &g_array_index(f->history, _dt_split_undo_hist_row_t, j);
+          g_free(hr->operation);
+          g_free(hr->op_params);
+          g_free(hr->blendop_params);
+          g_free(hr->multi_name);
+        }
+        g_array_free(f->history, TRUE);
+      }
+      if(f->masks)
+      {
+        for(guint j = 0; j < f->masks->len; j++)
+        {
+          _dt_split_undo_mask_row_t *mr = &g_array_index(f->masks, _dt_split_undo_mask_row_t, j);
+          g_free(mr->name);
+          g_free(mr->points);
+        }
+        g_array_free(f->masks, TRUE);
+      }
+      if(f->color_labels)
+        g_array_free(f->color_labels, TRUE);
+    }
+    g_free(snap->frames);
+  }
+  g_free(snap);
+}
+
+static void *_split_memdup(const void *src, const int len)
+{
+  if(!src || len <= 0) return NULL;
+  void *dst = g_malloc((gsize)len);
+  memcpy(dst, src, (size_t)len);
+  return dst;
+}
+
+static _dt_split_undo_snap_t *_split_undo_snap_clone(const _dt_split_undo_snap_t *src)
+{
+  if(!src || src->n_frames <= 0) return NULL;
+  _dt_split_undo_snap_t *dst = g_malloc0(sizeof(_dt_split_undo_snap_t));
+  dst->base_id = src->base_id;
+  dst->curr_was_idx = src->curr_was_idx;
+  dst->n_frames = src->n_frames;
+  dst->frames = g_malloc0((size_t)src->n_frames * sizeof(_dt_split_undo_frame_t));
+  for(int i = 0; i < src->n_frames; i++)
+  {
+    const _dt_split_undo_frame_t *sf = &src->frames[i];
+    _dt_split_undo_frame_t *df = &dst->frames[i];
+    df->history_end = sf->history_end;
+    df->flags = sf->flags;
+    df->version_name = g_strdup(sf->version_name);
+    df->has_modord = sf->has_modord;
+    df->modord.version = sf->modord.version;
+    df->modord.iop_list = g_strdup(sf->modord.iop_list);
+    df->history = g_array_new(FALSE, TRUE, sizeof(_dt_split_undo_hist_row_t));
+    if(sf->history)
+    {
+      for(guint j = 0; j < sf->history->len; j++)
+      {
+        const _dt_split_undo_hist_row_t *shr = &g_array_index(sf->history, _dt_split_undo_hist_row_t, j);
+        _dt_split_undo_hist_row_t dhr = *shr;
+        dhr.operation = g_strdup(shr->operation);
+        dhr.op_params = _split_memdup(shr->op_params, shr->op_params_len);
+        dhr.blendop_params = _split_memdup(shr->blendop_params, shr->blendop_params_len);
+        dhr.multi_name = g_strdup(shr->multi_name);
+        g_array_append_val(df->history, dhr);
+      }
+    }
+    df->masks = g_array_new(FALSE, TRUE, sizeof(_dt_split_undo_mask_row_t));
+    if(sf->masks)
+    {
+      for(guint j = 0; j < sf->masks->len; j++)
+      {
+        const _dt_split_undo_mask_row_t *smr = &g_array_index(sf->masks, _dt_split_undo_mask_row_t, j);
+        _dt_split_undo_mask_row_t dmr = *smr;
+        dmr.name = g_strdup(smr->name);
+        dmr.points = _split_memdup(smr->points, smr->points_len);
+        g_array_append_val(df->masks, dmr);
+      }
+    }
+    df->color_labels = g_array_new(FALSE, TRUE, sizeof(int));
+    if(sf->color_labels)
+    {
+      for(guint j = 0; j < sf->color_labels->len; j++)
+      {
+        int c = g_array_index(sf->color_labels, int, j);
+        g_array_append_val(df->color_labels, c);
+      }
+    }
+  }
+  return dst;
+}
+
+static _dt_split_undo_snap_t *_split_snapshot_for_undo(const dt_imgid_t *existing,
+                                                       const int K,
+                                                       const dt_imgid_t curr_id)
+{
+  if(!existing || K < 2) return NULL;
+  _dt_split_undo_snap_t *snap = g_malloc0(sizeof(_dt_split_undo_snap_t));
+  snap->base_id = existing[0];
+  snap->curr_was_idx = -1;
+  snap->n_frames = K - 1;
+  snap->frames = g_malloc0((size_t)snap->n_frames * sizeof(_dt_split_undo_frame_t));
+
+  sqlite3 *db = dt_database_get(darktable.db);
+  for(int i = 0; i < snap->n_frames; i++)
+  {
+    const dt_imgid_t fid = existing[i + 1];
+    if(fid == curr_id)
+      snap->curr_was_idx = i;
+    _dt_split_undo_frame_t *f = &snap->frames[i];
+    f->history = g_array_new(FALSE, TRUE, sizeof(_dt_split_undo_hist_row_t));
+    f->masks = g_array_new(FALSE, TRUE, sizeof(_dt_split_undo_mask_row_t));
+    f->color_labels = g_array_new(FALSE, TRUE, sizeof(int));
+
+    sqlite3_stmt *stmt = NULL;
+    DT_DEBUG_SQLITE3_PREPARE_V2(db, "SELECT history_end, flags FROM main.images WHERE id = ?1", -1, &stmt, NULL);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, fid);
+    if(stmt && sqlite3_step(stmt) == SQLITE_ROW)
+    {
+      f->history_end = sqlite3_column_int(stmt, 0);
+      f->flags = sqlite3_column_int(stmt, 1);
+    }
+    if(stmt) sqlite3_finalize(stmt);
+
+    GList *vn = dt_metadata_get(fid, "Xmp.darktable.version_name", NULL);
+    if(vn)
+    {
+      f->version_name = g_strdup((const char *)vn->data);
+      g_list_free_full(vn, g_free);
+    }
+
+    stmt = NULL;
+    DT_DEBUG_SQLITE3_PREPARE_V2(db,
+      "SELECT num, module, operation, op_params, enabled, blendop_params, blendop_version, "
+      "multi_priority, multi_name, multi_name_hand_edited "
+      "FROM main.history WHERE imgid = ?1 ORDER BY num ASC", -1, &stmt, NULL);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, fid);
+    while(stmt && sqlite3_step(stmt) == SQLITE_ROW)
+    {
+      _dt_split_undo_hist_row_t hr = { 0 };
+      hr.num = sqlite3_column_int(stmt, 0);
+      hr.module = sqlite3_column_int(stmt, 1);
+      hr.operation = g_strdup((const char *)sqlite3_column_text(stmt, 2));
+      const void *opb = sqlite3_column_blob(stmt, 3);
+      hr.op_params_len = sqlite3_column_bytes(stmt, 3);
+      hr.op_params = _split_memdup(opb, hr.op_params_len);
+      hr.enabled = sqlite3_column_int(stmt, 4);
+      const void *blb = sqlite3_column_blob(stmt, 5);
+      hr.blendop_params_len = sqlite3_column_bytes(stmt, 5);
+      hr.blendop_params = _split_memdup(blb, hr.blendop_params_len);
+      hr.blendop_version = sqlite3_column_int(stmt, 6);
+      hr.multi_priority = sqlite3_column_int(stmt, 7);
+      hr.multi_name = g_strdup((const char *)sqlite3_column_text(stmt, 8));
+      hr.multi_name_hand_edited = sqlite3_column_int(stmt, 9);
+      g_array_append_val(f->history, hr);
+    }
+    if(stmt) sqlite3_finalize(stmt);
+
+    stmt = NULL;
+    DT_DEBUG_SQLITE3_PREPARE_V2(db,
+      "SELECT num, formid, form, name, version, points, points_count, source "
+      "FROM main.masks_history WHERE imgid = ?1 ORDER BY num ASC", -1, &stmt, NULL);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, fid);
+    while(stmt && sqlite3_step(stmt) == SQLITE_ROW)
+    {
+      _dt_split_undo_mask_row_t mr = { 0 };
+      mr.num = sqlite3_column_int(stmt, 0);
+      mr.formid = sqlite3_column_int(stmt, 1);
+      mr.form = sqlite3_column_int(stmt, 2);
+      mr.name = g_strdup((const char *)sqlite3_column_text(stmt, 3));
+      mr.version = sqlite3_column_int(stmt, 4);
+      const void *ptb = sqlite3_column_blob(stmt, 5);
+      mr.points_len = sqlite3_column_bytes(stmt, 5);
+      mr.points = _split_memdup(ptb, mr.points_len);
+      mr.points_count = sqlite3_column_int(stmt, 6);
+      mr.source = sqlite3_column_int(stmt, 7);
+      g_array_append_val(f->masks, mr);
+    }
+    if(stmt) sqlite3_finalize(stmt);
+
+    stmt = NULL;
+    DT_DEBUG_SQLITE3_PREPARE_V2(db,
+      "SELECT version, iop_list FROM main.module_order WHERE imgid = ?1 LIMIT 1", -1, &stmt, NULL);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, fid);
+    if(stmt && sqlite3_step(stmt) == SQLITE_ROW)
+    {
+      f->has_modord = TRUE;
+      f->modord.version = sqlite3_column_int(stmt, 0);
+      f->modord.iop_list = g_strdup((const char *)sqlite3_column_text(stmt, 1));
+    }
+    if(stmt) sqlite3_finalize(stmt);
+
+    stmt = NULL;
+    DT_DEBUG_SQLITE3_PREPARE_V2(db, "SELECT color FROM main.color_labels WHERE imgid = ?1", -1, &stmt, NULL);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, fid);
+    while(stmt && sqlite3_step(stmt) == SQLITE_ROW)
+    {
+      int col = sqlite3_column_int(stmt, 0);
+      g_array_append_val(f->color_labels, col);
+    }
+    if(stmt) sqlite3_finalize(stmt);
+  }
+  return snap;
+}
+
+static gboolean _split_reset_undo_restore_idle(gpointer user_data)
+{
+  _dt_split_undo_snap_t *snap = (_dt_split_undo_snap_t *)user_data;
+  if(!snap || !dt_is_valid_imgid(snap->base_id) || snap->n_frames <= 0)
+  {
+    _split_reset_undo_free(snap);
+    return G_SOURCE_REMOVE;
+  }
+
+  sqlite3 *db = dt_database_get(darktable.db);
+  const dt_imgid_t base_id = snap->base_id;
+  dt_imgid_t *new_ids = g_malloc0((size_t)snap->n_frames * sizeof(dt_imgid_t));
+
+  for(int i = 0; i < snap->n_frames; i++)
+  {
+    const dt_imgid_t tid = dt_image_duplicate(base_id);
+    new_ids[i] = tid;
+    if(!dt_is_valid_imgid(tid)) continue;
+
+    const _dt_split_undo_frame_t *f = &snap->frames[i];
+    sqlite3_stmt *stmt = NULL;
+    dt_database_start_transaction(darktable.db);
+
+    DT_DEBUG_SQLITE3_PREPARE_V2(db, "DELETE FROM main.history WHERE imgid = ?1", -1, &stmt, NULL);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, tid);
+    sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+
+    for(guint j = 0; f->history && j < f->history->len; j++)
+    {
+      const _dt_split_undo_hist_row_t *hr = &g_array_index(f->history, _dt_split_undo_hist_row_t, j);
+      stmt = NULL;
+      DT_DEBUG_SQLITE3_PREPARE_V2(db,
+        "INSERT INTO main.history (imgid, num, module, operation, op_params, enabled, "
+        "blendop_params, blendop_version, multi_priority, multi_name, multi_name_hand_edited) "
+        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)", -1, &stmt, NULL);
+      DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, tid);
+      DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, hr->num);
+      DT_DEBUG_SQLITE3_BIND_INT(stmt, 3, hr->module);
+      DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 4, hr->operation ? hr->operation : "", -1, SQLITE_TRANSIENT);
+      if(hr->op_params && hr->op_params_len > 0)
+      {
+        DT_DEBUG_SQLITE3_BIND_BLOB(stmt, 5, hr->op_params, hr->op_params_len, SQLITE_TRANSIENT);
+      }
+      else
+        sqlite3_bind_null(stmt, 5);
+      DT_DEBUG_SQLITE3_BIND_INT(stmt, 6, hr->enabled);
+      if(hr->blendop_params && hr->blendop_params_len > 0)
+      {
+        DT_DEBUG_SQLITE3_BIND_BLOB(stmt, 7, hr->blendop_params, hr->blendop_params_len, SQLITE_TRANSIENT);
+      }
+      else
+        sqlite3_bind_null(stmt, 7);
+      DT_DEBUG_SQLITE3_BIND_INT(stmt, 8, hr->blendop_version);
+      DT_DEBUG_SQLITE3_BIND_INT(stmt, 9, hr->multi_priority);
+      DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 10, hr->multi_name ? hr->multi_name : "", -1, SQLITE_TRANSIENT);
+      DT_DEBUG_SQLITE3_BIND_INT(stmt, 11, hr->multi_name_hand_edited);
+      sqlite3_step(stmt);
+      sqlite3_finalize(stmt);
+    }
+
+    stmt = NULL;
+    DT_DEBUG_SQLITE3_PREPARE_V2(db, "DELETE FROM main.masks_history WHERE imgid = ?1", -1, &stmt, NULL);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, tid);
+    sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+
+    for(guint j = 0; f->masks && j < f->masks->len; j++)
+    {
+      const _dt_split_undo_mask_row_t *mr = &g_array_index(f->masks, _dt_split_undo_mask_row_t, j);
+      stmt = NULL;
+      DT_DEBUG_SQLITE3_PREPARE_V2(db,
+        "INSERT INTO main.masks_history (imgid, num, formid, form, name, version, points, points_count, source) "
+        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)", -1, &stmt, NULL);
+      DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, tid);
+      DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, mr->num);
+      DT_DEBUG_SQLITE3_BIND_INT(stmt, 3, mr->formid);
+      DT_DEBUG_SQLITE3_BIND_INT(stmt, 4, mr->form);
+      DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 5, mr->name ? mr->name : "", -1, SQLITE_TRANSIENT);
+      DT_DEBUG_SQLITE3_BIND_INT(stmt, 6, mr->version);
+      if(mr->points && mr->points_len > 0)
+      {
+        DT_DEBUG_SQLITE3_BIND_BLOB(stmt, 7, mr->points, mr->points_len, SQLITE_TRANSIENT);
+      }
+      else
+        sqlite3_bind_null(stmt, 7);
+      DT_DEBUG_SQLITE3_BIND_INT(stmt, 8, mr->points_count);
+      DT_DEBUG_SQLITE3_BIND_INT(stmt, 9, mr->source);
+      sqlite3_step(stmt);
+      sqlite3_finalize(stmt);
+    }
+
+    stmt = NULL;
+    DT_DEBUG_SQLITE3_PREPARE_V2(db, "DELETE FROM main.module_order WHERE imgid = ?1", -1, &stmt, NULL);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, tid);
+    sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+
+    if(f->has_modord)
+    {
+      stmt = NULL;
+      DT_DEBUG_SQLITE3_PREPARE_V2(db,
+        "INSERT INTO main.module_order (imgid, version, iop_list) VALUES (?1, ?2, ?3)", -1, &stmt, NULL);
+      DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, tid);
+      DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, f->modord.version);
+      DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 3, f->modord.iop_list ? f->modord.iop_list : "", -1, SQLITE_TRANSIENT);
+      sqlite3_step(stmt);
+      sqlite3_finalize(stmt);
+    }
+
+    stmt = NULL;
+    DT_DEBUG_SQLITE3_PREPARE_V2(db, "DELETE FROM main.color_labels WHERE imgid = ?1", -1, &stmt, NULL);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, tid);
+    sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+
+    for(guint j = 0; f->color_labels && j < f->color_labels->len; j++)
+    {
+      const int col = g_array_index(f->color_labels, int, j);
+      stmt = NULL;
+      DT_DEBUG_SQLITE3_PREPARE_V2(db,
+        "INSERT OR IGNORE INTO main.color_labels (imgid, color) VALUES (?1, ?2)", -1, &stmt, NULL);
+      DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, tid);
+      DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, col);
+      sqlite3_step(stmt);
+      sqlite3_finalize(stmt);
+    }
+
+    stmt = NULL;
+    DT_DEBUG_SQLITE3_PREPARE_V2(db,
+      "UPDATE main.images SET history_end = ?2, flags = (?3 | 512 | 2048), aspect_ratio = 0.0 WHERE id = ?1",
+      -1, &stmt, NULL);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, tid);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, f->history_end);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 3, f->flags);
+    sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+
+    dt_database_release_transaction(darktable.db);
+
+    if(f->version_name)
+      dt_metadata_set(tid, "Xmp.darktable.version_name", f->version_name, FALSE);
+    dt_history_hash_write_from_history(tid, DT_HISTORY_HASH_CURRENT);
+    dt_dev_pixelpipe_screen_cache_clear(tid);
+    dt_mipmap_cache_remove(tid);
+    dt_image_update_final_size(tid);
+    dt_image_synch_xmp(tid);
+  }
+
+  dt_metadata_set(base_id, "Xmp.darktable.version_name", _("strip overview"), FALSE);
+  dt_grouping_add_to_group(base_id, base_id);
+  for(int i = 0; i < snap->n_frames; i++)
+    if(dt_is_valid_imgid(new_ids[i]))
+      dt_grouping_add_to_group(base_id, new_ids[i]);
+  dt_grouping_change_representative(base_id);
+  dt_grouping_set_group_expanded(base_id, TRUE);
+  dt_image_synch_xmp(base_id);
+
+  DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_METADATA_CHANGED, DT_METADATA_SIGNAL_NEW_VALUE);
+  if(darktable.collection)
+    dt_collection_update_query(darktable.collection, DT_COLLECTION_CHANGE_RELOAD, DT_COLLECTION_PROP_UNDEF, NULL);
+  DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_DEVELOP_MIPMAP_UPDATED, base_id);
+
+  if(snap->curr_was_idx >= 0 && snap->curr_was_idx < snap->n_frames && dt_is_valid_imgid(new_ids[snap->curr_was_idx]))
+    DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_VIEWMANAGER_THUMBTABLE_ACTIVATE, new_ids[snap->curr_was_idx]);
+
+  dt_toast_log(_("restored split sequence (%d frames)"), snap->n_frames);
+  g_free(new_ids);
+  _split_reset_undo_free(snap);
+  return G_SOURCE_REMOVE;
+}
+
+static void _split_reset_undo_pop(gpointer user_data,
+                                  const dt_undo_type_t type,
+                                  dt_undo_data_t data,
+                                  const dt_undo_action_t action,
+                                  GList **imgs)
+{
+  if(type != DT_UNDO_DEVELOP || action != DT_ACTION_UNDO) return;
+  _dt_split_undo_snap_t *snap = (_dt_split_undo_snap_t *)data;
+  _dt_split_undo_snap_t *clone = _split_undo_snap_clone(snap);
+  if(clone)
+    g_idle_add(_split_reset_undo_restore_idle, clone);
+}
+
+typedef struct _dt_crop_deferred_reset_t
+{
+  dt_imgid_t keep_id;
+  dt_imgid_t del_id;
+  _dt_split_undo_snap_t *undo_snap;
+  gboolean activated;
+  int ticks;
+} _dt_crop_deferred_reset_t;
+
+static gboolean _crop_deferred_reset_idle(gpointer user_data)
+{
+  _dt_crop_deferred_reset_t *ctx = (_dt_crop_deferred_reset_t *)user_data;
+  if(!ctx || !darktable.develop)
+  {
+    if(ctx && ctx->undo_snap) _split_reset_undo_free(ctx->undo_snap);
+    g_free(ctx);
+    return G_SOURCE_REMOVE;
+  }
+  ctx->ticks++;
+  if(darktable.develop->image_storage.id == ctx->del_id)
+  {
+    if(!ctx->activated)
+    {
+      ctx->activated = TRUE;
+      DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_VIEWMANAGER_THUMBTABLE_ACTIVATE, ctx->keep_id);
+    }
+    if(ctx->ticks < 120)
+      return G_SOURCE_CONTINUE;
+    if(ctx->undo_snap) _split_reset_undo_free(ctx->undo_snap);
+    g_free(ctx);
+    return G_SOURCE_REMOVE;
+  }
+  _split_delete_copy_with_sidecars(ctx->del_id);
+  if(ctx->undo_snap)
+  {
+    dt_undo_record(darktable.undo, NULL, DT_UNDO_DEVELOP, ctx->undo_snap,
+                   _split_reset_undo_pop, _split_reset_undo_free);
+    ctx->undo_snap = NULL;
+  }
+  if(darktable.collection)
+    dt_collection_update_query(darktable.collection, DT_COLLECTION_CHANGE_RELOAD, DT_COLLECTION_PROP_UNDEF, NULL);
+  dt_control_queue_redraw();
+  g_free(ctx);
+  return G_SOURCE_REMOVE;
+}
+
 void gui_reset(dt_iop_module_t *self)
 {
   /* reset aspect preset to default */
   dt_conf_set_int("plugins/darkroom/crop/ratio_d", 0);
   dt_conf_set_int("plugins/darkroom/crop/ratio_n", 0);
-}
 
-static void _split_update_status(dt_iop_module_t *self);
+  dt_iop_crop_gui_data_t *g = self ? self->gui_data : NULL;
+  if(g)
+  {
+    g->clip_x = 0.0f;
+    g->clip_y = 0.0f;
+    g->clip_w = 1.0f;
+    g->clip_h = 1.0f;
+    g->split_count = 0;
+    g->split_sel = -1;
+    g->split_pending_create = FALSE;
+    g->split_pending_autodetect = FALSE;
+    g->split_creating = FALSE;
+    g->split_grab = GRAB_NONE;
+    g->split_hover_idx = -1;
+    g->split_hover_grab = GRAB_NONE;
+    g->has_learned_step = FALSE;
+    g->split_pitch = 0.0f;
+    g->split_cross_delta = 0.0f;
+    g->split_loaded_from_sequence = FALSE;
+    g->split_seq_modified = FALSE;
+    g->split_format_user_set = FALSE;
+    g->split_detected_imgid = NO_IMGID;
+    _split_update_status(self);
+  }
+
+  _crop_upright_reset(NULL, self);
+
+  if(self && self->dev && dt_is_valid_imgid(self->dev->image_storage.id))
+  {
+    const dt_imgid_t curr_id = self->dev->image_storage.id;
+    const dt_imgid_t film_id = self->dev->image_storage.film_id;
+    const char *fname = self->dev->image_storage.filename;
+    if(fname && fname[0])
+    {
+      sqlite3_stmt *stmt = NULL;
+      dt_imgid_t existing[64];
+      int K = 0;
+      DT_DEBUG_SQLITE3_PREPARE_V2
+        (dt_database_get(darktable.db),
+         "SELECT id FROM main.images WHERE film_id = ?1 AND filename = ?2 ORDER BY version ASC, id ASC",
+         -1, &stmt, NULL);
+      DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, film_id);
+      DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 2, fname, -1, SQLITE_TRANSIENT);
+      while(stmt && sqlite3_step(stmt) == SQLITE_ROW && K < 64)
+        existing[K++] = sqlite3_column_int(stmt, 0);
+      if(stmt) sqlite3_finalize(stmt);
+
+      if(K >= 2)
+      {
+        const dt_imgid_t base_id = existing[0];
+        _dt_split_undo_snap_t *undo_snap = _split_snapshot_for_undo(existing, K, curr_id);
+        for(int j = 1; j < K; j++)
+        {
+          if(existing[j] != curr_id)
+            _split_delete_copy_with_sidecars(existing[j]);
+        }
+
+        const dt_iop_crop_params_t uncrop = { 0.0f, 0.0f, 1.0f, 1.0f, 0, 0 };
+        _upsert_image_history_op(base_id, "crop", 3, &uncrop, (int)sizeof(uncrop), 0);
+        const dt_imgid_t prev_gid = dt_grouping_remove_from_group(base_id);
+        dt_grouping_set_group_expanded(prev_gid, FALSE);
+        dt_grouping_set_group_expanded(base_id, FALSE);
+        dt_metadata_set(base_id, "Xmp.darktable.version_name", "", FALSE);
+        dt_history_hash_write_from_history(base_id, DT_HISTORY_HASH_CURRENT);
+        dt_dev_pixelpipe_screen_cache_clear(base_id);
+        dt_mipmap_cache_remove(base_id);
+        dt_image_update_final_size(base_id);
+        dt_image_synch_xmp(base_id);
+
+        if(curr_id != base_id)
+        {
+          dt_grouping_remove_from_group(curr_id);
+          _dt_crop_deferred_reset_t *ctx = g_malloc0(sizeof(_dt_crop_deferred_reset_t));
+          ctx->keep_id = base_id;
+          ctx->del_id = curr_id;
+          ctx->undo_snap = undo_snap;
+          g_idle_add(_crop_deferred_reset_idle, ctx);
+        }
+        else
+        {
+          if(undo_snap)
+            dt_undo_record(darktable.undo, NULL, DT_UNDO_DEVELOP, undo_snap,
+                           _split_reset_undo_pop, _split_reset_undo_free);
+          DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_METADATA_CHANGED, DT_METADATA_SIGNAL_NEW_VALUE);
+          if(darktable.collection)
+            dt_collection_update_query(darktable.collection, DT_COLLECTION_CHANGE_RELOAD, DT_COLLECTION_PROP_UNDEF, NULL);
+          DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_DEVELOP_MIPMAP_UPDATED, base_id);
+          dt_toast_log(_("cleared split frames"));
+        }
+      }
+    }
+  }
+}
 
 void change_image(dt_iop_module_t *self)
 {
@@ -1387,10 +2030,17 @@ void change_image(dt_iop_module_t *self)
   if(!g) return;
   const gboolean prev_sup = g->split_suppress_commit;
   g->split_suppress_commit = TRUE;
+  dt_iop_gui_enter_critical_section(self);
+  g->preview_imgid = NO_IMGID;
+  g->preview_inverted_upstream = FALSE;
+  g->preview_w = 0;
+  g->preview_h = 0;
+  dt_iop_gui_leave_critical_section(self);
   g->split_mode = FALSE;
   g->split_count = 0;
   g->split_sel = -1;
   g->split_pending_create = FALSE;
+  g->split_pending_autodetect = FALSE;
   g->split_creating = FALSE;
   g->split_grab = GRAB_NONE;
   g->split_hover_idx = -1;
@@ -1660,10 +2310,23 @@ static void _crop_upright_reset(GtkWidget *w, dt_iop_module_t *self)
 /* Full-pipe canvas dimensions (matching darkroom.c's pzx/pzy & zoom_scale space) */
 static void _split_get_canvas_size(const dt_iop_module_t *self, float *wd, float *ht)
 {
+  const dt_iop_crop_gui_data_t *g = self ? (const dt_iop_crop_gui_data_t *)self->gui_data : NULL;
   int procw = 0, proch = 0;
   if(self && self->dev && dt_dev_get_processed_size(&self->dev->full, &procw, &proch)
      && procw >= 1 && proch >= 1)
   {
+    if(g && g->split_mode && g->preview_buf && g->preview_imgid == self->dev->image_storage.id
+       && g->preview_w >= 32 && g->preview_h >= 32)
+    {
+      const float pr = (float)g->preview_w / (float)g->preview_h;
+      const float fr = (float)procw / (float)proch;
+      if(fabsf(pr - fr) > 0.06f * fmaxf(pr, fr))
+      {
+        *wd = (float)g->preview_w;
+        *ht = (float)g->preview_h;
+        return;
+      }
+    }
     *wd = (float)procw;
     *ht = (float)proch;
     return;
@@ -1872,22 +2535,10 @@ static void _split_sync_rot_combo(dt_iop_module_t *self)
 static void _split_update_status(dt_iop_module_t *self)
 {
   dt_iop_crop_gui_data_t *g = self ? self->gui_data : NULL;
-  if(!g || !g->split_status_lbl) return;
+  if(!g) return;
 
   _split_sync_rot_combo(self);
 
-  char msg[256];
-  if(g->split_count == 0)
-    snprintf(msg, sizeof(msg), "%s",
-             _("drag on image to draw frame #1 (or click auto-detect), then press Shift+D to clone"));
-  else if(g->split_sel >= 0 && g->split_sel < g->split_count)
-    snprintf(msg, sizeof(msg),
-             _("%d frames boxed (selected #%d, rot %s) — drag to adjust, Shift+D clone, Backspace delete, Enter split"),
-             g->split_count, g->split_sel + 1, _rot_deg_short_label(g->split_boxes[g->split_sel].rot_deg));
-  else
-    snprintf(msg, sizeof(msg), _("%d frames boxed — press Enter or click below to split"), g->split_count);
-
-  gtk_label_set_text(GTK_LABEL(g->split_status_lbl), msg);
   if(g->split_exec_btn)
     gtk_widget_set_sensitive(g->split_exec_btn,
                              g->split_count >= 1 || (g->split_loaded_from_sequence && g->split_seq_modified));
@@ -1952,10 +2603,34 @@ static void _split_link_toggled(GtkToggleButton *btn, dt_iop_module_t *self)
   if(g) g->split_link_size = gtk_toggle_button_get_active(btn);
 }
 
-static void _split_autograde_toggled(GtkToggleButton *btn, dt_iop_module_t *self)
+static void _split_auto_dmax_toggled(GtkToggleButton *btn, dt_iop_module_t *self)
 {
   dt_iop_crop_gui_data_t *g = self ? self->gui_data : NULL;
-  if(g) g->split_auto_grade = gtk_toggle_button_get_active(btn);
+  if(g)
+  {
+    g->split_auto_dmax = gtk_toggle_button_get_active(btn);
+    dt_conf_set_bool("plugins/darkroom/crop/split_auto_dmax", g->split_auto_dmax);
+  }
+}
+
+static void _split_auto_wb_high_toggled(GtkToggleButton *btn, dt_iop_module_t *self)
+{
+  dt_iop_crop_gui_data_t *g = self ? self->gui_data : NULL;
+  if(g)
+  {
+    g->split_auto_wb_high = gtk_toggle_button_get_active(btn);
+    dt_conf_set_bool("plugins/darkroom/crop/split_auto_wb_high", g->split_auto_wb_high);
+  }
+}
+
+static void _split_auto_offset_toggled(GtkToggleButton *btn, dt_iop_module_t *self)
+{
+  dt_iop_crop_gui_data_t *g = self ? self->gui_data : NULL;
+  if(g)
+  {
+    g->split_auto_offset = gtk_toggle_button_get_active(btn);
+    dt_conf_set_bool("plugins/darkroom/crop/split_auto_offset", g->split_auto_offset);
+  }
 }
 
 static void _split_learn_pitch_from_anchor(dt_iop_module_t *self)
@@ -2211,10 +2886,23 @@ static int _cmp_float_asc(const void *a, const void *b)
   return (fa < fb) ? -1 : (fa > fb ? 1 : 0);
 }
 
+typedef struct _split_col_stat_t
+{
+  float span;
+  float med;
+} _split_col_stat_t;
+
+static int _cmp_col_stat_span(const void *a, const void *b)
+{
+  const float sa = ((const _split_col_stat_t *)a)->span;
+  const float sb = ((const _split_col_stat_t *)b)->span;
+  return (sa < sb) ? -1 : (sa > sb ? 1 : 0);
+}
+
 /* Multi-format + blank-slot-tolerant periodic comb strip analyzer
- * - Supports both negative (color mask / B&W) and reversal/slide film strips.
+ * - Supports both un-inverted negative (color mask / B&W) and upstream-inverted positive / slide film strips.
  * - Classifies 135 vs 120 gauge and selects best matching format when auto_select_format=TRUE.
- * - Allows unexposed blank slots inside the periodic lattice while omitting dead slots from output. */
+ * - Prevents oversized formats from overhanging strip ends or swallowing inter-frame gaps in box wings. */
 static void _split_analyze_strip(dt_iop_module_t *self,
                                  const gboolean apply_boxes,
                                  const gboolean auto_select_format)
@@ -2223,11 +2911,14 @@ static void _split_analyze_strip(dt_iop_module_t *self,
   if(!g) return;
 
   dt_iop_gui_enter_critical_section(self);
+  const dt_imgid_t curr_id = self->dev ? self->dev->image_storage.id : NO_IMGID;
   const int pw = g->preview_w;
   const int ph = g->preview_h;
+  const dt_imgid_t p_imgid = g->preview_imgid;
+  const gboolean inv_up = g->preview_inverted_upstream;
   const size_t nfloats = (size_t)pw * ph * 4;
   float *buf = NULL;
-  if(g->preview_buf && pw >= 32 && ph >= 32)
+  if(g->preview_buf && dt_is_valid_imgid(curr_id) && p_imgid == curr_id && pw >= 32 && ph >= 32)
   {
     buf = (float *)malloc(nfloats * sizeof(float));
     if(buf) memcpy(buf, g->preview_buf, nfloats * sizeof(float));
@@ -2236,7 +2927,28 @@ static void _split_analyze_strip(dt_iop_module_t *self,
 
   if(!buf)
   {
-    if(apply_boxes) dt_toast_log(_("preview not ready yet, please try again"));
+    if(apply_boxes && self->dev)
+    {
+      g->split_pending_autodetect = TRUE;
+      if(!self->enabled && self->off)
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(self->off), TRUE);
+      DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_DEVELOP_PREVIEW_PIPE_FINISHED, _event_preview_updated_callback);
+      dt_dev_invalidate_preview(self->dev);
+    }
+    return;
+  }
+
+  float cw_chk = 0.0f, ch_chk = 0.0f;
+  _split_get_canvas_size(self, &cw_chk, &ch_chk);
+  if(ch_chk >= 1.0f && fabsf((float)pw / (float)ph - cw_chk / ch_chk) > 0.08f * fmaxf(cw_chk / ch_chk, 1.0f))
+  {
+    free(buf);
+    if(apply_boxes && self->dev)
+    {
+      g->split_pending_autodetect = TRUE;
+      DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_DEVELOP_PREVIEW_PIPE_FINISHED, _event_preview_updated_callback);
+      dt_dev_invalidate_preview(self->dev);
+    }
     return;
   }
 
@@ -2244,67 +2956,48 @@ static void _split_analyze_strip(dt_iop_module_t *self,
   const int L = horiz ? pw : ph;
   const int T = horiz ? ph : pw;
 
-  /* 0. Estimate film-base transmittance Dmin_est[3] & classify negative vs reversal/slide */
+  /* 0. Estimate film-base transmittance Dmin_est[3] & classify positive vs negative polarity */
   float dmin_est[3] = { 0.45f, 0.22f, 0.14f };
-  gboolean have_neg = FALSE;
-  if(self->dev)
   {
-    for(GList *iter = self->dev->iop; iter; iter = g_list_next(iter))
-    {
-      dt_iop_module_t *mod = (dt_iop_module_t *)iter->data;
-      if(g_strcmp0(mod->op, "negadoctor") == 0 && mod->enabled && mod->params_size >= 16)
-      {
-        have_neg = TRUE;
-        const float *dm = (const float *)((const char *)mod->params + 4);
-        if(dm[0] > 0.04f && dm[1] > 0.02f && dm[2] > 0.02f)
-        {
-          for(int c = 0; c < 3; c++) dmin_est[c] = CLAMP(dm[c], 0.05f, 1.20f);
-        }
-        break;
-      }
-    }
-  }
-
-  if(!have_neg)
-  {
-    float *samp = (float *)malloc((size_t)(3 * 4096) * sizeof(float));
+    float *samp = (float *)malloc((size_t)(3 * 6144) * sizeof(float));
     int scnt[3] = { 0, 0, 0 };
     if(samp)
     {
-      const int x0c = (int)(0.12f * pw), x1c = (int)(0.88f * pw);
-      const int y0c = (int)(0.18f * ph), y1c = (int)(0.82f * ph);
-      const int sx = MAX(1, (x1c - x0c) / 64), sy = MAX(1, (y1c - y0c) / 48);
-      for(int y = y0c; y < y1c; y += sy)
+      const int l0c = (int)(0.04f * L), l1c = (int)(0.96f * L);
+      const int t0c = (int)(0.28f * T), t1c = (int)(0.72f * T);
+      const int sl = MAX(1, (l1c - l0c) / 128), st = MAX(1, (t1c - t0c) / 48);
+      for(int t = t0c; t < t1c; t += st)
       {
-        for(int x = x0c; x < x1c; x += sx)
+        for(int l = l0c; l < l1c; l += sl)
         {
-          const float *px = buf + ((size_t)y * pw + x) * 4;
+          const float *px = buf + ((size_t)(horiz ? t : l) * pw + (horiz ? l : t)) * 4;
           const float vmax = fmaxf(px[0], fmaxf(px[1], px[2]));
           const float vmin = fminf(px[0], fminf(px[1], px[2]));
-          if(vmax <= 0.025f || vmin >= 0.94f) continue;
+          if(vmax <= 0.0025f || (vmin >= 0.88f && px[2] >= 0.75f * px[0])) continue;
           for(int c = 0; c < 3; c++)
-            if(scnt[c] < 4096) samp[c * 4096 + scnt[c]++] = CLAMP(px[c], 0.03f, 1.20f);
+            if(scnt[c] < 6144) samp[c * 6144 + scnt[c]++] = CLAMP(px[c], 1e-4f, 1.20f);
         }
       }
       for(int c = 0; c < 3; c++)
       {
-        if(scnt[c] >= 32)
+        if(scnt[c] >= 16)
         {
-          qsort(samp + c * 4096, (size_t)scnt[c], sizeof(float), _cmp_float_asc);
-          dmin_est[c] = samp[c * 4096 + (int)(0.96f * (scnt[c] - 1))];
+          qsort(samp + c * 6144, (size_t)scnt[c], sizeof(float), _cmp_float_asc);
+          dmin_est[c] = samp[c * 6144 + (int)(0.99f * (scnt[c] - 1))];
         }
       }
       free(samp);
     }
   }
 
-  gboolean is_slide = FALSE;
-  if(!have_neg)
+  gboolean is_positive = inv_up;
+  if(!is_positive)
   {
-    const gboolean is_color_mask = (dmin_est[0] > 1.30f * dmin_est[2] && dmin_est[0] > 0.18f);
+    const gboolean is_color_mask = (dmin_est[0] > 1.28f * dmin_est[2] && dmin_est[0] > 0.16f);
     if(!is_color_mask)
     {
-      float col_lo[180], col_hi[180];
+      float col_hi[180];
+      _split_col_stat_t col_stats[180];
       int n_col = 0;
       const int l0s = (int)(0.06f * L), l1s = (int)(0.94f * L);
       const int ls_step = MAX(1, (l1s - l0s) / 180);
@@ -2322,33 +3015,83 @@ static void _split_analyze_strip(dt_iop_module_t *self,
         if(vc >= 4)
         {
           qsort(vs, (size_t)vc, sizeof(float), _cmp_float_asc);
-          col_lo[n_col] = vs[CLAMP((int)(0.15f * (vc - 1)), 0, vc - 1)];
           col_hi[n_col] = vs[CLAMP((int)(0.85f * (vc - 1)), 0, vc - 1)];
+          col_stats[n_col].span = vs[CLAMP((int)(0.88f * (vc - 1)), 0, vc - 1)]
+                                - vs[CLAMP((int)(0.12f * (vc - 1)), 0, vc - 1)];
+          col_stats[n_col].med = vs[vc / 2];
           n_col++;
         }
       }
       if(n_col >= 16)
       {
-        qsort(col_lo, (size_t)n_col, sizeof(float), _cmp_float_asc);
         qsort(col_hi, (size_t)n_col, sizeof(float), _cmp_float_asc);
-        const float p97_lo = col_lo[CLAMP((int)(0.97f * (n_col - 1)), 0, n_col - 1)];
-        const float p03_hi = col_hi[CLAMP((int)(0.03f * (n_col - 1)), 0, n_col - 1)];
-        is_slide = (p03_hi < 0.07f && p97_lo < 0.22f);
+        qsort(col_stats, (size_t)n_col, sizeof(_split_col_stat_t), _cmp_col_stat_span);
+        const int n_uni = MAX(3, (int)(0.08f * n_col));
+        float uni_meds[32];
+        const int n_u = MIN(n_uni, 32);
+        for(int i = 0; i < n_u; i++) uni_meds[i] = col_stats[i].med;
+        qsort(uni_meds, (size_t)n_u, sizeof(float), _cmp_float_asc);
+        const float gap_med = uni_meds[n_u / 2];
+        const float p90_all = col_hi[CLAMP((int)(0.90f * (n_col - 1)), 0, n_col - 1)];
+        if(gap_med < 0.28f * fmaxf(p90_all, 0.10f) && gap_med < 0.12f)
+          is_positive = TRUE;
       }
     }
   }
 
-  /* 1. Cross-strip active film band [t0, t1] using 88th-percentile row signal */
-  float *row_d88_raw = (float *)calloc((size_t)T, sizeof(float));
-  float *row_d88     = (float *)calloc((size_t)T, sizeof(float));
-  gboolean *t_clear  = (gboolean *)calloc((size_t)T, sizeof(gboolean));
-  float row_vals[192];
-  const int l_s0 = (int)(0.06f * L), l_s1 = (int)(0.94f * L);
-  const int step_l = MAX(1, (l_s1 - l_s0) / 160);
+  float pos_dark_thr = 0.030f;
+  if(is_positive)
+  {
+    float *all_v = (float *)malloc((size_t)3200 * sizeof(float));
+    int n_av = 0;
+    if(all_v)
+    {
+      const int l0a = (int)(0.05f * L), l1a = (int)(0.95f * L);
+      const int t0a = (int)(0.25f * T), t1a = (int)(0.75f * T);
+      const int sla = MAX(1, (l1a - l0a) / 180), sta = MAX(1, (t1a - t0a) / 16);
+      for(int l = l0a; l < l1a; l += sla)
+      {
+        for(int t = t0a; t < t1a; t += sta)
+        {
+          if(n_av >= 3200) break;
+          const float *px = buf + ((size_t)(horiz ? t : l) * pw + (horiz ? l : t)) * 4;
+          all_v[n_av++] = fmaxf(px[0], fmaxf(px[1], px[2]));
+        }
+      }
+      if(n_av >= 16)
+      {
+        qsort(all_v, (size_t)n_av, sizeof(float), _cmp_float_asc);
+        const float p02 = all_v[CLAMP((int)(0.02f * (n_av - 1)), 0, n_av - 1)];
+        const float p75 = all_v[CLAMP((int)(0.75f * (n_av - 1)), 0, n_av - 1)];
+        pos_dark_thr = CLAMP(p02 + 0.032f * fmaxf(p75 - p02, 0.15f), 0.020f, 0.062f);
+      }
+      free(all_v);
+    }
+  }
+
+  /* 1. Cross-strip active film band [t0, t1] with sprocket-hole & border fence detection */
+  float *row_sig75_raw = (float *)calloc((size_t)T, sizeof(float));
+  float *row_sig75     = (float *)calloc((size_t)T, sizeof(float));
+  float *row_hole_raw  = (float *)calloc((size_t)T, sizeof(float));
+  float *row_dark_raw  = (float *)calloc((size_t)T, sizeof(float));
+  float *row_exp_raw   = (float *)calloc((size_t)T, sizeof(float));
+  float *row_hole_sm   = (float *)calloc((size_t)T, sizeof(float));
+  float *row_dark_sm   = (float *)calloc((size_t)T, sizeof(float));
+  float *row_exp_sm    = (float *)calloc((size_t)T, sizeof(float));
+  float *row_p05_min   = (float *)calloc((size_t)T, sizeof(float));
+  int   *row_alt_raw   = (int *)calloc((size_t)T, sizeof(int));
+  gboolean *t_clear    = (gboolean *)calloc((size_t)T, sizeof(gboolean));
+  float row_vals[320];
+  float row_mins[320];
+  const int l_s0 = (int)(0.05f * L), l_s1 = (int)(0.95f * L);
+  const int step_l = MAX(1, (l_s1 - l_s0) / 300);
+  const float b_hole_thr = fmaxf(1.38f * dmin_est[2], 0.25f);
+  const float pos_bright_thr = fmaxf(0.32f, pos_dark_thr * 4.0f);
   for(int t = 0; t < T; t++)
   {
     double sum_max = 0.0, sum_min = 0.0;
-    int cnt = 0, dark_cnt = 0, white_cnt = 0, vcnt = 0;
+    int cnt = 0, dark_cnt = 0, hole_cnt = 0, exp_cnt = 0, vcnt = 0, mcnt = 0;
+    int alt_cnt = 0, last_state = 0;
     for(int l = l_s0; l < l_s1; l += step_l)
     {
       const int x = horiz ? l : t;
@@ -2358,80 +3101,252 @@ static void _split_analyze_strip(dt_iop_module_t *self,
       const float vmin = fminf(px[0], fminf(px[1], px[2]));
       sum_max += vmax;
       sum_min += vmin;
-      if(vmax < 0.025f) dark_cnt++;
-      if(vmin > 0.900f) white_cnt++;
+      if(mcnt < 320) row_mins[mcnt++] = vmin;
       cnt++;
-      if(vcnt < 192)
+      if(is_positive)
       {
-        if(is_slide)
+        const gboolean is_dark = (vmax <= pos_dark_thr);
+        const gboolean is_bright = (vmin >= pos_bright_thr);
+        if(is_dark)
         {
-          if(vmin <= 0.94f) row_vals[vcnt++] = fminf(vmax * 2.0f, 2.2f);
+          dark_cnt++;
+          if(last_state == 1) alt_cnt++;
+          last_state = -1;
         }
-        else if(vmax >= 0.020f && vmin <= 0.940f)
+        else if(is_bright)
         {
-          float d_px = 0.0f;
+          hole_cnt++;
+          if(last_state == -1) alt_cnt++;
+          last_state = 1;
+        }
+        const float val = fminf(fmaxf(0.0f, vmax - 0.5f * pos_dark_thr) * 2.0f, 2.2f);
+        if(vmax > pos_dark_thr * 1.30f) exp_cnt++;
+        if(vcnt < 320) row_vals[vcnt++] = val;
+      }
+      else
+      {
+        const gboolean is_dark = (vmax < 0.0025f);
+        const gboolean is_hole = (vmin > 0.880f)
+          || (vmin > 0.30f && px[2] >= 0.68f * px[0] && px[2] > b_hole_thr);
+        if(is_dark)
+        {
+          dark_cnt++;
+          if(last_state == 1) alt_cnt++;
+          last_state = -1;
+        }
+        else if(is_hole)
+        {
+          hole_cnt++;
+          if(last_state == -1) alt_cnt++;
+          last_state = 1;
+        }
+        else
+        {
+          float val = 0.0f;
           for(int c = 0; c < 3; c++)
           {
-            const float d = fmaxf(0.0f, log10f(fmaxf(dmin_est[c], 0.05f) / fmaxf(px[c], 1e-3f)));
-            if(d > d_px) d_px = d;
+            const float d = fmaxf(0.0f, log10f(fmaxf(dmin_est[c], 0.04f) / fmaxf(px[c], 1e-4f)));
+            if(d > val) val = d;
           }
-          row_vals[vcnt++] = fminf(d_px, 2.2f);
+          val = fminf(val, 2.2f);
+          if(val >= 0.070f) exp_cnt++;
+          if(vcnt < 320) row_vals[vcnt++] = val;
         }
       }
     }
-    if(cnt > 0 && vcnt >= 8)
+    if(mcnt > 0)
     {
+      qsort(row_mins, (size_t)mcnt, sizeof(float), _cmp_float_asc);
+      row_p05_min[t] = row_mins[CLAMP((int)(0.05f * (mcnt - 1)), 0, mcnt - 1)];
+    }
+    row_alt_raw[t] = alt_cnt;
+    if(cnt > 0)
+    {
+      row_hole_raw[t] = (float)hole_cnt / (float)cnt;
+      row_dark_raw[t] = (float)dark_cnt / (float)cnt;
+      row_exp_raw[t]  = (float)exp_cnt  / (float)cnt;
       const float mean_max = (float)(sum_max / cnt);
       const float mean_min = (float)(sum_min / cnt);
-      const gboolean ok_r = is_slide
-        ? (white_cnt <= cnt * 0.10 && mean_max >= 0.035f)
-        : (mean_max >= 0.030f && mean_min <= 0.930f && white_cnt <= cnt * 0.08 && dark_cnt <= cnt * 0.25);
+      gboolean ok_r = FALSE;
+      if(is_positive)
+      {
+        const gboolean is_perf_row = (row_dark_raw[t] >= 0.22f && row_hole_raw[t] >= 0.10f && alt_cnt >= 10);
+        ok_r = (vcnt >= 8 && !is_perf_row && row_dark_raw[t] < 0.56f && row_p05_min[t] < 0.85f);
+      }
+      else
+      {
+        ok_r = (vcnt >= 8 && mean_max >= 0.005f && mean_min <= 0.900f
+                && row_hole_raw[t] <= 0.055f && row_dark_raw[t] <= 0.22f);
+      }
       t_clear[t] = ok_r;
-      qsort(row_vals, (size_t)vcnt, sizeof(float), _cmp_float_asc);
-      row_d88_raw[t] = ok_r ? row_vals[CLAMP((int)(0.88f * (vcnt - 1)), 0, vcnt - 1)] : 0.0f;
+      if(ok_r && vcnt > 0)
+      {
+        qsort(row_vals, (size_t)vcnt, sizeof(float), _cmp_float_asc);
+        row_sig75_raw[t] = row_vals[CLAMP((int)(0.75f * (vcnt - 1)), 0, vcnt - 1)];
+      }
     }
   }
 
   const int rad_t = MAX(1, T / 180);
   for(int t = 0; t < T; t++)
   {
-    double s = 0.0;
+    double sd = 0.0, sh = 0.0, sk = 0.0, se = 0.0;
     int c = 0;
     const int a = MAX(0, t - rad_t), b = MIN(T - 1, t + rad_t);
-    for(int k = a; k <= b; k++) { s += row_d88_raw[k]; c++; }
-    row_d88[t] = (t_clear[t] && c > 0) ? (float)(s / c) : 0.0f;
+    for(int k = a; k <= b; k++)
+    {
+      sd += row_sig75_raw[k];
+      sh += row_hole_raw[k];
+      sk += row_dark_raw[k];
+      se += row_exp_raw[k];
+      c++;
+    }
+    if(c > 0)
+    {
+      row_sig75[t]   = t_clear[t] ? (float)(sd / c) : 0.0f;
+      row_hole_sm[t] = (float)(sh / c);
+      row_dark_sm[t] = (float)(sk / c);
+      row_exp_sm[t]  = (float)(se / c);
+    }
   }
-  free(row_d88_raw);
+  free(row_sig75_raw);
+  free(row_hole_raw);
+  free(row_dark_raw);
+  free(row_exp_raw);
+
+  /* Compute center-band baseline hole fraction so non-sprocket negative film never false-triggers */
+  float center_hole_base = 0.0f;
+  {
+    double sum_ch = 0.0;
+    int cnt_ch = 0;
+    const int tc0 = (int)(0.32f * T), tc1 = (int)(0.68f * T);
+    for(int t = tc0; t < tc1; t++)
+    {
+      sum_ch += row_hole_sm[t];
+      cnt_ch++;
+    }
+    if(cnt_ch > 0) center_hole_base = (float)(sum_ch / cnt_ch);
+  }
+
+  /* Detect outer perforation / plastic-holder fences scanning outward from strip center */
+  int t_fence_top = 0, t_fence_bot = T;
+  const int t_mid = T / 2;
+  const int fence_lim_top = (int)(0.34f * T);
+  const int fence_lim_bot = (int)(0.66f * T);
+  for(int t = t_mid; t >= 0; t--)
+  {
+    if(t <= fence_lim_top)
+    {
+      if(is_positive)
+      {
+        const gboolean is_perf = (row_dark_sm[t] >= 0.22f && row_hole_sm[t] >= 0.10f && row_alt_raw[t] >= 10);
+        if(!t_clear[t] || is_perf || row_dark_sm[t] >= 0.56f || row_p05_min[t] >= 0.85f)
+        {
+          t_fence_top = t + 1;
+          break;
+        }
+      }
+      else
+      {
+        const float net_hole = fmaxf(0.0f, row_hole_sm[t] - center_hole_base);
+        if(net_hole >= 0.065f || row_dark_sm[t] >= 0.24f)
+        {
+          t_fence_top = t + 1;
+          break;
+        }
+      }
+    }
+  }
+  for(int t = t_mid; t < T; t++)
+  {
+    if(t >= fence_lim_bot)
+    {
+      if(is_positive)
+      {
+        const gboolean is_perf = (row_dark_sm[t] >= 0.22f && row_hole_sm[t] >= 0.10f && row_alt_raw[t] >= 10);
+        if(!t_clear[t] || is_perf || row_dark_sm[t] >= 0.56f || row_p05_min[t] >= 0.85f)
+        {
+          t_fence_bot = t;
+          break;
+        }
+      }
+      else
+      {
+        const float net_hole = fmaxf(0.0f, row_hole_sm[t] - center_hole_base);
+        if(net_hole >= 0.065f || row_dark_sm[t] >= 0.24f)
+        {
+          t_fence_bot = t;
+          break;
+        }
+      }
+    }
+  }
 
   float *rtmp = (float *)malloc((size_t)T * sizeof(float));
-  memcpy(rtmp, row_d88, (size_t)T * sizeof(float));
-  qsort(rtmp, (size_t)T, sizeof(float), _cmp_float_asc);
-  const float r_base = rtmp[CLAMP((int)(0.10f * (T - 1)), 0, T - 1)];
-  const float r_peak = rtmp[CLAMP((int)(0.85f * (T - 1)), 0, T - 1)];
+  int rn = 0;
+  for(int t = t_fence_top; t < t_fence_bot; t++) rtmp[rn++] = row_sig75[t];
+  float r_base = 0.0f, r_peak = 0.1f;
+  if(rn > 4)
+  {
+    qsort(rtmp, (size_t)rn, sizeof(float), _cmp_float_asc);
+    r_base = rtmp[CLAMP((int)(0.10f * (rn - 1)), 0, rn - 1)];
+    r_peak = rtmp[CLAMP((int)(0.85f * (rn - 1)), 0, rn - 1)];
+  }
   free(rtmp);
-  const float r_thresh = r_base + 0.16f * fmaxf(r_peak - r_base, 0.06f);
+  const float r_thresh = r_base + 0.14f * fmaxf(r_peak - r_base, 0.05f);
 
   gboolean *t_valid = (gboolean *)calloc((size_t)T, sizeof(gboolean));
-  for(int t = 0; t < T; t++)
-    t_valid[t] = (t_clear[t] && row_d88[t] > r_thresh);
+  for(int t = t_fence_top; t < t_fence_bot; t++)
+  {
+    if(is_positive)
+    {
+      t_valid[t] = (t_clear[t] && row_dark_sm[t] < 0.56f
+                    && (row_sig75[t] > r_thresh || row_exp_sm[t] >= 0.18f));
+    }
+    else
+    {
+      const float net_hole = fmaxf(0.0f, row_hole_sm[t] - center_hole_base);
+      t_valid[t] = (t_clear[t] && net_hole < 0.065f && row_dark_sm[t] < 0.24f
+                    && (row_sig75[t] > r_thresh || row_exp_sm[t] >= 0.20f));
+    }
+  }
   free(t_clear);
-  free(row_d88);
+  free(row_sig75);
+  free(row_hole_sm);
+  free(row_dark_sm);
+  free(row_exp_sm);
+  free(row_p05_min);
+  free(row_alt_raw);
 
-  int t0 = T / 2, t1 = T / 2;
+  int t0 = t_mid, t1 = t_mid;
   if(!t_valid[t0])
   {
     for(int d = 1; d < T / 3; d++)
     {
-      if(t0 - d >= 0 && t_valid[t0 - d]) { t0 = t1 = t0 - d; break; }
-      if(t1 + d < T  && t_valid[t1 + d]) { t0 = t1 = t1 + d; break; }
+      if(t0 - d >= t_fence_top && t_valid[t0 - d]) { t0 = t1 = t0 - d; break; }
+      if(t1 + d < t_fence_bot  && t_valid[t1 + d]) { t0 = t1 = t1 + d; break; }
     }
   }
-  while(t0 > (int)(0.02f * T) && (t_valid[t0 - 1] || (t0 > 2 && t_valid[t0 - 2]))) t0--;
-  while(t1 < (int)(0.98f * T) - 1 && (t_valid[t1 + 1] || (t1 + 2 < T && t_valid[t1 + 2]))) t1++;
+  const int lim0 = MAX(t_fence_top, (int)(0.012f * T));
+  const int lim1 = MIN(t_fence_bot, (int)(0.988f * T));
+  while(t0 > lim0 && (t_valid[t0 - 1] || (t0 - 2 >= lim0 && t_valid[t0 - 2]))) t0--;
+  while(t1 < lim1 - 1 && (t_valid[t1 + 1] || (t1 + 2 < lim1 && t_valid[t1 + 2]))) t1++;
   free(t_valid);
-  if(t1 - t0 < (int)(0.30f * T)) { t0 = (int)(0.08f * T); t1 = (int)(0.92f * T); }
+  if(t1 - t0 < (int)(0.26f * T))
+  {
+    if(t_fence_bot - t_fence_top >= (int)(0.35f * T))
+    {
+      t0 = t_fence_top + (int)(0.02f * (t_fence_bot - t_fence_top));
+      t1 = t_fence_bot - (int)(0.02f * (t_fence_bot - t_fence_top));
+    }
+    else
+    {
+      t0 = (int)(0.08f * T);
+      t1 = (int)(0.92f * T);
+    }
+  }
 
-  const int t_pad = MAX(1, (int)(0.012f * (t1 - t0)));
+  const int t_pad = MAX(1, (int)(0.010f * (t1 - t0)));
   t0 = CLAMP(t0 + t_pad, 0, T - 12);
   t1 = CLAMP(t1 - t_pad, t0 + 12, T);
 
@@ -2441,6 +3356,7 @@ static void _split_analyze_strip(dt_iop_module_t *self,
   /* 2. Trim opaque black plastic holder or pure white borders at both ends of L */
   int l_min = 0, l_max = L - 1;
   const int step_t = MAX(1, (t_in1 - t_in0) / 56);
+  const float l_min_thr = is_positive ? (0.8f * pos_dark_thr) : 0.0025f;
   while(l_min < L / 4)
   {
     double smax = 0.0, smin = 0.0;
@@ -2452,7 +3368,7 @@ static void _split_analyze_strip(dt_iop_module_t *self,
       smin += fminf(px[0], fminf(px[1], px[2]));
       c++;
     }
-    if(c > 0 && smax / c >= 0.030 && smin / c <= 0.930) break;
+    if(c > 0 && smax / c >= l_min_thr && smin / c <= 0.940) break;
     l_min++;
   }
   while(l_max > (3 * L) / 4)
@@ -2466,7 +3382,7 @@ static void _split_analyze_strip(dt_iop_module_t *self,
       smin += fminf(px[0], fminf(px[1], px[2]));
       c++;
     }
-    if(c > 0 && smax / c >= 0.030 && smin / c <= 0.930) break;
+    if(c > 0 && smax / c >= l_min_thr && smin / c <= 0.940) break;
     l_max--;
   }
   if(l_max - l_min < L / 4) { l_min = 0; l_max = L - 1; }
@@ -2485,11 +3401,13 @@ static void _split_analyze_strip(dt_iop_module_t *self,
       const float vmin = fminf(px[0], fminf(px[1], px[2]));
       if(vcnt < 64)
       {
-        if(is_slide)
+        if(is_positive)
         {
-          col_vals[vcnt++] = (vmin <= 0.94f) ? fminf(vmax * 2.0f, 2.2f) : 0.0f;
+          col_vals[vcnt++] = (vmin <= 0.97f)
+            ? fminf(fmaxf(0.0f, vmax - 0.4f * pos_dark_thr) * 2.2f, 2.2f)
+            : 0.0f;
         }
-        else if(vmax < 0.020f || vmin > 0.95f)
+        else if(vmax < 0.0020f || vmin > 0.95f)
         {
           col_vals[vcnt++] = 0.0f;
         }
@@ -2498,7 +3416,7 @@ static void _split_analyze_strip(dt_iop_module_t *self,
           float d_px = 0.0f;
           for(int c = 0; c < 3; c++)
           {
-            const float dc = fmaxf(0.0f, log10f(fmaxf(dmin_est[c], 0.05f) / fmaxf(px[c], 1e-3f)));
+            const float dc = fmaxf(0.0f, log10f(fmaxf(dmin_est[c], 0.04f) / fmaxf(px[c], 1e-4f)));
             if(dc > d_px) d_px = dc;
           }
           col_vals[vcnt++] = fminf(d_px, 2.2f);
@@ -2524,8 +3442,8 @@ static void _split_analyze_strip(dt_iop_module_t *self,
   }
   free(col_raw);
 
-  /* 4. Normalize col_sm and build prefix sums of signal & divider valleys (norm_d < 0.14) */
-  const int span_l = l_max - l_min + 1;
+  /* 4. Normalize col_sm, trim unexposed film-base ends, and build prefix sums */
+  int span_l = l_max - l_min + 1;
   float *sorted = (float *)malloc((size_t)span_l * sizeof(float));
   memcpy(sorted, col_sm + l_min, (size_t)span_l * sizeof(float));
   qsort(sorted, (size_t)span_l, sizeof(float), _cmp_float_asc);
@@ -2535,25 +3453,46 @@ static void _split_analyze_strip(dt_iop_module_t *self,
   const float d_span = fmaxf(d_high - d_base, 0.08f);
 
   float *norm_d   = (float *)calloc((size_t)L, sizeof(float));
-  double *pref_d  = (double *)calloc((size_t)(L + 1), sizeof(double));
-  double *pref_v  = (double *)calloc((size_t)(L + 1), sizeof(double));
-  for(int l = 0; l < L; l++)
-  {
-    if(l >= l_min && l <= l_max)
-      norm_d[l] = CLAMP((col_sm[l] - d_base) / d_span, 0.0f, 1.5f);
-    pref_d[l + 1] = pref_d[l] + (double)norm_d[l];
-    pref_v[l + 1] = pref_v[l] + ((norm_d[l] < 0.14f) ? 1.0 : 0.0);
-  }
+  for(int l = l_min; l <= l_max; l++)
+    norm_d[l] = CLAMP((col_sm[l] - d_base) / d_span, 0.0f, 1.5f);
   free(col_sm);
 
-  const float H_len = (float)(t1 - t0);
-  const float S = (float)span_l / fmaxf(H_len, 1.0f);
-  const float border_frac = (float)(T - (t1 - t0)) / fmaxf((float)T, 1.0f);
-  const int full_t = self->dev ? MIN(self->dev->image_storage.width, self->dev->image_storage.height) : 0;
-  const gboolean is_120 = (S < 5.0f) && (full_t >= 3000 || S < 3.6f) && (border_frac < 0.20f);
-  const double total_norm = pref_d[l_max + 1] - pref_d[l_min];
+  /* Trim unexposed film-base leader & trailer to the actual exposed strip span */
+  {
+    int l_act0 = l_min, l_act1 = l_max;
+    while(l_act0 < l_max - 16 && !(norm_d[l_act0] >= 0.16f && norm_d[MIN(l_max, l_act0 + 1)] >= 0.16f))
+      l_act0++;
+    while(l_act1 > l_act0 + 16 && !(norm_d[l_act1] >= 0.16f && norm_d[MAX(l_act0, l_act1 - 1)] >= 0.16f))
+      l_act1--;
+    if(l_act1 - l_act0 >= (int)(0.30f * L))
+    {
+      l_min = l_act0;
+      l_max = l_act1;
+      span_l = l_max - l_min + 1;
+    }
+  }
 
-  /* 5. Evaluate candidate format (or user-selected format) using blank-tolerant periodic comb */
+  double *pref_d  = (double *)calloc((size_t)(L + 1), sizeof(double));
+  double *pref_v  = (double *)calloc((size_t)(L + 1), sizeof(double));
+  double *pref_act = (double *)calloc((size_t)(L + 1), sizeof(double));
+  double *pref_sig = (double *)calloc((size_t)(L + 1), sizeof(double));
+  for(int l = 0; l < L; l++)
+  {
+    const double a = (double)CLAMP(norm_d[l] / 0.18f, 0.0f, 1.0f);
+    const double s = 0.72 * a + 0.28 * (double)CLAMP(norm_d[l], 0.0f, 1.2f);
+    pref_d[l + 1]   = pref_d[l] + (double)norm_d[l];
+    pref_act[l + 1] = pref_act[l] + a;
+    pref_sig[l + 1] = pref_sig[l] + s;
+    pref_v[l + 1]   = pref_v[l] + ((norm_d[l] < 0.13f) ? 1.0 : 0.0);
+  }
+
+  const float H_len = (float)(t1 - t0);
+  /* Use full strip L / H_len for 120 vs 135 gauge so end-trimmed 135 strips keep 135 gauge */
+  const float S_gauge = (float)L / fmaxf(H_len, 1.0f);
+  const gboolean is_120 = (S_gauge < 4.45f);
+  const double total_sig = pref_sig[l_max + 1] - pref_sig[l_min];
+
+  /* 5. Evaluate candidate format (or user-selected format) using overhang-protected periodic comb */
   static const float fmt_along_over_cross[8] = {
     0.0f,          /* 0: freehand */
     1.5f,          /* 1: 135 full (3:2) */
@@ -2561,7 +3500,7 @@ static void _split_analyze_strip(dt_iop_module_t *self,
     65.0f / 24.0f, /* 3: XPan */
     0.75f,         /* 4: 120 6x4.5 */
     1.0f,          /* 5: 120 6x6 */
-    7.0f / 6.0f,   /* 6: 120 6x7 */
+    1.21f,         /* 6: 120 6x7 (physical gate ~56x68..70mm) */
     1.5f,          /* 7: 120 6x9 */
   };
 
@@ -2583,6 +3522,7 @@ static void _split_analyze_strip(dt_iop_module_t *self,
   float best_W = H_len * 1.5f;
   float best_x0 = (float)l_min;
   float best_pitch = best_W * 1.04f;
+  const float min_gap_frac = is_120 ? 0.045f : 0.018f;
 
   for(int ci = 0; ci < n_cands; ci++)
   {
@@ -2621,12 +3561,12 @@ static void _split_analyze_strip(dt_iop_module_t *self,
       if(W_cand < 0.45f * H_len) W_cand = 1.5f * H_len;
     }
 
-    if(W_cand > (float)span_l * 1.04f || W_cand < 12.0f) continue;
+    if(W_cand > (float)span_l * 1.03f || W_cand < 12.0f) continue;
 
-    const float p_lo = W_cand + 0.018f * H_len;
-    const float p_hi = W_cand + 0.190f * H_len;
+    const float p_lo = W_cand + min_gap_frac * H_len;
+    const float p_hi = W_cand + 0.220f * H_len;
     const int k_lo = CLAMP((int)floorf((float)span_l / (p_hi * 1.18f)), 1, DT_SPLIT_MAX_FRAMES);
-    const int k_hi = CLAMP((int)ceilf(((float)span_l + 0.20f * W_cand) / fmaxf(W_cand, 1.0f)), k_lo, DT_SPLIT_MAX_FRAMES);
+    const int k_hi = CLAMP((int)ceilf(((float)span_l + 0.03f * W_cand) / fmaxf(W_cand, 1.0f)), k_lo, DT_SPLIT_MAX_FRAMES);
 
     double f_best = -1e18;
     int f_k = 0;
@@ -2635,55 +3575,67 @@ static void _split_analyze_strip(dt_iop_module_t *self,
 
     for(int K = k_lo; K <= k_hi; K++)
     {
-      const int n_p = (K == 1) ? 1 : 28;
+      const int n_p = (K == 1) ? 1 : 32;
       for(int pi = 0; pi < n_p; pi++)
       {
         const float P = (K == 1) ? W_cand : (p_lo + (p_hi - p_lo) * ((float)pi / (float)(n_p - 1)));
         const float span_k = (K - 1) * P + W_cand;
-        if(span_k > (float)span_l + 0.16f * W_cand) continue;
+        if(span_k > (float)span_l + 0.03f * W_cand) continue;
 
-        const float x_lo = fmaxf((float)l_min - 0.06f * W_cand, 0.0f);
-        const float x_hi = fminf((float)(l_max + 1) - span_k + 0.06f * W_cand, (float)L - W_cand);
+        const float x_lo = fmaxf((float)l_min - 0.015f * W_cand, 0.0f);
+        const float x_hi = fminf((float)(l_max + 1) - span_k + 0.015f * W_cand, (float)L - W_cand);
         if(x_hi < x_lo) continue;
         const float x_step = fmaxf(1.0f, 0.008f * W_cand);
 
         for(float x0 = x_lo; x0 <= x_hi + 0.01f; x0 += x_step)
         {
-          double sum_in = 0.0, gap_contrast = 0.0, int_div_pen = 0.0;
+          double sum_in = 0.0, gap_contrast = 0.0, int_div_pen = 0.0, wing_v_pen = 0.0;
           int exp_cnt = 0;
 
           for(int k = 0; k < K; k++)
           {
-            const int bx0 = CLAMP((int)roundf(x0 + k * P), l_min, L - 2);
-            const int bx1 = CLAMP((int)roundf(x0 + k * P + W_cand), bx0 + 1, L);
+            const float raw_x0 = x0 + k * P;
+            const float raw_x1 = raw_x0 + W_cand;
+            const int bx0 = CLAMP((int)roundf(raw_x0), 0, L - 2);
+            const int bx1 = CLAMP((int)roundf(raw_x1), bx0 + 1, L);
             const int bw_i = bx1 - bx0;
+            const double overhang = fmax(0.0, (double)l_min - (double)raw_x0)
+                                  + fmax(0.0, (double)raw_x1 - (double)(l_max + 1));
             const double m_in = (pref_d[bx1] - pref_d[bx0]) / (double)bw_i;
-            if(m_in >= 0.11)
+            const double m_act = (pref_act[bx1] - pref_act[bx0]) / (double)bw_i;
+            if(m_in >= 0.10 || m_act >= 0.32)
             {
               exp_cnt++;
-              sum_in += (pref_d[bx1] - pref_d[bx0]);
-              const int in0 = bx0 + (int)(0.12f * bw_i);
-              const int in1 = bx1 - (int)(0.12f * bw_i);
+              sum_in += (pref_sig[bx1] - pref_sig[bx0]);
+              const int in0 = bx0 + (int)(0.10f * bw_i);
+              const int in1 = bx1 - (int)(0.10f * bw_i);
               if(in1 > in0)
                 int_div_pen += (pref_v[in1] - pref_v[in0]);
+              const int wl0 = bx0 + (int)(0.01f * bw_i), wl1 = bx0 + (int)(0.12f * bw_i);
+              const int wr0 = bx1 - (int)(0.12f * bw_i), wr1 = bx1 - (int)(0.01f * bw_i);
+              if(wl1 > wl0) wing_v_pen += (pref_v[wl1] - pref_v[wl0]);
+              if(wr1 > wr0) wing_v_pen += (pref_v[wr1] - pref_v[wr0]);
+              wing_v_pen += overhang;
             }
             if(k < K - 1)
             {
               const int gx0 = bx1;
               const int gx1 = CLAMP((int)roundf(x0 + (k + 1) * P), gx0 + 1, L);
-              const double m_gap = (pref_d[gx1] - pref_d[gx0]) / (double)(gx1 - gx0);
+              const double m_gap = (pref_sig[gx1] - pref_sig[gx0]) / (double)(gx1 - gx0);
               const int fw = MAX(2, (int)(0.08f * W_cand));
               const int el0 = MAX(l_min, gx0 - fw);
               const int er1 = MIN(l_max + 1, gx1 + fw);
-              const double fl_l = (gx0 > el0) ? ((pref_d[gx0] - pref_d[el0]) / (double)(gx0 - el0)) : 0.0;
-              const double fl_r = (er1 > gx1) ? ((pref_d[er1] - pref_d[gx1]) / (double)(er1 - gx1)) : 0.0;
+              const double fl_l = (gx0 > el0) ? ((pref_sig[gx0] - pref_sig[el0]) / (double)(gx0 - el0)) : 0.0;
+              const double fl_r = (er1 > gx1) ? ((pref_sig[er1] - pref_sig[gx1]) / (double)(er1 - gx1)) : 0.0;
               gap_contrast += (0.5 * (fl_l + fl_r) - 2.2 * m_gap) * (double)W_cand;
             }
           }
           if(exp_cnt == 0) continue;
 
-          const double uncov = fmax(0.0, total_norm - sum_in);
-          const double sc = sum_in - 2.0 * uncov + 0.85 * gap_contrast - 1.6 * int_div_pen - 0.06 * K * (double)W_cand;
+          const double uncov = fmax(0.0, total_sig - sum_in);
+          const double div_wt = (fidx == 3) ? 3.4 : 1.8;
+          const double sc = sum_in - 1.95 * uncov + 0.85 * gap_contrast
+                          - div_wt * int_div_pen - 4.2 * wing_v_pen - 0.06 * K * (double)W_cand;
           if(sc > f_best)
           {
             f_best = sc;
@@ -2709,6 +3661,8 @@ static void _split_analyze_strip(dt_iop_module_t *self,
 
   if(auto_select_format && best_fmt_idx > 0)
   {
+    if(best_fmt_idx == 7 && best_k >= 3)
+      best_fmt_idx = 1; /* 3+ frames of 3:2 is 135 full-frame, not 120 6x9 */
     g->split_aspect_syncing = TRUE;
     g->split_aspect_idx = best_fmt_idx;
     g->split_aspect_portrait = FALSE;
@@ -2726,35 +3680,68 @@ static void _split_analyze_strip(dt_iop_module_t *self,
     free(norm_d);
     free(pref_d);
     free(pref_v);
+    free(pref_act);
+    free(pref_sig);
     return;
   }
 
-  /* 6. Local valley refinement (+/- 2.5% W) while keeping identical (W, H) & skipping unexposed blank slots */
+  /* 6. Symmetric valley-aware local refinement (+/- 12% W) keeping identical (W, H) & skipping blank slots */
   float box_l0[DT_SPLIT_MAX_FRAMES];
   gboolean box_keep[DT_SPLIT_MAX_FRAMES];
   if(best_k > 0)
   {
-    const float max_shift = 0.025f * best_W;
-    const float s_step = fmaxf(0.5f, 0.004f * best_W);
+    const float max_shift = 0.12f * best_W;
+    const float s_step = fmaxf(0.5f, 0.003f * best_W);
+    float prev_kept_right = -1e9f;
     for(int k = 0; k < best_k; k++)
     {
       const float base_l = best_x0 + k * best_pitch;
+      const float mid_l = base_l + 0.5f * best_W;
+      int v_left = l_min, v_right = l_max + 1;
+      const int max_half_scan = (int)(0.64f * best_W);
+      for(int d_l = 1; d_l <= max_half_scan; d_l++)
+      {
+        const int idx = (int)roundf(mid_l) - d_l;
+        if(idx <= l_min) { v_left = l_min; break; }
+        if(norm_d[idx] < 0.13f && norm_d[MAX(l_min, idx - 1)] < 0.13f) { v_left = idx + 1; break; }
+      }
+      for(int d_r = 1; d_r <= max_half_scan; d_r++)
+      {
+        const int idx = (int)roundf(mid_l) + d_r;
+        if(idx >= l_max) { v_right = l_max + 1; break; }
+        if(norm_d[idx] < 0.13f && norm_d[MIN(l_max, idx + 1)] < 0.13f) { v_right = idx; break; }
+      }
+      const float gate_w = (float)(v_right - v_left);
+      const gboolean has_sym_center = (gate_w >= 0.90f * best_W && gate_w <= 1.18f * best_W);
+      const float sym_l = 0.5f * ((float)(v_left + v_right) - best_W);
+
       float best_l = CLAMP(base_l, 0.0f, (float)L - best_W);
       double best_local = -1e18;
       for(float d = -max_shift; d <= max_shift + 0.01f; d += s_step)
       {
         const float cand = base_l + d;
-        if(cand < (float)l_min - 2.0f || cand + best_W > (float)l_max + 2.0f) continue;
-        if(k > 0 && cand < box_l0[k - 1] + best_W + 1.0f) continue;
+        if(cand < (float)l_min - 2.0f || cand + best_W > (float)(l_max + 1) + 2.0f) continue;
+        if(cand < prev_kept_right) continue;
         const int bx0 = CLAMP((int)roundf(cand), 0, L - 1);
         const int bx1 = CLAMP((int)roundf(cand + best_W), bx0 + 1, L);
-        const double in_mean = (pref_d[bx1] - pref_d[bx0]) / (double)(bx1 - bx0);
-        const int margin = MAX(2, (int)(0.02f * best_W));
+        const int bw_i = bx1 - bx0;
+        const double in_act = (pref_act[bx1] - pref_act[bx0]) / (double)bw_i;
+        const int vi0 = MIN(bx1, bx0 + 2), vi1 = MAX(vi0, bx1 - 2);
+        const double in_val_frac = (vi1 > vi0) ? ((pref_v[vi1] - pref_v[vi0]) / (double)(vi1 - vi0)) : 0.0;
+        const int margin = MAX(3, (int)(0.055f * best_W));
         const int lg0 = MAX(0, bx0 - margin), lg1 = bx0;
         const int rg0 = bx1, rg1 = MIN(L, bx1 + margin);
-        const double edge_pen = ((lg1 > lg0 ? (pref_d[lg1] - pref_d[lg0]) / (lg1 - lg0) : 0.0)
-                               + (rg1 > rg0 ? (pref_d[rg1] - pref_d[rg0]) / (rg1 - rg0) : 0.0)) * 0.5;
-        const double sc = in_mean - 1.5 * edge_pen;
+        const double out_l = (lg1 > lg0) ? (0.75 * (pref_act[lg1] - pref_act[lg0]) + 0.25 * (pref_d[lg1] - pref_d[lg0])) / (double)(lg1 - lg0) : 0.0;
+        const double out_r = (rg1 > rg0) ? (0.75 * (pref_act[rg1] - pref_act[rg0]) + 0.25 * (pref_d[rg1] - pref_d[rg0])) / (double)(rg1 - rg0) : 0.0;
+        const double edge_pen = 0.5 * (out_l + out_r) + 0.35 * fabs(out_l - out_r);
+        const double rel_d = (double)d / fmax(1.0, (double)best_W);
+        double sym_pen = 0.0;
+        if(has_sym_center)
+        {
+          const double sym_d = ((double)cand - (double)sym_l) / fmax(1.0, (double)best_W);
+          sym_pen = 0.45 * sym_d * sym_d;
+        }
+        const double sc = in_act - 3.5 * in_val_frac - 1.35 * edge_pen - 0.025 * rel_d * rel_d - sym_pen;
         if(sc > best_local)
         {
           best_local = sc;
@@ -2770,17 +3757,23 @@ static void _split_analyze_strip(dt_iop_module_t *self,
       for(int l = kx0; l < kx1; l++)
         if(norm_d[l] > pk_k) pk_k = norm_d[l];
       box_keep[k] = (best_k == 1 || m_k >= 0.09 || pk_k >= 0.26f);
+      if(box_keep[k])
+        prev_kept_right = best_l + best_W + 0.006f * best_W;
     }
   }
   free(norm_d);
   free(pref_d);
   free(pref_v);
+  free(pref_act);
+  free(pref_sig);
 
   g->split_count = 0;
   const float norm_w_len = CLAMP(best_W / (float)L, MIN_CROP_SIZE, 1.0f);
   const float norm_t0    = CLAMP((float)t0 / (float)T, 0.0f, 1.0f - MIN_CROP_SIZE);
   const float norm_h_len = CLAMP(H_len / (float)T, MIN_CROP_SIZE, 1.0f - norm_t0);
 
+  float canvas_wd = 1000.0f, canvas_ht = 300.0f;
+  _split_get_canvas_size(self, &canvas_wd, &canvas_ht);
   for(int k = 0; k < best_k && g->split_count < DT_SPLIT_MAX_FRAMES; k++)
   {
     if(!box_keep[k]) continue;
@@ -2800,6 +3793,7 @@ static void _split_analyze_strip(dt_iop_module_t *self,
       b.w = norm_h_len;
       b.h = norm_w_len;
     }
+    _split_apply_format_preset_to_box(self, g, &b, canvas_wd, canvas_ht);
     b.source_imgid = NO_IMGID;
     b.dirty = TRUE;
     g->split_boxes[g->split_count++] = b;
@@ -3151,9 +4145,9 @@ static void _split_apply_boxes(dt_iop_module_t *self, const gboolean exit_ui)
 
     const dt_iop_crop_params_t uncrop = { 0.0f, 0.0f, 1.0f, 1.0f, 0, 0 };
     _upsert_image_history_op(curr_id, "crop", 3, &uncrop, (int)sizeof(uncrop), 0);
-    dt_grouping_remove_from_group(curr_id);
-    if(darktable.gui)
-      darktable.gui->expanded_group_id = NO_IMGID;
+    const dt_imgid_t prev_gid = dt_grouping_remove_from_group(curr_id);
+    dt_grouping_set_group_expanded(prev_gid, FALSE);
+    dt_grouping_set_group_expanded(curr_id, FALSE);
 
     dt_history_hash_write_from_history(curr_id, DT_HISTORY_HASH_CURRENT);
     dt_dev_pixelpipe_screen_cache_clear(curr_id);
@@ -3366,17 +4360,20 @@ static void _split_apply_boxes(dt_iop_module_t *self, const gboolean exit_ui)
     sqlite3_finalize(stmt);
   }
 
-  /* Expand pool if N > K */
+  /* Reserve pool[0] (version 0) as uncropped strip overview; expand pool so pool[1..M-1] holds >= N frames */
   int M = K;
-  for(int i = K; i < N && M < 64; i++)
+  for(int i = K; i < N + 1 && M < 64; i++)
   {
     const dt_imgid_t nid = dt_image_duplicate(curr_id);
     if(!dt_is_valid_imgid(nid)) break;
     pool[M++] = nid;
   }
 
-  /* Select N surviving IDs from pool[0..M-1], always keeping curr_id so Darkroom stays valid */
+  const dt_imgid_t overview_id = (M > 0) ? pool[0] : curr_id;
+
+  /* Select N surviving frame IDs strictly from pool[1..M-1] */
   gboolean keep[64] = { FALSE };
+  keep[0] = TRUE; /* pool[0] (strip overview) is always retained */
   int kept_cnt = 0;
   int p_curr = -1;
   for(int p = 0; p < M; p++)
@@ -3385,8 +4382,8 @@ static void _split_apply_boxes(dt_iop_module_t *self, const gboolean exit_ui)
   for(int i = 0; i < N; i++)
   {
     const dt_imgid_t sid = boxes[i].source_imgid;
-    if(!dt_is_valid_imgid(sid)) continue;
-    for(int p = 0; p < M; p++)
+    if(!dt_is_valid_imgid(sid) || sid == overview_id) continue;
+    for(int p = 1; p < M; p++)
     {
       if(pool[p] == sid && !keep[p])
       {
@@ -3396,12 +4393,12 @@ static void _split_apply_boxes(dt_iop_module_t *self, const gboolean exit_ui)
       }
     }
   }
-  if(kept_cnt < N && p_curr >= 0 && !keep[p_curr])
+  if(kept_cnt < N && p_curr >= 1 && !keep[p_curr])
   {
     keep[p_curr] = TRUE;
     kept_cnt++;
   }
-  for(int p = 0; p < M && kept_cnt < N; p++)
+  for(int p = 1; p < M && kept_cnt < N; p++)
   {
     if(!keep[p])
     {
@@ -3409,18 +4406,18 @@ static void _split_apply_boxes(dt_iop_module_t *self, const gboolean exit_ui)
       kept_cnt++;
     }
   }
-  if(p_curr >= 0 && !keep[p_curr])
+  if(p_curr >= 1 && !keep[p_curr])
   {
     /* User deleted the box belonging to curr_id: replace an adjacent kept slot with curr_id */
     int p_rep = -1;
     for(int p = p_curr + 1; p < M; p++)
       if(keep[p]) { p_rep = p; break; }
-    if(p_rep < 0)
+    if(p_rep < 1)
     {
-      for(int p = p_curr - 1; p >= 0; p--)
+      for(int p = p_curr - 1; p >= 1; p--)
         if(keep[p]) { p_rep = p; break; }
     }
-    if(p_rep >= 0)
+    if(p_rep >= 1)
     {
       keep[p_rep] = FALSE;
       keep[p_curr] = TRUE;
@@ -3429,14 +4426,14 @@ static void _split_apply_boxes(dt_iop_module_t *self, const gboolean exit_ui)
 
   dt_imgid_t frame_ids[DT_SPLIT_MAX_FRAMES];
   int fn = 0;
-  for(int p = 0; p < M && fn < N; p++)
+  for(int p = 1; p < M && fn < N; p++)
     if(keep[p]) frame_ids[fn++] = pool[p];
 
   const dt_image_t *cimg = dt_image_cache_get(curr_id, 'r');
   dt_imgid_t old_group_id = cimg ? cimg->group_id : curr_id;
   dt_image_cache_read_release(cimg);
   if(!dt_is_valid_imgid(old_group_id)) old_group_id = curr_id;
-  dt_imgid_t group_id = (fn > 0) ? frame_ids[0] : curr_id;
+  dt_imgid_t group_id = overview_id;
 
   /* 3. Populate each surviving frame_ids[i] from its source snapshot or base strip snapshot */
   for(int i = 0; i < fn; i++)
@@ -3551,13 +4548,17 @@ static void _split_apply_boxes(dt_iop_module_t *self, const gboolean exit_ui)
       _upsert_image_history_op(tid, "crop", 3, &cp, (int)sizeof(cp), 1);
     }
 
-    if(!from_existing && g->split_auto_grade && has_base_neg && lin_buf && self->dev->cropping_ext.negadoctor_auto_box)
+    const uint32_t auto_flags =
+      (g->split_auto_dmax    ? DT_SPLIT_AUTO_DMAX    : 0)
+      | (g->split_auto_wb_high ? DT_SPLIT_AUTO_WB_HIGH : 0)
+      | (g->split_auto_offset  ? DT_SPLIT_AUTO_OFFSET  : 0);
+    if(!from_existing && auto_flags != DT_SPLIT_AUTO_NONE && has_base_neg && lin_buf && self->dev->cropping_ext.negadoctor_auto_box)
     {
       unsigned char neg_copy[256];
       memcpy(neg_copy, neg_base_blob, (size_t)neg_size);
       if(self->dev->cropping_ext.negadoctor_auto_box(&self->dev->image_storage, lin_buf, lin_w, lin_h,
                                                      b->x, b->y, b->x + b->w, b->y + b->h,
-                                                     neg_copy, neg_size))
+                                                     neg_copy, neg_size, auto_flags))
       {
         _upsert_image_history_op(tid, "negadoctor", neg_ver, neg_copy, neg_size, 1);
       }
@@ -3592,6 +4593,89 @@ static void _split_apply_boxes(dt_iop_module_t *self, const gboolean exit_ui)
   }
   free(lin_buf);
 
+  /* Configure pool[0] as uncropped whole-strip overview master */
+  if(dt_is_valid_imgid(overview_id))
+  {
+    if(overview_id != curr_id)
+    {
+      dt_database_start_transaction(darktable.db);
+      DT_DEBUG_SQLITE3_PREPARE_V2(db, "DELETE FROM main.history WHERE imgid = ?1", -1, &stmt, NULL);
+      DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, overview_id);
+      sqlite3_step(stmt); sqlite3_finalize(stmt);
+
+      DT_DEBUG_SQLITE3_PREPARE_V2(db, "DELETE FROM main.masks_history WHERE imgid = ?1", -1, &stmt, NULL);
+      DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, overview_id);
+      sqlite3_step(stmt); sqlite3_finalize(stmt);
+
+      DT_DEBUG_SQLITE3_PREPARE_V2(db,
+        "INSERT INTO main.history (imgid, num, module, operation, op_params, enabled, "
+        "blendop_params, blendop_version, multi_priority, multi_name, multi_name_hand_edited) "
+        "SELECT ?1, num, module, operation, op_params, enabled, "
+        "blendop_params, blendop_version, multi_priority, multi_name, multi_name_hand_edited "
+        "FROM temp.dt_split_hist_bak WHERE imgid = ?2", -1, &stmt, NULL);
+      DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, overview_id);
+      DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, curr_id);
+      sqlite3_step(stmt); sqlite3_finalize(stmt);
+
+      DT_DEBUG_SQLITE3_PREPARE_V2(db,
+        "INSERT INTO main.masks_history (imgid, num, formid, form, name, version, points, points_count, source) "
+        "SELECT ?1, num, formid, form, name, version, points, points_count, source "
+        "FROM temp.dt_split_masks_bak WHERE imgid = ?2", -1, &stmt, NULL);
+      DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, overview_id);
+      DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, curr_id);
+      sqlite3_step(stmt); sqlite3_finalize(stmt);
+
+      DT_DEBUG_SQLITE3_PREPARE_V2(db, "DELETE FROM main.module_order WHERE imgid = ?1", -1, &stmt, NULL);
+      DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, overview_id);
+      sqlite3_step(stmt); sqlite3_finalize(stmt);
+
+      DT_DEBUG_SQLITE3_PREPARE_V2(db,
+        "INSERT INTO main.module_order (imgid, version, iop_list) "
+        "SELECT ?1, version, iop_list FROM temp.dt_split_modord_bak WHERE imgid = ?2", -1, &stmt, NULL);
+      DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, overview_id);
+      DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, curr_id);
+      sqlite3_step(stmt); sqlite3_finalize(stmt);
+
+      DT_DEBUG_SQLITE3_PREPARE_V2(db,
+        "UPDATE main.images SET "
+        "history_end = IFNULL((SELECT history_end FROM temp.dt_split_img_bak WHERE id = ?2), history_end), "
+        "flags = IFNULL((SELECT flags | 512 | 2048 FROM temp.dt_split_img_bak WHERE id = ?2), flags | 512 | 2048), "
+        "aspect_ratio = 0.0 "
+        "WHERE id = ?1", -1, &stmt, NULL);
+      DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, overview_id);
+      DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, curr_id);
+      sqlite3_step(stmt); sqlite3_finalize(stmt);
+      dt_database_release_transaction(darktable.db);
+    }
+
+    _upsert_image_history_op(overview_id, "flip", 2, &base_orient, (int)sizeof(base_orient), 1);
+    const dt_iop_crop_params_t uncrop = { 0.0f, 0.0f, 1.0f, 1.0f, 0, 0 };
+    _upsert_image_history_op(overview_id, "crop", 3, &uncrop, (int)sizeof(uncrop), 0);
+
+    DT_DEBUG_SQLITE3_PREPARE_V2
+      (db,
+       "UPDATE main.images SET aspect_ratio = 0.0, flags = flags | 512 | 2048 WHERE id = ?1",
+       -1, &stmt, NULL);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, overview_id);
+    sqlite3_step(stmt); sqlite3_finalize(stmt);
+
+    dt_image_t *ov_img = dt_image_cache_get(overview_id, 'w');
+    if(ov_img)
+    {
+      ov_img->aspect_ratio = 0.0f;
+      ov_img->flags |= DT_IMAGE_AUTO_PRESETS_APPLIED | DT_IMAGE_NO_LEGACY_PRESETS;
+      dt_image_cache_write_release(ov_img, DT_IMAGE_CACHE_RELAXED);
+    }
+
+    dt_metadata_set(overview_id, "Xmp.darktable.version_name", _("strip overview"), FALSE);
+    dt_history_hash_write_from_history(overview_id, DT_HISTORY_HASH_CURRENT);
+    dt_dev_pixelpipe_screen_cache_clear(overview_id);
+    dt_mipmap_cache_remove(overview_id);
+    dt_image_update_final_size(overview_id);
+    dt_image_cache_unset_change_timestamp(overview_id);
+    dt_image_synch_xmp(overview_id);
+  }
+
   DT_DEBUG_SQLITE3_EXEC(db, "DROP TABLE IF EXISTS temp.dt_split_hist_bak", NULL, NULL, NULL);
   DT_DEBUG_SQLITE3_EXEC(db, "DROP TABLE IF EXISTS temp.dt_split_masks_bak", NULL, NULL, NULL);
   DT_DEBUG_SQLITE3_EXEC(db, "DROP TABLE IF EXISTS temp.dt_split_modord_bak", NULL, NULL, NULL);
@@ -3599,29 +4683,27 @@ static void _split_apply_boxes(dt_iop_module_t *self, const gboolean exit_ui)
   DT_DEBUG_SQLITE3_EXEC(db, "DROP TABLE IF EXISTS temp.dt_split_img_bak", NULL, NULL, NULL);
 
   /* Remove any surplus virtual copies (and their stale .xmp/.dtdata) when user deleted boxes */
-  for(int p = 0; p < M; p++)
+  for(int p = 1; p < M; p++)
   {
     if(!keep[p] && pool[p] != curr_id)
       _split_delete_copy_with_sidecars(pool[p]);
   }
 
-  /* Update grouping cleanly */
-  if(fn > 1)
+  /* Update grouping cleanly with overview_id (version 0) as group representative */
+  if(fn >= 1)
   {
+    dt_grouping_add_to_group(group_id, overview_id);
     for(int i = 0; i < fn; i++)
       dt_grouping_add_to_group(group_id, frame_ids[i]);
+    dt_grouping_change_representative(group_id);
     if(darktable.gui)
     {
       darktable.gui->grouping = TRUE;
       dt_conf_set_bool("ui_last/grouping", TRUE);
-      darktable.gui->expanded_group_id = group_id;
+      if(old_group_id != group_id)
+        dt_grouping_set_group_expanded(old_group_id, FALSE);
+      dt_grouping_set_group_expanded(group_id, TRUE);
     }
-  }
-  else if(fn == 1)
-  {
-    dt_grouping_remove_from_group(frame_ids[0]);
-    if(darktable.gui && darktable.gui->expanded_group_id == old_group_id)
-      darktable.gui->expanded_group_id = NO_IMGID;
   }
 
   /* 4. Leave split mode without overwriting curr_id's new crop, reload active Darkroom frame */
@@ -3683,6 +4765,11 @@ static void _split_apply_boxes(dt_iop_module_t *self, const gboolean exit_ui)
   DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_DEVELOP_MIPMAP_UPDATED, curr_id);
   dt_control_queue_redraw();
   g->split_applying = FALSE;
+
+  if(exit_ui && curr_id == overview_id && fn > 0 && dt_is_valid_imgid(frame_ids[0]))
+  {
+    DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_VIEWMANAGER_THUMBTABLE_ACTIVATE, frame_ids[0]);
+  }
   if(exit_ui)
     dt_toast_log(_("split into %d frames (sequence grouped in filmstrip & lighttable)"), fn);
   else
@@ -3702,15 +4789,30 @@ static void _crop_notebook_switched(GtkNotebook *nb, GtkWidget *page, guint page
   g->split_mode = (page_num == 1);
   if(g->split_mode)
   {
+    if(!self->enabled && self->off)
+    {
+      const gboolean prev_sup = g->split_suppress_commit;
+      const gboolean prev_app = g->split_applying;
+      g->split_suppress_commit = TRUE;
+      g->split_applying = TRUE;
+      gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(self->off), TRUE);
+      g->split_applying = prev_app;
+      g->split_suppress_commit = prev_sup;
+    }
+    g->split_mode = TRUE;
     dt_iop_request_focus(self);
     if(g->split_count == 0)
       _split_reload_from_group(self);
+    if(self->dev)
+    {
+      DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_DEVELOP_PREVIEW_PIPE_FINISHED, _event_preview_updated_callback);
+      if(!was_split)
+        dt_dev_invalidate_all(self->dev);
+    }
     if(!g->split_format_user_set && self->dev
        && g->split_detected_imgid != self->dev->image_storage.id)
       _split_analyze_strip(self, FALSE, TRUE);
     _split_update_status(self);
-    if(!was_split && self->dev)
-      dt_dev_invalidate_all(self->dev);
   }
   else if(was_split && g->split_loaded_from_sequence && g->split_seq_modified && g->split_count >= 1)
   {
@@ -3737,6 +4839,8 @@ void gui_init(dt_iop_module_t *self)
   g->split_hover_idx = -1;
   g->split_hover_grab = GRAB_NONE;
   g->split_detected_imgid = NO_IMGID;
+  g->preview_imgid = NO_IMGID;
+  g->preview_inverted_upstream = FALSE;
 
   dt_iop_crop_aspect_t aspects[] = {
     { _("freehand"), 0, 0 },
@@ -4083,21 +5187,41 @@ void gui_init(dt_iop_module_t *self)
   g_signal_connect(G_OBJECT(g->split_link_chk), "toggled", G_CALLBACK(_split_link_toggled), self);
   dt_gui_box_add(tab1_box, g->split_link_chk);
 
-  g->split_auto_grade = TRUE;
-  g->split_autograde_chk = gtk_check_button_new_with_label(_("auto fine-tune Dmax & highlight/shadow WB per frame"));
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->split_autograde_chk), TRUE);
-  gtk_widget_set_tooltip_text(g->split_autograde_chk,
-                              _("independently fine-tune Dmax, highlight white balance and shadow color offset\n"
-                                "inside an 8% safe inner margin of each frame box while keeping Dmin unchanged"));
-  g_signal_connect(G_OBJECT(g->split_autograde_chk), "toggled", G_CALLBACK(_split_autograde_toggled), self);
-  dt_gui_box_add(tab1_box, g->split_autograde_chk);
+  g->split_auto_dmax = dt_conf_key_exists("plugins/darkroom/crop/split_auto_dmax")
+    ? dt_conf_get_bool("plugins/darkroom/crop/split_auto_dmax") : TRUE;
+  g->split_auto_wb_high = dt_conf_key_exists("plugins/darkroom/crop/split_auto_wb_high")
+    ? dt_conf_get_bool("plugins/darkroom/crop/split_auto_wb_high") : TRUE;
+  g->split_auto_offset = dt_conf_key_exists("plugins/darkroom/crop/split_auto_offset")
+    ? dt_conf_get_bool("plugins/darkroom/crop/split_auto_offset") : TRUE;
 
-  g->split_status_lbl = gtk_label_new("");
-  gtk_label_set_xalign(GTK_LABEL(g->split_status_lbl), 0.0f);
-  gtk_label_set_line_wrap(GTK_LABEL(g->split_status_lbl), TRUE);
-  gtk_widget_set_margin_top(g->split_status_lbl, DT_PIXEL_APPLY_DPI(4));
-  gtk_widget_set_margin_bottom(g->split_status_lbl, DT_PIXEL_APPLY_DPI(4));
-  dt_gui_box_add(tab1_box, g->split_status_lbl);
+  GtkWidget *auto_row = dt_gui_hbox();
+  gtk_box_set_spacing(GTK_BOX(auto_row), DT_PIXEL_APPLY_DPI(6));
+  GtkWidget *auto_lbl = gtk_label_new(_("auto fine-tune:"));
+  gtk_label_set_xalign(GTK_LABEL(auto_lbl), 0.0f);
+  gtk_box_pack_start(GTK_BOX(auto_row), auto_lbl, FALSE, FALSE, 0);
+
+  g->split_auto_dmax_chk = gtk_check_button_new_with_label(_("Dmax"));
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->split_auto_dmax_chk), g->split_auto_dmax);
+  gtk_widget_set_tooltip_text(g->split_auto_dmax_chk,
+                              _("auto fine-tune Dmax inside an 8% safe inner margin of each frame box"));
+  g_signal_connect(G_OBJECT(g->split_auto_dmax_chk), "toggled", G_CALLBACK(_split_auto_dmax_toggled), self);
+  gtk_box_pack_start(GTK_BOX(auto_row), g->split_auto_dmax_chk, FALSE, FALSE, 0);
+
+  g->split_auto_wb_high_chk = gtk_check_button_new_with_label(C_("split_auto", "highlights"));
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->split_auto_wb_high_chk), g->split_auto_wb_high);
+  gtk_widget_set_tooltip_text(g->split_auto_wb_high_chk,
+                              _("auto fine-tune highlight white balance inside an 8% safe inner margin of each frame box"));
+  g_signal_connect(G_OBJECT(g->split_auto_wb_high_chk), "toggled", G_CALLBACK(_split_auto_wb_high_toggled), self);
+  gtk_box_pack_start(GTK_BOX(auto_row), g->split_auto_wb_high_chk, FALSE, FALSE, 0);
+
+  g->split_auto_offset_chk = gtk_check_button_new_with_label(_("shadow offset"));
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->split_auto_offset_chk), g->split_auto_offset);
+  gtk_widget_set_tooltip_text(g->split_auto_offset_chk,
+                              _("auto fine-tune shadow color offset inside an 8% safe inner margin of each frame box"));
+  g_signal_connect(G_OBJECT(g->split_auto_offset_chk), "toggled", G_CALLBACK(_split_auto_offset_toggled), self);
+  gtk_box_pack_start(GTK_BOX(auto_row), g->split_auto_offset_chk, FALSE, FALSE, 0);
+
+  dt_gui_box_add(tab1_box, auto_row);
 
   g->split_exec_btn = dt_iop_button_new(self, N_("split into frame sequence"),
                                         G_CALLBACK(_split_execute_clicked), FALSE, 0, 0,
@@ -4114,7 +5238,9 @@ void gui_init(dt_iop_module_t *self)
   gtk_widget_set_can_focus(btn_del, FALSE);
   gtk_widget_set_can_focus(btn_clr, FALSE);
   gtk_widget_set_can_focus(g->split_link_chk, FALSE);
-  gtk_widget_set_can_focus(g->split_autograde_chk, FALSE);
+  gtk_widget_set_can_focus(g->split_auto_dmax_chk, FALSE);
+  gtk_widget_set_can_focus(g->split_auto_wb_high_chk, FALSE);
+  gtk_widget_set_can_focus(g->split_auto_offset_chk, FALSE);
   gtk_widget_set_can_focus(g->split_exec_btn, FALSE);
 
   /* Connect switch-page signal and expose dt_ui_notebook as self->widget */
@@ -4218,17 +5344,20 @@ void gui_post_expose(dt_iop_module_t *self,
     /* cr is already scaled by zoom_scale (preview-pipe to screen pixels) in darkroom.c */
     const float render_scale = fmaxf(zoom_scale, 1e-4f);
 
-    /* Dim outer strip & highlight all boxed frames via even-odd fill */
+    /* Dim outer strip & highlight all boxed frames via even-odd fill only when boxes exist */
     cairo_save(cr);
-    cairo_set_source_rgba(cr, 0.12, 0.12, 0.12, 0.62);
-    cairo_set_fill_rule(cr, CAIRO_FILL_RULE_EVEN_ODD);
-    cairo_rectangle(cr, 0.0, 0.0, wd, ht);
-    for(int i = 0; i < g->split_count; i++)
+    if(g->split_count > 0)
     {
-      const dt_crop_split_box_t *b = &g->split_boxes[i];
-      cairo_rectangle(cr, b->x * wd, b->y * ht, b->w * wd, b->h * ht);
+      cairo_set_source_rgba(cr, 0.12, 0.12, 0.12, 0.62);
+      cairo_set_fill_rule(cr, CAIRO_FILL_RULE_EVEN_ODD);
+      cairo_rectangle(cr, 0.0, 0.0, wd, ht);
+      for(int i = 0; i < g->split_count; i++)
+      {
+        const dt_crop_split_box_t *b = &g->split_boxes[i];
+        cairo_rectangle(cr, b->x * wd, b->y * ht, b->w * wd, b->h * ht);
+      }
+      cairo_fill(cr);
     }
-    cairo_fill(cr);
 
     const double lw = DT_PIXEL_APPLY_DPI(1.5) / render_scale;
     for(int i = 0; i < g->split_count; i++)

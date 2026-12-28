@@ -111,6 +111,16 @@ typedef struct dt_thumbtable_t
   // darkroom selection from filmstrip (support for single & double click)
   guint sel_single_cb;
   dt_imgid_t to_selid;
+
+  // filemanager sequence-aware row-break layout cache
+  int *fm_row_of_idx;
+  int *fm_col_of_idx;
+  int *fm_first_idx_of_row;
+  int *fm_last_idx_of_row;
+  int fm_count;
+  int fm_total_rows;
+  int fm_cached_npr;
+  gboolean fm_layout_dirty;
 } dt_thumbtable_t;
 
 dt_thumbtable_t *dt_thumbtable_new();

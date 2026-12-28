@@ -44823,3 +44823,37 @@ msgstr[0] "正在将 %d 张图像移至废纸篓"
 msgid "do you really want to move %d image to Trash?"
 msgid_plural "do you really want to move %d images to Trash?"
 msgstr[0] "确定要将 %d 张图像从磁盘移至废纸篓吗？"
+
+msgid "auto fine-tune:"
+msgstr "自动微调："
+
+msgid "Dmax"
+msgstr "Dmax"
+
+msgctxt "split_auto"
+msgid "highlights"
+msgstr "高光"
+
+msgid "shadow offset"
+msgstr "阴影偏移"
+
+msgid "auto fine-tune Dmax inside an 8% safe inner margin of each frame box"
+msgstr "在每格选框内缩 8% 的安全区域内自动微调 Dmax"
+
+msgid "auto fine-tune highlight white balance inside an 8% safe inner margin of each frame box"
+msgstr "在每格选框内缩 8% 的安全区域内自动微调高光区白平衡"
+
+msgid "auto fine-tune shadow color offset inside an 8% safe inner margin of each frame box"
+msgstr "在每格选框内缩 8% 的安全区域内自动微调阴影色偏"
+
+msgid "strip overview"
+msgstr "整条总览"
+
+msgid "strip · %d fr"
+msgstr "整条 · %d格"
+
+msgid "film strip sequence (%d frames)"
+msgstr "整条底片序列（共 %d 格）"
+
+msgid "restored split sequence (%d frames)"
+msgstr "已恢复分割序列（共 %d 格）"

@@ -90,8 +90,8 @@ uint32_t container(dt_lib_module_t *self)
 static void _group_helper_function(void)
 {
   dt_imgid_t new_group_id = darktable.gui->grouping
-  ? darktable.gui->expanded_group_id 
-  : NO_IMGID;
+    ? dt_grouping_get_single_expanded_group()
+    : NO_IMGID;
 
   GList *imgs = NULL;
   sqlite3_stmt *stmt;
@@ -109,9 +109,7 @@ static void _group_helper_function(void)
   imgs = g_list_reverse(imgs); // list was built in reverse order, so un-reverse it
   sqlite3_finalize(stmt);
   if(darktable.gui->grouping)
-    darktable.gui->expanded_group_id = new_group_id;
-  else
-    darktable.gui->expanded_group_id = NO_IMGID;
+    dt_grouping_set_group_expanded(new_group_id, TRUE);
   dt_collection_update_query(darktable.collection,
                              DT_COLLECTION_CHANGE_RELOAD,
                              DT_COLLECTION_PROP_UNDEF,
@@ -130,18 +128,21 @@ static void _ungroup_helper_function(void)
   while(sqlite3_step(stmt) == SQLITE_ROW)
   {
     const int id = sqlite3_column_int(stmt, 0);
+    const dt_image_t *img = dt_image_cache_get(id, 'r');
+    const dt_imgid_t old_gid = img ? img->group_id : NO_IMGID;
+    dt_image_cache_read_release(img);
     const int new_group_id = dt_grouping_remove_from_group(id);
     if(dt_is_valid_imgid(new_group_id))
     {
       // new_!dt_is_valid_imgid(group_id) if image to be ungrouped was
       // a single image and no change to any group was made
+      dt_grouping_set_group_expanded(old_gid, FALSE);
       imgs = g_list_prepend(imgs, GINT_TO_POINTER(id));
     }
   }
   sqlite3_finalize(stmt);
   if(imgs != NULL)
   {
-    darktable.gui->expanded_group_id = NO_IMGID;
     dt_collection_update_query(darktable.collection,
                                DT_COLLECTION_CHANGE_RELOAD,
                                DT_COLLECTION_PROP_UNDEF,

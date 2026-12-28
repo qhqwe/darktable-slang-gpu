@@ -97,6 +97,10 @@ typedef struct
   gboolean has_localcopy;
   int groupid;
   int group_count;
+  gboolean is_strip_group;
+  gboolean is_strip_overview;
+  int strip_frame_count;
+  int strip_frame_index;
 
   // all widget components
   GtkWidget *w_main;               // GtkOverlay -- contains all others widgets

@@ -24,6 +24,7 @@
 #include "common/colorspaces.h"
 #include "common/darktable.h"
 #include "common/debug.h"
+#include "common/grouping.h"
 #include "common/image_cache.h"
 #include "common/presets.h"
 #include "common/styles.h"
@@ -208,17 +209,15 @@ uint32_t container(dt_lib_module_t *self)
   return DT_UI_CONTAINER_PANEL_RIGHT_CENTER;
 }
 
-static GList *_export_expand_collapsed_groups(GList *images)
+static GList *_export_prepare_images(GList *images, const gboolean expand_collapsed)
 {
-  if(!images || !darktable.gui || !darktable.gui->grouping)
-    return images;
-
-  const gchar *col_q = dt_collection_get_query_no_group(darktable.collection);
-  if(!col_q || !col_q[0])
-    return images;
+  if(!images) return images;
 
   GList *out = NULL;
   GHashTable *seen = g_hash_table_new(g_direct_hash, g_direct_equal);
+  const gchar *col_q = (expand_collapsed && darktable.gui)
+    ? dt_collection_get_query_no_group(darktable.collection)
+    : NULL;
 
   for(GList *l = images; l; l = g_list_next(l))
   {
@@ -231,19 +230,34 @@ static GList *_export_expand_collapsed_groups(GList *images)
       dt_image_cache_read_release(img);
     }
 
-    if(dt_is_valid_imgid(group_id) && darktable.gui->expanded_group_id != group_id)
+    dt_imgid_t ov_id = NO_IMGID;
+    const gboolean is_strip = dt_is_valid_imgid(group_id)
+      && dt_grouping_get_strip_info(group_id, &ov_id, NULL);
+    const gboolean expand_collapsed_grp =
+      (col_q && col_q[0] && dt_is_valid_imgid(group_id) && !dt_grouping_is_group_expanded(group_id));
+    const gboolean expand_strip_ov = (is_strip && imgid == ov_id);
+
+    if(expand_collapsed_grp || expand_strip_ov)
     {
       sqlite3_stmt *stmt = NULL;
-      gchar *q = g_strdup_printf(
-        "SELECT i.id FROM main.images AS i "
-        "WHERE i.group_id = %d AND i.id IN (%s) "
-        "ORDER BY i.version ASC, i.id ASC",
-        group_id, col_q);
+      gchar *q = (col_q && col_q[0])
+        ? g_strdup_printf(
+            "SELECT i.id FROM main.images AS i "
+            "WHERE i.group_id = %d AND i.id IN (%s) "
+            "ORDER BY i.version ASC, i.id ASC",
+            group_id, col_q)
+        : g_strdup_printf(
+            "SELECT i.id FROM main.images AS i "
+            "WHERE i.group_id = %d "
+            "ORDER BY i.version ASC, i.id ASC",
+            group_id);
       DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), q, -1, &stmt, NULL);
       gboolean added = FALSE;
       while(stmt && sqlite3_step(stmt) == SQLITE_ROW)
       {
         const dt_imgid_t mid = sqlite3_column_int(stmt, 0);
+        if(is_strip && mid == ov_id)
+          continue;
         if(!g_hash_table_contains(seen, GINT_TO_POINTER(mid)))
         {
           g_hash_table_add(seen, GINT_TO_POINTER(mid));
@@ -265,7 +279,19 @@ static GList *_export_expand_collapsed_groups(GList *images)
 
   g_hash_table_destroy(seen);
   g_list_free(images);
-  return g_list_reverse(out);
+  out = g_list_reverse(out);
+
+  /* Never export strip-overview masters (整条总览) */
+  GList *filtered = NULL;
+  for(GList *l = out; l; l = g_list_next(l))
+  {
+    const dt_imgid_t mid = GPOINTER_TO_INT(l->data);
+    if(dt_grouping_is_strip_overview(mid))
+      continue;
+    filtered = g_list_prepend(filtered, GINT_TO_POINTER(mid));
+  }
+  g_list_free(out);
+  return g_list_reverse(filtered);
 }
 
 void gui_update(dt_lib_module_t *self)
@@ -537,8 +563,7 @@ static void _export_with_current_settings(dt_lib_module_t *self)
 
   const gboolean only_visible = (dt_view_get_current() != DT_VIEW_LIGHTTABLE);
   GList *list = dt_act_on_get_images(only_visible, TRUE, TRUE);
-  if(!only_visible)
-    list = _export_expand_collapsed_groups(list);
+  list = _export_prepare_images(list, !only_visible);
   dt_control_export(list, max_width, max_height, format_index, storage_index,
                     high_quality, upscale, scaledimension,
                     is_scaling, scale_factor,

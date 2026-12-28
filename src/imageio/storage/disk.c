@@ -20,6 +20,7 @@
 #include "common/darktable.h"
 #include "common/datetime.h"
 #include "common/exif.h"
+#include "common/grouping.h"
 #include "common/image.h"
 #include "common/image_cache.h"
 #include "common/metadata.h"
@@ -481,6 +482,40 @@ int store(dt_imageio_module_storage_t *self,
       if(!dt_util_strcase_ends_with_extension(filename, ext))
         snprintf(c, filename_free_space, ".%s", ext);
 
+      int strip_frame_idx = 0;
+      if(!strstr(d->filename, "$(VERSION"))
+      {
+        const dt_image_t *img_info = dt_image_cache_get(imgid, 'r');
+        const dt_imgid_t gid = img_info ? img_info->group_id : NO_IMGID;
+        if(img_info)
+          dt_image_cache_read_release(img_info);
+        dt_imgid_t ov_id = NO_IMGID;
+        if(dt_is_valid_imgid(gid) && dt_grouping_get_strip_info(gid, &ov_id, NULL) && imgid != ov_id)
+        {
+          sqlite3_stmt *stmt = NULL;
+          DT_DEBUG_SQLITE3_PREPARE_V2
+            (dt_database_get(darktable.db),
+             "SELECT id FROM main.images WHERE group_id = ?1 ORDER BY version ASC, id ASC",
+             -1, &stmt, NULL);
+          DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, gid);
+          int idx = 0;
+          while(stmt && sqlite3_step(stmt) == SQLITE_ROW)
+          {
+            const dt_imgid_t mid = sqlite3_column_int(stmt, 0);
+            if(mid == ov_id) continue;
+            idx++;
+            if(mid == imgid)
+            {
+              strip_frame_idx = idx;
+              break;
+            }
+          }
+          if(stmt) sqlite3_finalize(stmt);
+        }
+      }
+      if(strip_frame_idx > 0)
+        snprintf(c, filename_free_space, "_crop_%.2d.%s", strip_frame_idx, ext);
+
       // conflict handling option: unique filename is generated if the
       // file already exists
       if(d->onsave_action == DT_EXPORT_ONCONFLICT_UNIQUEFILENAME)
@@ -490,7 +525,10 @@ int store(dt_imageio_module_storage_t *self,
         // increase filename suffix until a filename is generated that is unique
         while(g_file_test(filename, G_FILE_TEST_EXISTS))
         {
-          snprintf(c, filename_free_space, "_%.2d.%s", seq, ext);
+          if(strip_frame_idx > 0)
+            snprintf(c, filename_free_space, "_crop_%.2d_%.2d.%s", strip_frame_idx, seq, ext);
+          else
+            snprintf(c, filename_free_space, "_%.2d.%s", seq, ext);
           seq++;
         }
       }

@@ -158,12 +158,32 @@ static void _image_update_group_tooltip(dt_thumbnail_t *thumb)
   if(!thumb->is_grouped)
   {
     thumb->group_count = 0;
+    thumb->is_strip_group = FALSE;
+    thumb->is_strip_overview = FALSE;
+    thumb->strip_frame_count = 0;
+    thumb->strip_frame_index = 0;
+    if(thumb->w_main) dt_gui_remove_class(thumb->w_main, "dt_thumb_strip_overview");
     gtk_widget_set_has_tooltip(thumb->w_group, FALSE);
     return;
   }
 
   gchar *tt = NULL;
   int nb = 0;
+
+  dt_imgid_t ov_id = NO_IMGID;
+  int n_frames = 0;
+  thumb->is_strip_group = dt_grouping_get_strip_info(thumb->groupid, &ov_id, &n_frames);
+  thumb->strip_frame_count = thumb->is_strip_group ? n_frames : 0;
+  thumb->is_strip_overview = (thumb->is_strip_group && thumb->imgid == ov_id);
+  thumb->strip_frame_index = 0;
+
+  if(thumb->w_main)
+  {
+    if(thumb->is_strip_overview && thumb->container != DT_THUMBNAIL_CONTAINER_PREVIEW)
+      dt_gui_add_class(thumb->w_main, "dt_thumb_strip_overview");
+    else
+      dt_gui_remove_class(thumb->w_main, "dt_thumb_strip_overview");
+  }
 
   // the group leader
   if(thumb->imgid == thumb->groupid)
@@ -182,10 +202,18 @@ static void _image_update_group_tooltip(dt_thumbnail_t *thumb)
 
   // and the other images
   GList *members = dt_grouping_get_members_info(thumb->groupid);
+  int frame_pos = 0;
   for(const GList *l = members; l; l = g_list_next(l))
   {
     nb++;
     const dt_grouping_member_t *m = l->data;
+
+    if(thumb->is_strip_group && m->id != ov_id)
+    {
+      frame_pos++;
+      if(m->id == thumb->imgid)
+        thumb->strip_frame_index = frame_pos;
+    }
 
     if(m->id != thumb->groupid)
     {
@@ -202,14 +230,22 @@ static void _image_update_group_tooltip(dt_thumbnail_t *thumb)
   g_list_free_full(members, dt_grouping_member_free);
 
   thumb->group_count = nb;
-  const gboolean is_collapsed = (darktable.gui && darktable.gui->grouping
-                                 && darktable.gui->expanded_group_id != thumb->groupid);
+  const gboolean is_collapsed = (darktable.gui && !dt_grouping_is_group_expanded(thumb->groupid));
   const char *hint = is_collapsed
     ? _("click to expand sequence")
     : _("click to collapse sequence (Alt+click to set as cover, Shift+click to select all)");
 
-  // and the number of grouped images
-  gchar *ttf = g_strdup_printf("<b>%d %s</b>\n%s\n%s", nb, _("grouped images"), hint, tt ? tt : "");
+  gchar *ttf = NULL;
+  if(thumb->is_strip_group)
+  {
+    gchar *hdr = g_strdup_printf(_("film strip sequence (%d frames)"), thumb->strip_frame_count);
+    ttf = g_strdup_printf("<b>%s</b>\n%s\n%s", hdr, hint, tt ? tt : "");
+    g_free(hdr);
+  }
+  else
+  {
+    ttf = g_strdup_printf("<b>%d %s</b>\n%s\n%s", nb, _("grouped images"), hint, tt ? tt : "");
+  }
   g_free(tt);
 
   // let's apply the tooltip
@@ -228,8 +264,7 @@ static void _thumb_paint_group_pill(cairo_t *cr,
   const dt_thumbnail_t *thumb = (const dt_thumbnail_t *)data;
   if(!thumb || w < 6 || h < 6) return;
 
-  const gboolean is_collapsed = (darktable.gui && darktable.gui->grouping
-                                 && darktable.gui->expanded_group_id != thumb->groupid);
+  const gboolean is_collapsed = (darktable.gui && !dt_grouping_is_group_expanded(thumb->groupid));
   const gboolean is_leader = (thumb->imgid == thumb->groupid);
   const gboolean hover = (flags & CPF_PRELIGHT) != 0;
   const int count = MAX(2, thumb->group_count);
@@ -271,10 +306,18 @@ static void _thumb_paint_group_pill(cairo_t *cr,
   else             cairo_set_source_rgb(cr, 1.0, 0.72, 0.24);
 
   const double tri_s = CLAMP(rh * 0.26, 3.5, 7.0);
-  if(is_collapsed || is_leader)
+  const gboolean show_strip_frame = (thumb->is_strip_group && !is_collapsed
+                                     && !thumb->is_strip_overview && !is_leader
+                                     && thumb->strip_frame_index > 0);
+  if(is_collapsed || is_leader || show_strip_frame)
   {
-    char label[32];
-    snprintf(label, sizeof(label), "%d%s", count, _("pcs"));
+    char label[48];
+    if(thumb->is_strip_group && !show_strip_frame)
+      snprintf(label, sizeof(label), _("strip · %d fr"), thumb->strip_frame_count);
+    else if(show_strip_frame)
+      snprintf(label, sizeof(label), "#%d", thumb->strip_frame_index);
+    else
+      snprintf(label, sizeof(label), "%d%s", count, _("pcs"));
 
     PangoFontDescription *desc = dt_gui_get_font();
     pango_font_description_set_weight(desc, PANGO_WEIGHT_BOLD);
@@ -1214,22 +1257,21 @@ static void _event_grouping_release_cb(GtkGestureSingle *gesture,
     else if(dt_modifier_is(state, GDK_MOD1_MASK))
     {
       /* Alt+click promotes this frame to sequence cover */
-      darktable.gui->expanded_group_id = dt_grouping_change_representative(thumb->imgid);
+      const gboolean was_exp = dt_grouping_is_group_expanded(thumb->groupid);
+      const dt_imgid_t new_gid = dt_grouping_change_representative(thumb->imgid);
+      if(was_exp) dt_grouping_set_group_expanded(new_gid, TRUE);
     }
     else
     {
-      const gboolean is_collapsed = (darktable.gui->grouping
-                                     && darktable.gui->expanded_group_id != thumb->groupid);
+      const gboolean is_collapsed = !dt_grouping_is_group_expanded(thumb->groupid);
       if(is_collapsed)
       {
-        darktable.gui->expanded_group_id = thumb->groupid;
+        dt_grouping_set_group_expanded(thumb->groupid, TRUE);
       }
       else
       {
-        /* Collapse sequence (also ensures grouping mode is active so Lighttable folds it) */
-        darktable.gui->grouping = TRUE;
-        dt_conf_set_bool("ui_last/grouping", TRUE);
-        darktable.gui->expanded_group_id = NO_IMGID;
+        /* Collapse ONLY this sequence while keeping global grouping mode state untouched */
+        dt_grouping_set_group_expanded(thumb->groupid, FALSE);
 
         /* If any member of this collapsed group is selected, expand selection to all collection members */
         const gchar *col_q = dt_collection_get_query_no_group(darktable.collection);
@@ -2043,13 +2085,20 @@ static void _thumb_resize_overlays(dt_thumbnail_t *thumb)
     gtk_widget_set_margin_start(thumb->w_tags, 0);
 
     // the sequence group pill badge: responsive to both thumbnail size and display DPI
-    const gboolean pill_wide = (thumb->imgid == thumb->groupid)
-      || (darktable.gui && darktable.gui->grouping && darktable.gui->expanded_group_id != thumb->groupid);
+    const gboolean is_collapsed = (darktable.gui && !dt_grouping_is_group_expanded(thumb->groupid));
+    const gboolean pill_wide = (thumb->imgid == thumb->groupid) || is_collapsed;
     const int inner_w = MAX(24, width - thumb->img_margin->left - thumb->img_margin->right);
     const int pill_h = CLAMP(MAX(roundf(inner_w * 0.105f), DT_PIXEL_APPLY_DPI(22)),
                              DT_PIXEL_APPLY_DPI(16),
                              MIN(DT_PIXEL_APPLY_DPI(32), MAX(16, height / 4)));
-    const int pill_w = pill_wide ? roundf(pill_h * 2.65f) : roundf(pill_h * 1.35f);
+    int pill_w = pill_wide ? roundf(pill_h * 2.65f) : roundf(pill_h * 1.35f);
+    if(thumb->is_strip_group)
+    {
+      if(pill_wide || thumb->is_strip_overview)
+        pill_w = roundf(pill_h * 4.25f);
+      else
+        pill_w = roundf(pill_h * 2.15f);
+    }
     int right_off = thumb->img_margin->right;
     if(thumb->is_altered) right_off += roundf(2.3f * r1);
     if(thumb->has_tags)   right_off += roundf(2.3f * r1);

@@ -357,6 +357,164 @@ static void _pos_get_previous(dt_thumbtable_t *table,
   }
 }
 
+static void _fm_layout_ensure(dt_thumbtable_t *table, const gboolean force)
+{
+  if(!table || table->mode != DT_THUMBTABLE_MODE_FILEMANAGER) return;
+
+  sqlite3_stmt *stmt = NULL;
+  int max_rowid = 0;
+  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+                              "SELECT IFNULL(MAX(rowid), 0) FROM memory.collected_images",
+                              -1, &stmt, NULL);
+  if(stmt && sqlite3_step(stmt) == SQLITE_ROW)
+    max_rowid = sqlite3_column_int(stmt, 0);
+  if(stmt) sqlite3_finalize(stmt);
+
+  const int npr = MAX(1, table->thumbs_per_row);
+  if(!force && !table->fm_layout_dirty && table->fm_count == max_rowid && table->fm_cached_npr == npr)
+    return;
+
+  free(table->fm_row_of_idx);
+  free(table->fm_col_of_idx);
+  free(table->fm_first_idx_of_row);
+  free(table->fm_last_idx_of_row);
+  table->fm_row_of_idx = NULL;
+  table->fm_col_of_idx = NULL;
+  table->fm_first_idx_of_row = NULL;
+  table->fm_last_idx_of_row = NULL;
+  table->fm_count = max_rowid;
+  table->fm_total_rows = 0;
+  table->fm_cached_npr = npr;
+  table->fm_layout_dirty = FALSE;
+
+  if(max_rowid <= 0) return;
+
+  dt_imgid_t *gids = calloc((size_t)max_rowid, sizeof(dt_imgid_t));
+  gboolean *valid = calloc((size_t)max_rowid, sizeof(gboolean));
+  GHashTable *grp_counts = g_hash_table_new(g_direct_hash, g_direct_equal);
+
+  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+                              "SELECT mi.rowid, IFNULL(i.group_id, mi.imgid) "
+                              "FROM memory.collected_images AS mi "
+                              "LEFT JOIN main.images AS i ON i.id = mi.imgid "
+                              "ORDER BY mi.rowid ASC",
+                              -1, &stmt, NULL);
+  while(stmt && sqlite3_step(stmt) == SQLITE_ROW)
+  {
+    const int r = sqlite3_column_int(stmt, 0);
+    const dt_imgid_t gid = sqlite3_column_int(stmt, 1);
+    if(r >= 1 && r <= max_rowid)
+    {
+      gids[r - 1] = gid;
+      valid[r - 1] = TRUE;
+      if(dt_is_valid_imgid(gid))
+      {
+        const int c = GPOINTER_TO_INT(g_hash_table_lookup(grp_counts, GINT_TO_POINTER(gid)));
+        g_hash_table_insert(grp_counts, GINT_TO_POINTER(gid), GINT_TO_POINTER(c + 1));
+      }
+    }
+  }
+  if(stmt) sqlite3_finalize(stmt);
+
+  table->fm_row_of_idx = calloc((size_t)max_rowid, sizeof(int));
+  table->fm_col_of_idx = calloc((size_t)max_rowid, sizeof(int));
+  table->fm_first_idx_of_row = malloc((size_t)max_rowid * sizeof(int));
+  table->fm_last_idx_of_row = malloc((size_t)max_rowid * sizeof(int));
+  for(int i = 0; i < max_rowid; i++)
+  {
+    table->fm_first_idx_of_row[i] = -1;
+    table->fm_last_idx_of_row[i] = -1;
+  }
+
+  int row = 0, col = 0;
+  dt_imgid_t prev_gid = NO_IMGID;
+  gboolean prev_was_exp = FALSE;
+  for(int i = 0; i < max_rowid; i++)
+  {
+    if(!valid[i])
+    {
+      table->fm_row_of_idx[i] = row;
+      table->fm_col_of_idx[i] = col;
+      continue;
+    }
+    const dt_imgid_t gid = gids[i];
+    const int gcnt = dt_is_valid_imgid(gid)
+      ? GPOINTER_TO_INT(g_hash_table_lookup(grp_counts, GINT_TO_POINTER(gid)))
+      : 1;
+    const gboolean is_exp_seq = (gcnt >= 2);
+    if(i > 0)
+    {
+      if((is_exp_seq && gid != prev_gid) || (!is_exp_seq && prev_was_exp))
+      {
+        if(col > 0)
+        {
+          row++;
+          col = 0;
+        }
+      }
+    }
+    table->fm_row_of_idx[i] = row;
+    table->fm_col_of_idx[i] = col;
+    if(table->fm_first_idx_of_row[row] < 0)
+      table->fm_first_idx_of_row[row] = i;
+    table->fm_last_idx_of_row[row] = i;
+    table->fm_total_rows = MAX(table->fm_total_rows, row + 1);
+    col++;
+    if(col >= npr)
+    {
+      col = 0;
+      row++;
+    }
+    prev_gid = gid;
+    prev_was_exp = is_exp_seq;
+  }
+
+  free(gids);
+  free(valid);
+  g_hash_table_destroy(grp_counts);
+}
+
+static inline void _fm_rowid_to_grid(const dt_thumbtable_t *table,
+                                     const int rowid,
+                                     int *out_row,
+                                     int *out_col)
+{
+  const int idx = MAX(0, rowid - 1);
+  if(table->fm_row_of_idx && idx < table->fm_count)
+  {
+    *out_row = table->fm_row_of_idx[idx];
+    *out_col = table->fm_col_of_idx[idx];
+  }
+  else
+  {
+    const int npr = MAX(1, table->thumbs_per_row);
+    *out_row = idx / npr;
+    *out_col = idx % npr;
+  }
+}
+
+static inline int _fm_row_first_rowid(const dt_thumbtable_t *table, const int row)
+{
+  if(table->fm_first_idx_of_row && table->fm_total_rows > 0)
+  {
+    const int r = CLAMP(row, 0, table->fm_total_rows - 1);
+    if(table->fm_first_idx_of_row[r] >= 0)
+      return table->fm_first_idx_of_row[r] + 1;
+  }
+  return MAX(0, row) * MAX(1, table->thumbs_per_row) + 1;
+}
+
+static inline int _fm_row_last_rowid(const dt_thumbtable_t *table, const int row)
+{
+  if(table->fm_last_idx_of_row && table->fm_total_rows > 0)
+  {
+    const int r = CLAMP(row, 0, table->fm_total_rows - 1);
+    if(table->fm_last_idx_of_row[r] >= 0)
+      return table->fm_last_idx_of_row[r] + 1;
+  }
+  return (MAX(0, row) + 1) * MAX(1, table->thumbs_per_row);
+}
+
 // compute thumb_size, thumbs_per_row and rows for the current widget size
 // return TRUE if something as changed (or forced) FALSE otherwise
 static gboolean _compute_sizes(dt_thumbtable_t *table,
@@ -379,6 +537,7 @@ static gboolean _compute_sizes(dt_thumbtable_t *table,
     const int npr = dt_view_lighttable_get_zoom(darktable.view_manager);
 
     if(force
+       || table->fm_layout_dirty
        || allocation.width != table->view_width
        || allocation.height != table->view_height
        || npr != table->thumbs_per_row)
@@ -391,7 +550,12 @@ static gboolean _compute_sizes(dt_thumbtable_t *table,
       table->rows = table->view_height / table->thumb_size + 1;
       table->center_offset =
         (table->view_width - table->thumbs_per_row * table->thumb_size) / 2;
+      _fm_layout_ensure(table, TRUE);
       ret = TRUE;
+    }
+    else
+    {
+      _fm_layout_ensure(table, FALSE);
     }
   }
   else if(table->mode == DT_THUMBTABLE_MODE_FILMSTRIP)
@@ -454,20 +618,19 @@ static gboolean _thumbtable_update_scrollbars(dt_thumbtable_t *table)
 
   table->code_scrolling = TRUE;
 
-  // get the total number of images
-  const uint32_t nbid = MAX(1, dt_collection_get_collected_count());
+  _fm_layout_ensure(table, FALSE);
 
   // so the total number of lines is :
-  const uint32_t nblines = ceilf(nbid / (float)table->thumbs_per_row);
+  const uint32_t nblines = MAX(1, (uint32_t)table->fm_total_rows);
 
   // now we have a space under last images (when the first shown line is fully shown)
   const float pagesize = table->view_height / (float)table->thumb_size;
   const float maxvalue = nblines + (pagesize - floorf(pagesize));
 
   // the number of line before
-  float lbefore = (table->offset - 1) / table->thumbs_per_row;
-  if((table->offset - 1) % table->thumbs_per_row)
-    lbefore++;
+  int off_row = 0, off_col = 0;
+  _fm_rowid_to_grid(table, table->offset, &off_row, &off_col);
+  float lbefore = (float)off_row + (off_col > 0 ? 1.0f : 0.0f);
 
   // if scrollbars are used, we can have partial row shown
   if(table->thumbs_area.y != 0)
@@ -606,11 +769,47 @@ static int _thumbs_load_needed(dt_thumbtable_t *table,
 
   // we load image at the beginning
   if(first->rowid > 1
-     && (((table->mode == DT_THUMBTABLE_MODE_FILEMANAGER
-           || table->mode == DT_THUMBTABLE_MODE_ZOOM)
-          && first->y > 0)
-         || (table->mode == DT_THUMBTABLE_MODE_FILMSTRIP
-             && first->x > 0)))
+     && table->mode == DT_THUMBTABLE_MODE_FILEMANAGER
+     && first->y > 0)
+  {
+    _fm_layout_ensure(table, FALSE);
+    int first_row = 0, first_col = 0;
+    _fm_rowid_to_grid(table, first->rowid, &first_row, &first_col);
+    const int y_origin = first->y - first_row * table->thumb_size;
+    const int top_rows = first->y / table->thumb_size + (first->y % table->thumb_size != 0);
+    const int min_rowid = _fm_row_first_rowid(table, MAX(0, first_row - top_rows));
+    // clang-format off
+    gchar *query = g_strdup_printf(
+       "SELECT mi.rowid, mi.imgid, si.imgid"
+       " FROM memory.collected_images AS mi"
+       " LEFT JOIN main.selected_images AS si"
+       "   ON mi.imgid = si.imgid"
+       " WHERE mi.rowid>=%d AND mi.rowid<%d"
+       " ORDER BY mi.rowid DESC",
+       min_rowid, first->rowid);
+    // clang-format on
+    DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), query, -1, &stmt, NULL);
+    while(sqlite3_step(stmt) == SQLITE_ROW)
+    {
+      const dt_imgid_t imgid = sqlite3_column_int(stmt, 1);
+      const int rowid = sqlite3_column_int(stmt, 0);
+      const gboolean selected = (imgid == sqlite3_column_int(stmt, 2));
+      int gr = 0, gc = 0;
+      _fm_rowid_to_grid(table, rowid, &gr, &gc);
+      const int posx = table->center_offset + gc * table->thumb_size;
+      const int posy = y_origin + gr * table->thumb_size;
+      if(posy < table->view_height)
+      {
+        _thumb_move_or_create(table, th_invalid, imgid, rowid, posx, posy, TRUE, selected);
+        changed++;
+      }
+    }
+    g_free(query);
+    sqlite3_finalize(stmt);
+  }
+  else if(first->rowid > 1
+          && ((table->mode == DT_THUMBTABLE_MODE_ZOOM && first->y > 0)
+              || (table->mode == DT_THUMBTABLE_MODE_FILMSTRIP && first->x > 0)))
   {
     int space = first->y;
     if(table->mode == DT_THUMBTABLE_MODE_FILMSTRIP)
@@ -655,15 +854,50 @@ static int _thumbs_load_needed(dt_thumbtable_t *table,
   }
 
   // we load images at the end
-  // if there's space under the last image, we have rows to load
-  // if the last line is not full, we have already reached the end of the collection
-  if((table->mode == DT_THUMBTABLE_MODE_FILEMANAGER
-      && last_y + table->thumb_size < table->view_height
-      && last_x >= table->thumb_size * (table->thumbs_per_row - 1))
-     || (table->mode == DT_THUMBTABLE_MODE_FILMSTRIP
-         && last_x + table->thumb_size < table->view_width)
-     || (table->mode == DT_THUMBTABLE_MODE_ZOOM
-         && last_y + table->thumb_size < table->view_height))
+  if(table->mode == DT_THUMBTABLE_MODE_FILEMANAGER
+     && last_y + table->thumb_size < table->view_height
+     && last_rowid < table->fm_count)
+  {
+    _fm_layout_ensure(table, FALSE);
+    int last_row = 0, last_col = 0;
+    _fm_rowid_to_grid(table, last_rowid, &last_row, &last_col);
+    const int y_origin = last_y - last_row * table->thumb_size;
+    const int space = table->view_height - (last_y + table->thumb_size);
+    const int bot_rows = space / table->thumb_size + (space % table->thumb_size != 0);
+    const int max_rowid = _fm_row_last_rowid(table, MIN(MAX(0, table->fm_total_rows - 1), last_row + bot_rows));
+    // clang-format off
+    gchar *query = g_strdup_printf(
+       "SELECT mi.rowid, mi.imgid, si.imgid"
+       " FROM memory.collected_images AS mi"
+       " LEFT JOIN main.selected_images AS si"
+       "   ON mi.imgid = si.imgid"
+       " WHERE mi.rowid>%d AND mi.rowid<=%d"
+       " ORDER BY mi.rowid ASC",
+       last_rowid, max_rowid);
+    // clang-format on
+    DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), query, -1, &stmt, NULL);
+    while(sqlite3_step(stmt) == SQLITE_ROW)
+    {
+      const dt_imgid_t imgid = sqlite3_column_int(stmt, 1);
+      const int rowid = sqlite3_column_int(stmt, 0);
+      const gboolean selected = (imgid == sqlite3_column_int(stmt, 2));
+      int gr = 0, gc = 0;
+      _fm_rowid_to_grid(table, rowid, &gr, &gc);
+      const int posx = table->center_offset + gc * table->thumb_size;
+      const int posy = y_origin + gr * table->thumb_size;
+      if(posy + table->thumb_size > 0)
+      {
+        _thumb_move_or_create(table, th_invalid, imgid, rowid, posx, posy, FALSE, selected);
+        changed++;
+      }
+    }
+    g_free(query);
+    sqlite3_finalize(stmt);
+  }
+  else if((table->mode == DT_THUMBTABLE_MODE_FILMSTRIP
+           && last_x + table->thumb_size < table->view_width)
+          || (table->mode == DT_THUMBTABLE_MODE_ZOOM
+              && last_y + table->thumb_size < table->view_height))
   {
     int space = table->view_height - (last_y + table->thumb_size);
     if(table->mode == DT_THUMBTABLE_MODE_FILMSTRIP)
@@ -730,16 +964,17 @@ static gboolean _move(dt_thumbtable_t *table,
       posx = 0; // to be sure, we don't want horizontal move
       if(posy == 0) return FALSE;
 
+      _fm_layout_ensure(table, FALSE);
       dt_thumbnail_t *first = table->list->data;
+      int f_row = 0, f_col = 0;
+      _fm_rowid_to_grid(table, first->rowid, &f_row, &f_col);
       // clamp the movement to ensure we don't go before the first image or after last one
-      const int max_up = ((first->rowid-1) / table->thumbs_per_row) * table->thumb_size - table->thumbs_area.y;
+      const int max_up = f_row * table->thumb_size - table->thumbs_area.y;
       posy = MIN(posy, max_up);
 
       // nb of line of the full collection
-      const uint32_t nblines =
-        ceilf(MAX(1,
-                  dt_collection_get_collected_count()) / (float)table->thumbs_per_row);
-      // max first line on screen to ensure we don't go to far
+      const uint32_t nblines = MAX(1, (uint32_t)table->fm_total_rows);
+      // max first line on screen to ensure we don't go too far
       const int max_line = nblines - table->view_height / table->thumb_size;
       // limit of the movement
       const int max_down = MAX(0, max_line * table->thumb_size - max_up);
@@ -823,11 +1058,21 @@ static gboolean _move(dt_thumbtable_t *table,
   // we update the offset
   if(table->mode == DT_THUMBTABLE_MODE_FILEMANAGER)
   {
-    // we need to take account of the previous area move if needed
-    table->offset =
-      MAX(1,
-          table->offset - (ceilf((posy + old_areay) / (float)table->thumb_size) * table->thumbs_per_row));
+    const dt_thumbnail_t *nfirst = table->list ? table->list->data : NULL;
+    if(nfirst)
+    {
+      int r = 0, c = 0;
+      _fm_rowid_to_grid(table, nfirst->rowid, &r, &c);
+      table->offset = MAX(1, _fm_row_first_rowid(table, r));
+    }
+    else
+    {
+      table->offset =
+        MAX(1,
+            table->offset - (ceilf((posy + old_areay) / (float)table->thumb_size) * table->thumbs_per_row));
+    }
     table->offset_imgid = _thumb_get_imgid(table->offset);
+    (void)old_areay;
   }
   else if(table->mode == DT_THUMBTABLE_MODE_FILMSTRIP)
   {
@@ -1043,10 +1288,10 @@ static void _filemanager_zoom(dt_thumbtable_t *table,
   }
 
   // how many images will be displayed before the current position ?
-  const int new_size = table->view_width / newzoom;
-  const int new_pos = y / new_size * newzoom + x / new_size;
+  const int new_size = MAX(1, table->view_width / MAX(1, newzoom));
+  const int new_pos = (y / new_size) * newzoom + (x / new_size);
 
-  dt_thumbtable_set_offset(table, thumb->rowid - new_pos, FALSE);
+  dt_thumbtable_set_offset(table, MAX(1, thumb->rowid - new_pos), FALSE);
 
   dt_view_lighttable_set_zoom(darktable.view_manager, newzoom);
   gtk_widget_queue_draw(table->widget);
@@ -1668,17 +1913,14 @@ static void _ctx_toggle_sequence(GSimpleAction *action, GVariant *param, gpointe
   _thumb_ctx_t *ctx = (_thumb_ctx_t *)user_data;
   if(!ctx || !dt_is_valid_imgid(ctx->group_id)) return;
 
-  const gboolean is_collapsed = (darktable.gui->grouping
-                                 && darktable.gui->expanded_group_id != ctx->group_id);
+  const gboolean is_collapsed = !dt_grouping_is_group_expanded(ctx->group_id);
   if(is_collapsed)
   {
-    darktable.gui->expanded_group_id = ctx->group_id;
+    dt_grouping_set_group_expanded(ctx->group_id, TRUE);
   }
   else
   {
-    darktable.gui->grouping = TRUE;
-    dt_conf_set_bool("ui_last/grouping", TRUE);
-    darktable.gui->expanded_group_id = NO_IMGID;
+    dt_grouping_set_group_expanded(ctx->group_id, FALSE);
 
     const gchar *col_q = dt_collection_get_query_no_group(darktable.collection);
     if(col_q && col_q[0])
@@ -1718,9 +1960,24 @@ static void _ctx_group(GSimpleAction *action, GVariant *param, gpointer user_dat
   _thumb_ctx_t *ctx = (_thumb_ctx_t *)user_data;
   if(!ctx || !ctx->all_imgs) return;
 
-  dt_imgid_t new_group_id = darktable.gui->grouping
-    ? darktable.gui->expanded_group_id
-    : NO_IMGID;
+  dt_imgid_t new_group_id = NO_IMGID;
+  if(darktable.gui->grouping)
+  {
+    for(const GList *l = ctx->all_imgs; l; l = g_list_next(l))
+    {
+      const dt_imgid_t id = GPOINTER_TO_INT(l->data);
+      const dt_image_t *img = dt_image_cache_get(id, 'r');
+      const dt_imgid_t gid = img ? img->group_id : NO_IMGID;
+      dt_image_cache_read_release(img);
+      if(dt_grouping_is_group_expanded(gid))
+      {
+        new_group_id = gid;
+        break;
+      }
+    }
+    if(!dt_is_valid_imgid(new_group_id))
+      new_group_id = dt_grouping_get_single_expanded_group();
+  }
   for(const GList *l = ctx->all_imgs; l; l = g_list_next(l))
   {
     const dt_imgid_t id = GPOINTER_TO_INT(l->data);
@@ -1728,7 +1985,8 @@ static void _ctx_group(GSimpleAction *action, GVariant *param, gpointer user_dat
       new_group_id = id;
     dt_grouping_add_to_group(new_group_id, id);
   }
-  darktable.gui->expanded_group_id = darktable.gui->grouping ? new_group_id : NO_IMGID;
+  if(darktable.gui->grouping && dt_is_valid_imgid(new_group_id))
+    dt_grouping_set_group_expanded(new_group_id, TRUE);
   dt_collection_update_query(darktable.collection,
                              DT_COLLECTION_CHANGE_RELOAD,
                              DT_COLLECTION_PROP_UNDEF,
@@ -1745,13 +2003,18 @@ static void _ctx_ungroup(GSimpleAction *action, GVariant *param, gpointer user_d
   for(const GList *l = ctx->all_imgs; l; l = g_list_next(l))
   {
     const dt_imgid_t id = GPOINTER_TO_INT(l->data);
+    const dt_image_t *img = dt_image_cache_get(id, 'r');
+    const dt_imgid_t old_gid = img ? img->group_id : NO_IMGID;
+    dt_image_cache_read_release(img);
     const dt_imgid_t new_group_id = dt_grouping_remove_from_group(id);
     if(dt_is_valid_imgid(new_group_id))
+    {
+      dt_grouping_set_group_expanded(old_gid, FALSE);
       changed = g_list_prepend(changed, GINT_TO_POINTER(id));
+    }
   }
   if(changed)
   {
-    darktable.gui->expanded_group_id = NO_IMGID;
     dt_collection_update_query(darktable.collection,
                                DT_COLLECTION_CHANGE_RELOAD,
                                DT_COLLECTION_PROP_UNDEF,
@@ -1954,9 +2217,9 @@ static void _thumbtable_context_menu_popup(dt_thumbtable_t *table,
     g_object_unref(sec_rot);
 
     GMenu *sec_seq = g_menu_new();
-    if(cv == DT_VIEW_LIGHTTABLE && darktable.gui->grouping && ctx->group_others > 0)
+    if(cv == DT_VIEW_LIGHTTABLE && ctx->group_others > 0)
     {
-      const gboolean is_expanded = (darktable.gui->expanded_group_id == ctx->group_id);
+      const gboolean is_expanded = dt_grouping_is_group_expanded(ctx->group_id);
       g_menu_append(sec_seq,
                     is_expanded ? _("collapse sequence") : _("expand sequence"),
                     "thumbctx.toggle_sequence");
@@ -2632,71 +2895,38 @@ static void _dt_mouse_over_image_callback(gpointer instance, dt_thumbtable_t *ta
       dt_thumbnail_border_t old_borders = th->group_borders;
       if(th->groupid == groupid)
       {
-        gboolean b = TRUE;
         if(table->mode != DT_THUMBTABLE_MODE_FILMSTRIP)
         {
-          // left border
-          if(pos != 0 && th->x != table->thumbs_area.x)
+          gboolean left_b = TRUE, right_b = TRUE, top_b = TRUE, bot_b = TRUE;
+          const int tol = MAX(4, th->width / 4);
+          for(const GList *k = table->list; k; k = g_list_next(k))
           {
-            dt_thumbnail_t *th1 = g_list_previous(l)->data;
-            if(th1->groupid == groupid)
-              b = FALSE;
+            const dt_thumbnail_t *nb = k->data;
+            if(!nb || nb == th || nb->groupid != groupid) continue;
+            if(abs(nb->y - th->y) <= tol)
+            {
+              if(abs(nb->x + nb->width - th->x) <= tol) left_b = FALSE;
+              if(abs(th->x + th->width - nb->x) <= tol) right_b = FALSE;
+            }
+            if(abs(nb->x - th->x) <= tol)
+            {
+              if(abs(nb->y + nb->height - th->y) <= tol) top_b = FALSE;
+              if(abs(th->y + th->height - nb->y) <= tol) bot_b = FALSE;
+            }
           }
-          if(b)
-          {
-            dt_thumbnail_set_group_border(th, DT_THUMBNAIL_BORDER_LEFT);
-          }
-          // right border
-          b = TRUE;
-          if(pos < table_len - 1
-             && (th->x + th->width * 1.5) < table->thumbs_area.width)
-          {
-            dt_thumbnail_t *th1 = g_list_next(l)->data;
-            if(th1->groupid == groupid)
-              b = FALSE;
-          }
-          if(b)
-          {
-            dt_thumbnail_set_group_border(th, DT_THUMBNAIL_BORDER_RIGHT);
-          }
+          if(left_b)  dt_thumbnail_set_group_border(th, DT_THUMBNAIL_BORDER_LEFT);
+          if(right_b) dt_thumbnail_set_group_border(th, DT_THUMBNAIL_BORDER_RIGHT);
+          if(top_b)   dt_thumbnail_set_group_border(th, DT_THUMBNAIL_BORDER_TOP);
+          if(bot_b)   dt_thumbnail_set_group_border(th, DT_THUMBNAIL_BORDER_BOTTOM);
         }
         else
         {
-          // in filmstrip, top and left borders are always here (no
-          // images above or below)
           dt_thumbnail_set_group_border(th, DT_THUMBNAIL_BORDER_TOP);
           dt_thumbnail_set_group_border(th, DT_THUMBNAIL_BORDER_BOTTOM);
-        }
-
-        // top border
-        b = TRUE;
-        if(pos - table->thumbs_per_row >= 0)
-        {
-          dt_thumbnail_t *th1 = g_list_nth_prev(l, table->thumbs_per_row)->data;
-          if(th1->groupid == groupid)
-            b = FALSE;
-        }
-        if(b)
-        {
-          if(table->mode == DT_THUMBTABLE_MODE_FILMSTRIP)
+          if(pos == 0 || ((dt_thumbnail_t *)g_list_previous(l)->data)->groupid != groupid)
             dt_thumbnail_set_group_border(th, DT_THUMBNAIL_BORDER_LEFT);
-          else
-            dt_thumbnail_set_group_border(th, DT_THUMBNAIL_BORDER_TOP);
-        }
-        // bottom border
-        b = TRUE;
-        if(pos + table->thumbs_per_row < table_len)
-        {
-          dt_thumbnail_t *th1 = g_list_nth_data(l, table->thumbs_per_row);
-          if(th1->groupid == groupid)
-            b = FALSE;
-        }
-        if(b)
-        {
-          if(table->mode == DT_THUMBTABLE_MODE_FILMSTRIP)
+          if(pos == table_len - 1 || ((dt_thumbnail_t *)g_list_next(l)->data)->groupid != groupid)
             dt_thumbnail_set_group_border(th, DT_THUMBNAIL_BORDER_RIGHT);
-          else
-            dt_thumbnail_set_group_border(th, DT_THUMBNAIL_BORDER_BOTTOM);
         }
       }
       if(th->group_borders != old_borders)
@@ -2718,6 +2948,7 @@ static void _dt_collection_changed_callback(gpointer instance,
     return;
 
   dt_collection_history_save();
+  table->fm_layout_dirty = TRUE;
 
   if(query_change == DT_COLLECTION_CHANGE_RELOAD)
   {
@@ -3338,9 +3569,11 @@ void dt_thumbtable_scrollbar_changed(dt_thumbtable_t *table,
 
   if(table->mode == DT_THUMBTABLE_MODE_FILEMANAGER)
   {
+    _fm_layout_ensure(table, FALSE);
     // get first visible line position
-    const float first_line = ((table->offset - 1) / table->thumbs_per_row)
-      * table->thumb_size - table->thumbs_area.y;
+    int off_row = 0, off_col = 0;
+    _fm_rowid_to_grid(table, table->offset, &off_row, &off_col);
+    const float first_line = off_row * table->thumb_size - table->thumbs_area.y;
 
     _move(table, 0, first_line - y * table->thumb_size, TRUE);
   }
@@ -3374,6 +3607,10 @@ void dt_thumbtable_full_redraw(dt_thumbtable_t *table,
     int offset = table->offset;
     int empty_start = 0;
 
+    int fm_first_row = 0;
+    int fm_base_posy = 0;
+    int fm_max_rowid = -1;
+
     if(table->mode == DT_THUMBTABLE_MODE_ZOOM)
     {
       // retrieve old values to avoid layout modifications
@@ -3389,46 +3626,38 @@ void dt_thumbtable_full_redraw(dt_thumbtable_t *table,
     }
     else if(table->mode == DT_THUMBTABLE_MODE_FILEMANAGER)
     {
-      // in filemanager, we need to take care of the center offset
+      _fm_layout_ensure(table, FALSE);
       posx = table->center_offset;
 
-      // keep partial first-row scroll across forced redraws
-      // (rating/colorlabel → collection RELOAD)
       if(table->thumb_size > 0)
       {
         posy = table->thumbs_area.y % table->thumb_size;
-        // cover the viewport when the first row is only partly shown
         table->rows = (table->view_height - posy) / table->thumb_size + 1;
       }
+      fm_base_posy = posy;
 
-      // ensure that the overall layout doesn't change
-      // (i.e. we don't get empty spaces in the very first row)
-      offset = (table->offset - 1) / table->thumbs_per_row * table->thumbs_per_row + 1;
-
-      // A preview/culling transition can restore an offset from a previous
-      // collection.  If that collection was shorter, querying from the stale
-      // row leaves the filemanager blank even though the collection is
-      // populated.  Clamp to the last row before rebuilding the list.
-      const uint32_t nb = dt_collection_get_collected_count();
-      if(nb == 0)
-        offset = 1;
-      else if(offset > nb)
-        offset = (nb - 1) / table->thumbs_per_row * table->thumbs_per_row + 1;
-
-      // ensure that we don't go up too far (we only want a space
-      // <thumb_size at the bottom).
-      if(table->offset != offset
-         && offset > 1
-         && table->thumbs_per_row > 1)
+      const int nb = table->fm_count;
+      if(nb <= 0)
       {
-        // get how many full blank line we have at the bottom
+        offset = 1;
+        fm_first_row = 0;
+        fm_max_rowid = 0;
+      }
+      else
+      {
+        int clamped_off = CLAMP(table->offset, 1, nb);
+        int oc = 0;
+        _fm_rowid_to_grid(table, clamped_off, &fm_first_row, &oc);
 
-        const int move =
-          (table->rows - 1)
-          - ((nb - (offset - 1)
-              + table->thumbs_per_row - 1) / table->thumbs_per_row);
-        if(move > 0)
-          offset = MAX(1, offset - move * table->thumbs_per_row);
+        if(table->thumbs_per_row > 1 && table->fm_total_rows > 0)
+        {
+          const int move = (table->rows - 1) - (table->fm_total_rows - fm_first_row);
+          if(move > 0 && fm_first_row > 0)
+            fm_first_row = MAX(0, fm_first_row - move);
+        }
+        offset = _fm_row_first_rowid(table, fm_first_row);
+        const int last_row = MIN(MAX(0, table->fm_total_rows - 1), fm_first_row + table->rows - 1);
+        fm_max_rowid = _fm_row_last_rowid(table, last_row);
       }
       table->offset = offset;
     }
@@ -3474,14 +3703,28 @@ void dt_thumbtable_full_redraw(dt_thumbtable_t *table,
 
     // we add the thumbs
     int nbnew = 0;
-    gchar *query
-        = g_strdup_printf
-      ("SELECT mi.rowid, mi.imgid, si.imgid"
-       " FROM memory.collected_images AS mi"
-       " LEFT JOIN main.selected_images AS si"
-       "   ON mi.imgid = si.imgid"
-       " WHERE mi.rowid>=%d LIMIT %d",
-       offset, table->rows * table->thumbs_per_row - empty_start);
+    gchar *query = NULL;
+    if(table->mode == DT_THUMBTABLE_MODE_FILEMANAGER && fm_max_rowid >= 0)
+    {
+      query = g_strdup_printf
+        ("SELECT mi.rowid, mi.imgid, si.imgid"
+         " FROM memory.collected_images AS mi"
+         " LEFT JOIN main.selected_images AS si"
+         "   ON mi.imgid = si.imgid"
+         " WHERE mi.rowid>=%d AND mi.rowid<=%d"
+         " ORDER BY mi.rowid ASC",
+         offset, fm_max_rowid);
+    }
+    else
+    {
+      query = g_strdup_printf
+        ("SELECT mi.rowid, mi.imgid, si.imgid"
+         " FROM memory.collected_images AS mi"
+         " LEFT JOIN main.selected_images AS si"
+         "   ON mi.imgid = si.imgid"
+         " WHERE mi.rowid>=%d LIMIT %d",
+         offset, table->rows * table->thumbs_per_row - empty_start);
+    }
 
     DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), query, -1, &stmt, NULL);
     while(sqlite3_step(stmt) == SQLITE_ROW)
@@ -3489,6 +3732,14 @@ void dt_thumbtable_full_redraw(dt_thumbtable_t *table,
       const int nrow = sqlite3_column_int(stmt, 0);
       const int nid = sqlite3_column_int(stmt, 1);
       const gboolean selected = (nid == sqlite3_column_int(stmt, 2));
+
+      if(table->mode == DT_THUMBTABLE_MODE_FILEMANAGER)
+      {
+        int gr = 0, gc = 0;
+        _fm_rowid_to_grid(table, nrow, &gr, &gc);
+        posx = table->center_offset + gc * table->thumb_size;
+        posy = fm_base_posy + (gr - fm_first_row) * table->thumb_size;
+      }
 
       // first, we search if the thumb is already here
       dt_thumbnail_t *thumb = (dt_thumbnail_t *)g_hash_table_lookup(htable, &nid);
@@ -3537,7 +3788,8 @@ void dt_thumbtable_full_redraw(dt_thumbtable_t *table,
         gtk_layout_put(GTK_LAYOUT(table->widget), thumb->w_main, posx, posy);
         nbnew++;
       }
-      _pos_get_next(table, &posx, &posy);
+      if(table->mode != DT_THUMBTABLE_MODE_FILEMANAGER)
+        _pos_get_next(table, &posx, &posy);
       // if it's the offset, we record the imgid
       if(nrow == table->offset)
         table->offset_imgid = nid;
@@ -3845,24 +4097,35 @@ static gboolean _filemanager_ensure_rowid_visibility(dt_thumbtable_t *table,
   if(!table->list)
     return FALSE;
 
+  _fm_layout_ensure(table, FALSE);
+
   // get first and last fully visible thumbnails
   dt_thumbnail_t *first = table->list->data;
-  const int pos = MIN(g_list_length(table->list) - 1,
-                      table->thumbs_per_row * (table->rows - 1) - 1);
-  dt_thumbnail_t *last = g_list_nth_data(table->list, pos);
-
-  if(first->rowid > rowid)
+  dt_thumbnail_t *last = first;
+  for(const GList *l = table->list; l; l = g_list_next(l))
   {
-    const int rows = MAX(1,(first->rowid-rowid)/table->thumbs_per_row);
-    if(_move(table, 0, rows*table->thumb_size, TRUE))
+    dt_thumbnail_t *th = l->data;
+    if(th->y >= 0 && th->y + table->thumb_size <= table->view_height)
+      last = th;
+  }
+
+  int f_row = 0, l_row = 0, t_row = 0, dummy_col = 0;
+  _fm_rowid_to_grid(table, first->rowid, &f_row, &dummy_col);
+  _fm_rowid_to_grid(table, last->rowid, &l_row, &dummy_col);
+  _fm_rowid_to_grid(table, rowid, &t_row, &dummy_col);
+
+  if(first->rowid > rowid || (first->y < 0 && t_row == f_row))
+  {
+    const int rows = MAX(1, f_row - t_row);
+    if(_move(table, 0, rows * table->thumb_size, TRUE))
       return _filemanager_ensure_rowid_visibility(table, rowid);
     else
       return FALSE;
   }
   else if(last->rowid < rowid)
   {
-    const int rows = MAX(1,(rowid-last->rowid)/table->thumbs_per_row);
-    if(_move(table, 0, -rows*table->thumb_size, TRUE))
+    const int rows = MAX(1, t_row - l_row);
+    if(_move(table, 0, -rows * table->thumb_size, TRUE))
       return _filemanager_ensure_rowid_visibility(table, rowid);
     else
       return FALSE;
@@ -3960,14 +4223,12 @@ static gboolean _filemanager_check_rowid_visibility(dt_thumbtable_t *table,
 {
   if(rowid < 1) return FALSE;
   if(!table->list) return FALSE;
-  // get first and last fully visible thumbnails
-  dt_thumbnail_t *first = table->list->data;
-  const int pos = MIN(g_list_length(table->list) - 1,
-                      table->thumbs_per_row * (table->rows - 1) - 1);
-  dt_thumbnail_t *last = g_list_nth_data(table->list, pos);
-
-  if(first->rowid <= rowid && last->rowid >= rowid)
-    return TRUE;
+  for(const GList *l = table->list; l; l = g_list_next(l))
+  {
+    const dt_thumbnail_t *th = l->data;
+    if(th->rowid == rowid && th->y >= 0 && th->y + table->thumb_size <= table->view_height)
+      return TRUE;
+  }
   return FALSE;
 }
 
@@ -4095,25 +4356,52 @@ static gboolean _filemanager_key_move(dt_thumbtable_t *table,
         newrowid = MIN(baserowid + 1, maxrowid);
         break;
       case DT_THUMBTABLE_MOVE_UP:
-        newrowid = MAX(baserowid - table->thumbs_per_row, 1);
+      {
+        int r = 0, c = 0;
+        _fm_rowid_to_grid(table, baserowid, &r, &c);
+        if(r > 0)
+        {
+          const int rf = _fm_row_first_rowid(table, r - 1);
+          const int rl = _fm_row_last_rowid(table, r - 1);
+          newrowid = MIN(rl, rf + c);
+        }
+        else
+          newrowid = 1;
         break;
+      }
       case DT_THUMBTABLE_MOVE_DOWN:
-        newrowid = MIN(baserowid + table->thumbs_per_row, maxrowid);
+      {
+        int r = 0, c = 0;
+        _fm_rowid_to_grid(table, baserowid, &r, &c);
+        if(r + 1 < table->fm_total_rows)
+        {
+          const int rf = _fm_row_first_rowid(table, r + 1);
+          const int rl = _fm_row_last_rowid(table, r + 1);
+          newrowid = MIN(rl, rf + c);
+        }
+        else
+          newrowid = maxrowid;
         break;
+      }
 
       // page keys
       case DT_THUMBTABLE_MOVE_PAGEUP:
-        newrowid = baserowid - table->thumbs_per_row * (table->rows - 1);
-        while(newrowid < 1) newrowid += table->thumbs_per_row;
-        if(newrowid == baserowid)
-          newrowid = 1;
+      {
+        int r = 0, c = 0;
+        _fm_rowid_to_grid(table, baserowid, &r, &c);
+        const int nr = MAX(0, r - MAX(1, table->rows - 1));
+        newrowid = (nr == r) ? 1 : MIN(_fm_row_last_rowid(table, nr), _fm_row_first_rowid(table, nr) + c);
         break;
+      }
       case DT_THUMBTABLE_MOVE_PAGEDOWN:
-        newrowid = baserowid + table->thumbs_per_row * (table->rows - 1);
-        while(newrowid > maxrowid) newrowid -= table->thumbs_per_row;
-        if(newrowid == baserowid)
-          newrowid = maxrowid;
+      {
+        int r = 0, c = 0;
+        _fm_rowid_to_grid(table, baserowid, &r, &c);
+        const int max_r = MAX(0, table->fm_total_rows - 1);
+        const int nr = MIN(max_r, r + MAX(1, table->rows - 1));
+        newrowid = (nr == r) ? maxrowid : MIN(_fm_row_last_rowid(table, nr), _fm_row_first_rowid(table, nr) + c);
         break;
+      }
 
       // direct start/end
       case DT_THUMBTABLE_MOVE_START:
@@ -4235,6 +4523,14 @@ gboolean dt_thumbtable_reset_first_offset(dt_thumbtable_t *table)
 
   // chained dereference is dangerous, but there was a check above in the code
   const dt_thumbnail_t *first = table->list->data;
+  if(table->mode == DT_THUMBTABLE_MODE_FILEMANAGER)
+  {
+    int r = 0, c = 0;
+    _fm_rowid_to_grid(table, first->rowid, &r, &c);
+    if(r + 1 < table->fm_total_rows)
+      dt_thumbtable_set_offset(table, _fm_row_first_rowid(table, r + 1), TRUE);
+    return TRUE;
+  }
   const int offset = table->thumbs_per_row - ((first->rowid - 1) % table->thumbs_per_row);
   if(offset == 0)
     return FALSE;
