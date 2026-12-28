@@ -44815,3 +44815,11 @@ msgstr "已清空分割序列（恢复单条底片）"
 
 msgid "show in local folder"
 msgstr "在本地目录中显示"
+
+msgid "moving %d image to Trash"
+msgid_plural "moving %d images to Trash"
+msgstr[0] "正在将 %d 张图像移至废纸篓"
+
+msgid "do you really want to move %d image to Trash?"
+msgid_plural "do you really want to move %d images to Trash?"
+msgstr[0] "确定要将 %d 张图像从磁盘移至废纸篓吗？"

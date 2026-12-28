@@ -1436,8 +1436,13 @@ static int32_t _control_delete_images_job_run(dt_job_t *job)
   _dt_delete_dialog_choice_t delete_on_error = _DT_DELETE_DIALOG_CHOICE_NONE;
 
   dt_control_job_set_progress_message(job, dt_conf_get_bool("send_to_trash")
+#ifdef __APPLE__
+                                         ? ngettext("moving %d image to Trash",
+                                                    "moving %d images to Trash", total)
+#else
                                          ? ngettext("trashing %d image",
                                                     "trashing %d images", total)
+#endif
                                          : ngettext("deleting %d image",
                                                     "deleting %d images", total)
                                          , total);
@@ -2350,8 +2355,14 @@ void dt_control_delete_images_list(GList *imgs)
 
     if(!dt_gui_show_yes_no_dialog(
           ngettext(_("delete image?"), _("delete images?"), number), "",
-          send_to_trash ? ngettext("do you really want to physically delete %d image\n(using trash if possible)?",
+          send_to_trash ?
+#ifdef __APPLE__
+                          ngettext("do you really want to move %d image to Trash?",
+                                   "do you really want to move %d images to Trash?", number)
+#else
+                          ngettext("do you really want to physically delete %d image\n(using trash if possible)?",
                                    "do you really want to physically delete %d images\n(using trash if possible)?", number)
+#endif
                         : ngettext("do you really want to physically delete %d image from disk?",
                                    "do you really want to physically delete %d images from disk?", number),
           number))
