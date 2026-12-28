@@ -44812,3 +44812,6 @@ msgstr "已更新底片序列（共 %d 格）"
 
 msgid "cleared split frames"
 msgstr "已清空分割序列（恢复单条底片）"
+
+msgid "show in local folder"
+msgstr "在本地目录中显示"
