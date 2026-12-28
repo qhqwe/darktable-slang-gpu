@@ -47,6 +47,10 @@
 
 #include "gui/gtk.h"
 #include "gui/hist_dialog.h"
+#include "views/view.h"
+#ifdef GDK_WINDOWING_QUARTZ
+#include "osx/osx.h"
+#endif
 
 #include <gio/gio.h>
 #include <glib.h>
@@ -2377,6 +2381,148 @@ void dt_control_delete_images_list(GList *imgs)
 void dt_control_delete_images()
 {
   dt_control_delete_images_list(dt_act_on_get_images(FALSE, TRUE, FALSE));
+}
+
+static void _advance_darkroom_if_removing(const GList *imgs)
+{
+  if(!imgs || dt_view_get_current() != DT_VIEW_DARKROOM || !darktable.develop)
+    return;
+
+  const dt_imgid_t cur_id = dt_is_valid_imgid(darktable.develop->requested_id)
+                              ? darktable.develop->requested_id
+                              : darktable.develop->image_storage.id;
+  if(!dt_is_valid_imgid(cur_id))
+    return;
+
+  gboolean removing_current = FALSE;
+  for(const GList *l = imgs; l; l = g_list_next(l))
+  {
+    if((dt_imgid_t)GPOINTER_TO_INT(l->data) == cur_id)
+    {
+      removing_current = TRUE;
+      break;
+    }
+  }
+  if(!removing_current)
+    return;
+
+  dt_imgid_t next_after = NO_IMGID;
+  dt_imgid_t last_before = NO_IMGID;
+  sqlite3_stmt *stmt = NULL;
+  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+                              "SELECT rowid, imgid FROM memory.collected_images ORDER BY rowid",
+                              -1, &stmt, NULL);
+  while(sqlite3_step(stmt) == SQLITE_ROW)
+  {
+    const int rid = sqlite3_column_int(stmt, 0);
+    const dt_imgid_t iid = (dt_imgid_t)sqlite3_column_int(stmt, 1);
+    gboolean in_imgs = FALSE;
+    for(const GList *l = imgs; l; l = g_list_next(l))
+    {
+      if((dt_imgid_t)GPOINTER_TO_INT(l->data) == iid)
+      {
+        in_imgs = TRUE;
+        break;
+      }
+    }
+    if(in_imgs) continue;
+    if(rid >= darktable.darkroom_active_imgid_rowid && !dt_is_valid_imgid(next_after))
+    {
+      next_after = iid;
+      break;
+    }
+    if(rid < darktable.darkroom_active_imgid_rowid)
+      last_before = iid;
+  }
+  sqlite3_finalize(stmt);
+
+  const dt_imgid_t target = dt_is_valid_imgid(next_after) ? next_after : last_before;
+  if(dt_is_valid_imgid(target))
+    DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_VIEWMANAGER_THUMBTABLE_ACTIVATE, target);
+  else
+    dt_ctl_switch_mode_to("lighttable");
+}
+
+void dt_control_remove_or_delete_images_direct(GList *imgs, const gboolean delete_from_disk)
+{
+  if(!imgs) return;
+  _advance_darkroom_if_removing(imgs);
+  dt_job_t *job = _control_generic_images_list_job_create(
+      delete_from_disk ? &_control_delete_images_job_run : &_control_remove_images_job_run,
+      delete_from_disk ? N_("delete images") : N_("remove images"),
+      0, NULL, delete_from_disk ? PROGRESS_SIMPLE : PROGRESS_CANCELLABLE, imgs);
+  dt_control_add_job(DT_JOB_QUEUE_USER_FG, job);
+}
+
+void dt_control_prompt_remove_or_delete_images(void)
+{
+  GList *imgs = dt_act_on_get_images(FALSE, TRUE, FALSE);
+  if(!imgs && dt_view_get_current() == DT_VIEW_DARKROOM
+     && darktable.develop && dt_is_valid_imgid(darktable.develop->image_storage.id))
+  {
+    imgs = g_list_append(NULL, GINT_TO_POINTER(darktable.develop->image_storage.id));
+  }
+  const int number = g_list_length(imgs);
+  if(number <= 0)
+  {
+    g_list_free(imgs);
+    return;
+  }
+
+  GtkWidget *win = dt_ui_main_window(darktable.gui->ui);
+  GtkWidget *dialog = gtk_message_dialog_new(
+      GTK_WINDOW(win),
+      GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
+      GTK_MESSAGE_QUESTION,
+      GTK_BUTTONS_NONE,
+      ngettext("remove or delete the selected image?",
+               "remove or delete the %d selected images?", number),
+      number);
+#ifdef GDK_WINDOWING_QUARTZ
+  dt_osx_disallow_fullscreen(dialog);
+#endif
+  gtk_window_set_title(GTK_WINDOW(dialog), _("remove or delete images"));
+  gtk_message_dialog_format_secondary_text(
+      GTK_MESSAGE_DIALOG(dialog),
+#ifdef __APPLE__
+      ngettext("how do you want to remove the selected image?\n\n"
+               "• remove from library only: keeps the original file on disk.\n"
+               "• delete from disk: moves the original file to Trash.",
+               "how do you want to remove the %d selected images?\n\n"
+               "• remove from library only: keeps the original files on disk.\n"
+               "• delete from disk: moves the original files to Trash.",
+               number),
+#else
+      ngettext("how do you want to remove the selected image?\n\n"
+               "• remove from library only: keeps the original file on disk.\n"
+               "• delete from disk: moves the original file to Recycle Bin.",
+               "how do you want to remove the %d selected images?\n\n"
+               "• remove from library only: keeps the original files on disk.\n"
+               "• delete from disk: moves the original files to Recycle Bin.",
+               number),
+#endif
+      number);
+
+  gtk_dialog_add_button(GTK_DIALOG(dialog), _("_cancel"), GTK_RESPONSE_CANCEL);
+  gtk_dialog_add_button(GTK_DIALOG(dialog), _("remove from library only"), 1);
+  GtkWidget *del_btn = gtk_dialog_add_button(
+      GTK_DIALOG(dialog),
+#ifdef __APPLE__
+      _("delete from disk (move to Trash)"),
+#else
+      _("delete from disk (move to Recycle Bin)"),
+#endif
+      2);
+  dt_gui_add_class(del_btn, "destructive-action");
+  gtk_dialog_set_default_response(GTK_DIALOG(dialog), 1);
+
+  const gint resp = gtk_dialog_run(GTK_DIALOG(dialog));
+  gtk_widget_destroy(dialog);
+
+  if(resp == 1 || resp == 2)
+    dt_control_remove_or_delete_images_direct(imgs, resp == 2);
+  else
+    g_list_free(imgs);
 }
 
 // This function is just a variation of the dt_control_delete_images function,

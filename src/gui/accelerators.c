@@ -29,6 +29,7 @@
 #include "dtgtk/expander.h"
 #include "bauhaus/bauhaus.h"
 #include "develop/masks.h"
+#include "develop/imageop.h"
 
 #include <gtk/gtk.h>
 #include <math.h>
@@ -1481,9 +1482,17 @@ static dt_view_type_flags_t _find_views(dt_action_t *action)
     else if(owner == &darktable.control->actions_thumb)
     {
       vws = DT_VIEW_DARKROOM | DT_VIEW_MAP | DT_VIEW_TETHERING | DT_VIEW_PRINT;
-      if(!g_ascii_strcasecmp(action->id,"rating")
-         || !g_ascii_strcasecmp(action->id,"color label"))
-        vws |= DT_VIEW_LIGHTTABLE; // lighttable has copy/paste history shortcuts in separate lib
+      if(!g_ascii_strcasecmp(action->id, "rating")
+         || !g_ascii_strcasecmp(action->id, "color label")
+         || !g_ascii_strcasecmp(action->id, "select all")
+         || !g_ascii_strcasecmp(action->id, "select none")
+         || !g_ascii_strcasecmp(action->id, "invert selection")
+         || !g_ascii_strcasecmp(action->id, "select film roll")
+         || !g_ascii_strcasecmp(action->id, "select untouched")
+         || !g_ascii_strcasecmp(action->id, "duplicate image")
+         || !g_ascii_strcasecmp(action->id, "duplicate image virgin")
+         || !g_ascii_strcasecmp(action->id, "delete or remove images"))
+        vws |= DT_VIEW_LIGHTTABLE; // lighttable shares unified thumbtable shortcuts
     }
     else
       dt_print(DT_DEBUG_ALWAYS,
@@ -4379,6 +4388,8 @@ gboolean dt_shortcut_pointer_grabbed(void)
 }
 #endif
 
+static gboolean _dustspot_space_held = FALSE;
+
 static void _ungrab_at_focus_loss()
 {
   _grab_window = NULL;
@@ -4386,6 +4397,11 @@ static void _ungrab_at_focus_loss()
   _focus_loss_press = _sc.press;
   _ungrab_grab_widget();
   _sc = (dt_shortcut_t) { 0 };
+  if(_dustspot_space_held)
+  {
+    _dustspot_space_held = FALSE;
+    if(darktable.develop) darktable.develop->darkroom_skip_mouse_events = FALSE;
+  }
 }
 
 static float _process_shortcut(float move_size)
@@ -4567,8 +4583,12 @@ static inline void _interrupt_delayed_release(gboolean trigger)
 static guint _key_modifiers_clean(guint mods)
 {
   GdkKeymap *keymap = gdk_keymap_get_for_display(gdk_display_get_default());
-  mods &= GDK_SHIFT_MASK | GDK_CONTROL_MASK | GDK_MOD1_MASK | GDK_MOD5_MASK |
+  GdkModifierType mask = GDK_SHIFT_MASK | GDK_CONTROL_MASK | GDK_MOD1_MASK | GDK_MOD5_MASK |
           gdk_keymap_get_modifier_mask(keymap, GDK_MODIFIER_INTENT_PRIMARY_ACCELERATOR);
+#ifdef __APPLE__
+  mask |= GDK_MOD2_MASK;
+#endif
+  mods &= mask;
   return mods | dt_modifier_shortcuts;
 }
 
@@ -5119,6 +5139,45 @@ gboolean dt_shortcut_dispatcher(GtkWidget *w,
     return TRUE;
   }
 
+  if((dt_gdk_event_get_type(event) == GDK_KEY_PRESS
+      || dt_gdk_event_get_type(event) == GDK_KEY_RELEASE)
+     && dt_gdk_event_get_keyval(event) == GDK_KEY_space)
+  {
+    if(dt_gdk_event_get_type(event) == GDK_KEY_RELEASE)
+    {
+      if(_dustspot_space_held)
+      {
+        _dustspot_space_held = FALSE;
+        if(darktable.develop) darktable.develop->darkroom_skip_mouse_events = FALSE;
+        dt_control_change_cursor("crosshair");
+        dt_control_queue_redraw_center();
+        return TRUE;
+      }
+    }
+    else if(!_sc.action
+            && !dt_action_widget(darktable.control->mapping_widget)
+            && (dt_view_get_current() & DT_VIEW_DARKROOM)
+            && darktable.develop
+            && dt_iop_module_is(darktable.develop->gui_module, "dustspot")
+            && !_key_modifiers_clean(dt_gdk_event_get_state(event)))
+    {
+      GtkWidget *fw = GTK_IS_WINDOW(w) ? gtk_window_get_focus(GTK_WINDOW(w)) : NULL;
+      const gboolean text_focused = fw && gtk_widget_get_realized(fw)
+        && (GTK_IS_ENTRY(fw) || GTK_IS_TEXT_VIEW(fw) || GTK_IS_EDITABLE(fw));
+      if(!text_focused)
+      {
+        if(!darktable.control->button_down && !_dustspot_space_held)
+        {
+          _dustspot_space_held = TRUE;
+          darktable.develop->darkroom_skip_mouse_events = TRUE;
+          dt_control_change_cursor("pointer");
+          dt_control_queue_redraw_center();
+        }
+        return TRUE;
+      }
+    }
+  }
+
   if(_pressed_keys == NULL)
   {
     dt_shortcut_t s = { .action = _sc.action };
@@ -5562,14 +5621,16 @@ dt_action_t *dt_action_define_iop(dt_iop_module_t *self,
 
 static GdkModifierType _mods_fix_primary(GdkModifierType mods)
 {
-  // FIXME move to darktable.h (?) and use there too in dt_modifier_is
-  // and dt_modifiers_include use global variable?
+#ifdef __APPLE__
+  return dt_primary_accel_mask(mods);
+#else
   GdkKeymap *keymap = gdk_keymap_get_for_display(gdk_display_get_default());
   if(mods & GDK_CONTROL_MASK)
     return (mods & ~GDK_CONTROL_MASK)
            | gdk_keymap_get_modifier_mask(keymap, GDK_MODIFIER_INTENT_PRIMARY_ACCELERATOR);
   else
     return mods;
+#endif
 }
 
 void dt_action_define_fallback(dt_action_type_t type, const dt_action_def_t *action_def)

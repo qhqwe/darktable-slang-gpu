@@ -44,6 +44,7 @@
 #endif
 
 #include <strings.h>
+#include <tiffio.h>
 #include <librsvg/rsvg.h>
 
 // ugh, ugly hack. why do people break stuff all the time?
@@ -63,17 +64,12 @@ static void _import_from_dialog_free(dt_lib_module_t* self);
 static void _do_select_all(dt_lib_module_t* self);
 static void _do_select_none(dt_lib_module_t* self);
 static uint32_t _do_select_new(dt_lib_module_t* self);
-static void _update_places_list(dt_lib_module_t* self);
 static gboolean _update_files_list(dt_lib_module_t* self);
 static void _update_folders_list(dt_lib_module_t* self);
 static void _update_images_number(dt_lib_module_t* self,
                                   const guint nb_sel);
 static void _lib_import_select_folder(GtkWidget *widget,
                                       dt_lib_module_t *self);
-static void _remove_place(gchar *folder,
-                          GtkTreeIter iter,
-                          dt_lib_module_t* self);
-static GList* _get_custom_places();
 
 typedef enum dt_import_cols_t
 {
@@ -92,24 +88,9 @@ typedef enum dt_folder_cols_t
   DT_FOLDER_PATH = 0,
   DT_FOLDER_NAME,
   DT_FOLDER_EXPANDED,
+  DT_FOLDER_ROOT_ORDER,
   DT_FOLDER_NUM_COLS
 } dt_folder_cols_t;
-
-typedef enum dt_places_cols_t
-{
-  DT_PLACES_NAME = 0,
-  DT_PLACES_PATH,
-  DT_PLACES_TYPE,
-  DT_PLACES_NUM_COLS
-} dt_places_cols_t;
-
-typedef enum dt_places_type_t
-{
-  DT_TYPE_HOME = 1,
-  DT_TYPE_PIC,
-  DT_TYPE_MOUNT,
-  DT_TYPE_CUSTOM,
-} dt_places_type_t;
 
 typedef enum dt_import_case_t
 {
@@ -126,6 +107,18 @@ static const char *const _import_text[] =
   [DT_IMPORT_CAMERA ] = N_("copy & import from camera"),
   [DT_IMPORT_TETHER ] = N_("tethered shoot"),
 };
+
+typedef struct dt_import_grid_item_t
+{
+  char *fullname;
+  char *relname;
+  time_t mtime;
+  gboolean checked;
+  gboolean exists_inplace;
+  gboolean exists_copy;
+  GdkPixbuf *pixbuf;
+  gboolean thumb_queued;
+} dt_import_grid_item_t;
 
 typedef struct dt_lib_import_t
 {
@@ -160,11 +153,26 @@ typedef struct dt_lib_import_t
     dt_gui_collapsible_section_t cs;
     guint fn_line;
     GtkWidget *info;
+
+    GPtrArray *grid_items;
+    GtkWidget *grid_area;
+    GtkWidget *grid_scroll;
+    GtkWidget *mode_add_btn;
+    GtkWidget *mode_copy_btn;
+    GtkWidget *mode_desc_lbl;
+    GtkWidget *dest_bar;
+    GtkWidget *dest_entry;
+    GtkWidget *thumb_scale;
+    int thumb_px;
+    int last_clicked_idx;
+    int hover_idx;
+    GThreadPool *thumb_pool;
+    volatile gint thumb_gen;
+    guint idle_feed_id;
+    gboolean updating_mode;
+    cairo_surface_t *folder_surface;
   } from;
-  GtkListStore *placesModel;
-  GtkWidget *placesView;
-  GtkTreeSelection *placesSelection;
-  GtkWidget *remove_place_button;
+  GtkWidget *hidden_params_box;
   GtkWidget *select_all;
   GtkWidget *select_new;
   GtkWidget *select_none;
@@ -463,11 +471,120 @@ static GdkPixbuf *_import_get_thumbnail(const gchar *filename)
     }
   }
 
+  // Step 1b: if raw/large embedded JPEG exists via libraw/imageio, use it
+  if(!have_preview && !no_preview_fallback)
+  {
+    uint8_t *buf = NULL;
+    int32_t w = 0, h = 0;
+    dt_colorspaces_color_profile_type_t cs = DT_COLORSPACE_NONE;
+    if(!dt_imageio_large_thumbnail(filename, &buf, &w, &h, &cs) && buf && w > 0 && h > 0)
+    {
+      GdkPixbuf *raw_pb = gdk_pixbuf_new_from_data(buf, GDK_COLORSPACE_RGB, TRUE, 8, w, h, w * 4, NULL, NULL);
+      if(raw_pb)
+      {
+        const int tw = (w >= h) ? 192 : MAX(1, (int)(192.0 * w / h));
+        const int th = (h >= w) ? 192 : MAX(1, (int)(192.0 * h / w));
+        pixbuf = gdk_pixbuf_scale_simple(raw_pb, tw, th, GDK_INTERP_BILINEAR);
+        g_object_unref(raw_pb);
+        have_preview = (pixbuf != NULL);
+      }
+      dt_free_align(buf);
+    }
+  }
+
+  // Step 1c: fast subsampled scanline reader for large scanner TIFF/DNG files
+  if(!have_preview && !no_preview_fallback)
+  {
+    const char *ext = strrchr(filename, '.');
+    if(ext && (!g_ascii_strcasecmp(ext, ".tif") || !g_ascii_strcasecmp(ext, ".tiff") || !g_ascii_strcasecmp(ext, ".dng")))
+    {
+      TIFF *tif = TIFFOpen(filename, "r");
+      if(tif)
+      {
+        uint32_t iw = 0, ih = 0;
+        uint16_t bps = 0, spp = 0, planar = 0;
+        TIFFGetFieldDefaulted(tif, TIFFTAG_IMAGEWIDTH, &iw);
+        TIFFGetFieldDefaulted(tif, TIFFTAG_IMAGELENGTH, &ih);
+        TIFFGetFieldDefaulted(tif, TIFFTAG_BITSPERSAMPLE, &bps);
+        TIFFGetFieldDefaulted(tif, TIFFTAG_SAMPLESPERPIXEL, &spp);
+        TIFFGetFieldDefaulted(tif, TIFFTAG_PLANARCONFIG, &planar);
+        if(!TIFFIsTiled(tif) && iw > 0 && ih > 0 && (bps == 8 || bps == 16)
+           && spp >= 1 && planar == PLANARCONFIG_CONTIG)
+        {
+          const int tw = (iw >= ih) ? 192 : MAX(1, (int)(192.0 * iw / ih));
+          const int th = (ih >= iw) ? 192 : MAX(1, (int)(192.0 * ih / iw));
+          const tmsize_t sl_sz = TIFFScanlineSize(tif);
+          uint8_t *line = (sl_sz > 0) ? (uint8_t *)g_malloc((size_t)sl_sz) : NULL;
+          GdkPixbuf *tpb = line ? gdk_pixbuf_new(GDK_COLORSPACE_RGB, FALSE, 8, tw, th) : NULL;
+          if(line && tpb)
+          {
+            uint8_t *dst_base = gdk_pixbuf_get_pixels(tpb);
+            const int dst_stride = gdk_pixbuf_get_rowstride(tpb);
+            gboolean ok = TRUE;
+            for(int y = 0; y < th; y++)
+            {
+              const uint32_t sy = (uint32_t)((uint64_t)y * ih / th);
+              if(TIFFReadScanline(tif, line, sy, 0) < 0)
+              {
+                ok = FALSE;
+                break;
+              }
+              uint8_t *dp = dst_base + (size_t)y * dst_stride;
+              for(int x = 0; x < tw; x++)
+              {
+                const uint32_t sx = (uint32_t)((uint64_t)x * iw / tw);
+                if(bps == 16)
+                {
+                  const uint16_t *p16 = ((const uint16_t *)line) + (size_t)sx * spp;
+                  if(spp >= 3)
+                  {
+                    dp[0] = (uint8_t)(p16[0] >> 8);
+                    dp[1] = (uint8_t)(p16[1] >> 8);
+                    dp[2] = (uint8_t)(p16[2] >> 8);
+                  }
+                  else
+                  {
+                    const uint8_t v = (uint8_t)(p16[0] >> 8);
+                    dp[0] = dp[1] = dp[2] = v;
+                  }
+                }
+                else
+                {
+                  const uint8_t *p8 = line + (size_t)sx * spp;
+                  if(spp >= 3)
+                  {
+                    dp[0] = p8[0];
+                    dp[1] = p8[1];
+                    dp[2] = p8[2];
+                  }
+                  else
+                  {
+                    dp[0] = dp[1] = dp[2] = p8[0];
+                  }
+                }
+                dp += 3;
+              }
+            }
+            if(ok)
+            {
+              pixbuf = tpb;
+              have_preview = TRUE;
+            }
+            else
+              g_object_unref(tpb);
+          }
+          g_free(line);
+        }
+        TIFFClose(tif);
+      }
+    }
+  }
+
   // Step 2: if we were not able to get a thumbnail at step 1,
   // read the whole file to get a small size thumbnail
   if(!have_preview && !no_preview_fallback)
   {
-    pixbuf = gdk_pixbuf_new_from_file_at_size(filename, 128, 128, NULL);
+    pixbuf = gdk_pixbuf_new_from_file_at_size(filename, 192, 192, NULL);
     if(pixbuf != NULL) have_preview = TRUE;
   }
 
@@ -526,6 +643,477 @@ static GdkPixbuf *_import_get_thumbnail(const gchar *filename)
 return pixbuf;
 }
 
+static void _grid_item_free(gpointer data)
+{
+  dt_import_grid_item_t *it = (dt_import_grid_item_t *)data;
+  if(!it) return;
+  g_free(it->fullname);
+  g_free(it->relname);
+  if(it->pixbuf) g_object_unref(it->pixbuf);
+  g_free(it);
+}
+
+static guint _grid_checked_count(dt_lib_module_t *self)
+{
+  dt_lib_import_t *d = self->data;
+  if(!d->from.grid_items) return 0;
+  guint cnt = 0;
+  for(guint i = 0; i < d->from.grid_items->len; i++)
+  {
+    const dt_import_grid_item_t *it = g_ptr_array_index(d->from.grid_items, i);
+    if(it->checked) cnt++;
+  }
+  return cnt;
+}
+
+static gboolean _item_exists_in_mode(const dt_import_grid_item_t *it, const dt_import_case_t mode)
+{
+  return (mode == DT_IMPORT_INPLACE) ? it->exists_inplace : it->exists_copy;
+}
+
+static void _grid_recompute_layout(dt_lib_module_t *self)
+{
+  dt_lib_import_t *d = self->data;
+  if(!d->from.grid_area || !d->from.grid_items) return;
+  GtkAllocation alloc;
+  gtk_widget_get_allocation(d->from.grid_scroll, &alloc);
+  const int avail_w = MAX(alloc.width - DT_PIXEL_APPLY_DPI(20), DT_PIXEL_APPLY_DPI(200));
+  const int gap = DT_PIXEL_APPLY_DPI(10);
+  const int card_w = DT_PIXEL_APPLY_DPI(d->from.thumb_px);
+  const int card_h = card_w + DT_PIXEL_APPLY_DPI(26);
+  const int cols = MAX(1, (avail_w + gap) / (card_w + gap));
+  const int n = (int)d->from.grid_items->len;
+  const int rows = (n > 0) ? ((n + cols - 1) / cols) : 1;
+  const int total_h = MAX(DT_PIXEL_APPLY_DPI(200), rows * (card_h + gap) + gap);
+  gtk_widget_set_size_request(d->from.grid_area, cols * (card_w + gap) + gap, total_h);
+}
+
+typedef struct _thumb_job_t
+{
+  dt_lib_module_t *self;
+  gint gen;
+  guint idx;
+  char *filename;
+} _thumb_job_t;
+
+typedef struct _thumb_res_t
+{
+  dt_lib_module_t *self;
+  gint gen;
+  guint idx;
+  GdkPixbuf *pixbuf;
+} _thumb_res_t;
+
+static gboolean _thumb_result_idle(gpointer user_data)
+{
+  _thumb_res_t *res = (_thumb_res_t *)user_data;
+  dt_lib_import_t *d = res->self ? res->self->data : NULL;
+  if(d && d->from.dialog && g_atomic_int_get(&d->from.thumb_gen) == res->gen
+     && d->from.grid_items && res->idx < d->from.grid_items->len)
+  {
+    dt_import_grid_item_t *it = g_ptr_array_index(d->from.grid_items, res->idx);
+    if(it->pixbuf) g_object_unref(it->pixbuf);
+    it->pixbuf = res->pixbuf;
+    res->pixbuf = NULL;
+    if(d->from.grid_area) gtk_widget_queue_draw(d->from.grid_area);
+  }
+  if(res->pixbuf) g_object_unref(res->pixbuf);
+  g_free(res);
+  return G_SOURCE_REMOVE;
+}
+
+static void _thumb_worker(gpointer data, gpointer user_data)
+{
+  (void)user_data;
+  _thumb_job_t *job = (_thumb_job_t *)data;
+  dt_lib_import_t *d = job->self ? job->self->data : NULL;
+  if(d && g_atomic_int_get(&d->from.thumb_gen) == job->gen)
+  {
+    GdkPixbuf *pb = _import_get_thumbnail(job->filename);
+    if(pb)
+    {
+      _thumb_res_t *res = g_new0(_thumb_res_t, 1);
+      res->self = job->self;
+      res->gen = job->gen;
+      res->idx = job->idx;
+      res->pixbuf = pb;
+      g_idle_add(_thumb_result_idle, res);
+    }
+  }
+  g_free(job->filename);
+  g_free(job);
+}
+
+static void _queue_thumb_item(dt_lib_module_t *self, const guint idx)
+{
+  dt_lib_import_t *d = self->data;
+  if(!d->from.thumb_pool || !d->from.grid_items || idx >= d->from.grid_items->len) return;
+  dt_import_grid_item_t *it = g_ptr_array_index(d->from.grid_items, idx);
+  if(it->thumb_queued || it->pixbuf) return;
+  it->thumb_queued = TRUE;
+  _thumb_job_t *job = g_new0(_thumb_job_t, 1);
+  job->self = self;
+  job->gen = g_atomic_int_get(&d->from.thumb_gen);
+  job->idx = idx;
+  job->filename = g_strdup(it->fullname);
+  g_thread_pool_push(d->from.thumb_pool, job, NULL);
+}
+
+static gboolean _queue_visible_grid_thumbs(dt_lib_module_t *self)
+{
+  dt_lib_import_t *d = self->data;
+  if(!d->from.grid_area || !d->from.grid_scroll || !d->from.grid_items || !d->from.thumb_pool)
+    return G_SOURCE_REMOVE;
+  GtkAllocation alloc;
+  gtk_widget_get_allocation(d->from.grid_scroll, &alloc);
+  const int avail_w = MAX(alloc.width - DT_PIXEL_APPLY_DPI(20), DT_PIXEL_APPLY_DPI(200));
+  const int gap = DT_PIXEL_APPLY_DPI(10);
+  const int card_w = DT_PIXEL_APPLY_DPI(d->from.thumb_px);
+  const int card_h = card_w + DT_PIXEL_APPLY_DPI(26);
+  const int cols = MAX(1, (avail_w + gap) / (card_w + gap));
+
+  GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(d->from.grid_scroll));
+  const double vy = vadj ? gtk_adjustment_get_value(vadj) : 0.0;
+  const double vh = (alloc.height > 0) ? alloc.height : DT_PIXEL_APPLY_DPI(500);
+  const int r0 = MAX(0, (int)floor((vy - gap) / (card_h + gap)) - 1);
+  const int r1 = MAX(r0, (int)ceil((vy + vh) / (card_h + gap)) + 1);
+  const guint i0 = (guint)(r0 * cols);
+  const guint i1 = MIN(d->from.grid_items->len, (guint)((r1 + 1) * cols));
+  for(guint i = i0; i < i1; i++)
+    _queue_thumb_item(self, i);
+
+  int queued_extra = 0;
+  for(guint i = 0; i < d->from.grid_items->len && queued_extra < 8; i++)
+  {
+    const dt_import_grid_item_t *it = g_ptr_array_index(d->from.grid_items, i);
+    if(!it->thumb_queued && !it->pixbuf)
+    {
+      _queue_thumb_item(self, i);
+      queued_extra++;
+    }
+  }
+  if(queued_extra == 0)
+  {
+    d->from.idle_feed_id = 0;
+    return G_SOURCE_REMOVE;
+  }
+  return G_SOURCE_CONTINUE;
+}
+
+static void _kick_thumb_loader(dt_lib_module_t *self)
+{
+  dt_lib_import_t *d = self->data;
+  _queue_visible_grid_thumbs(self);
+  if(!d->from.idle_feed_id)
+    d->from.idle_feed_id = g_timeout_add_full(G_PRIORITY_LOW, 80,
+                                              (GSourceFunc)_queue_visible_grid_thumbs, self, NULL);
+}
+
+static gboolean _grid_draw_cb(GtkWidget *widget, cairo_t *cr, dt_lib_module_t *self)
+{
+  dt_lib_import_t *d = self->data;
+  GtkAllocation alloc;
+  gtk_widget_get_allocation(widget, &alloc);
+  cairo_set_source_rgb(cr, 0.14, 0.14, 0.14);
+  cairo_paint(cr);
+
+  if(!d->from.grid_items || d->from.grid_items->len == 0)
+  {
+    cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.55);
+    cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+    cairo_set_font_size(cr, DT_PIXEL_APPLY_DPI(14));
+    const char *msg = d->is_importing ? _("scanning folder...") : _("no supported photos in this folder");
+    cairo_text_extents_t ext;
+    cairo_text_extents(cr, msg, &ext);
+    cairo_move_to(cr, MAX(20.0, (alloc.width - ext.width) * 0.5),
+                  MAX(40.0, alloc.height * 0.35));
+    cairo_show_text(cr, msg);
+    return TRUE;
+  }
+
+  GtkAllocation salloc;
+  gtk_widget_get_allocation(d->from.grid_scroll, &salloc);
+  const int avail_w = MAX(salloc.width - DT_PIXEL_APPLY_DPI(20), DT_PIXEL_APPLY_DPI(200));
+  const int gap = DT_PIXEL_APPLY_DPI(10);
+  const int card_w = DT_PIXEL_APPLY_DPI(d->from.thumb_px);
+  const int img_h = card_w - DT_PIXEL_APPLY_DPI(4);
+  const int card_h = card_w + DT_PIXEL_APPLY_DPI(26);
+  const int cols = MAX(1, (avail_w + gap) / (card_w + gap));
+
+  double cx0 = 0, cy0 = 0, cx1 = alloc.width, cy1 = alloc.height;
+  cairo_clip_extents(cr, &cx0, &cy0, &cx1, &cy1);
+  const int r0 = MAX(0, (int)floor((cy0 - gap) / (card_h + gap)));
+  const int r1 = MAX(r0, (int)ceil((cy1) / (card_h + gap)));
+  const guint i0 = (guint)(r0 * cols);
+  const guint i1 = MIN(d->from.grid_items->len, (guint)((r1 + 1) * cols));
+
+  PangoLayout *layout = gtk_widget_create_pango_layout(widget, NULL);
+  pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_MIDDLE);
+  pango_layout_set_width(layout, (card_w - DT_PIXEL_APPLY_DPI(12)) * PANGO_SCALE);
+  pango_layout_set_alignment(layout, PANGO_ALIGN_CENTER);
+
+  for(guint i = i0; i < i1; i++)
+  {
+    const dt_import_grid_item_t *it = g_ptr_array_index(d->from.grid_items, i);
+    const int row = (int)(i / cols);
+    const int col = (int)(i % cols);
+    const double x = gap + col * (card_w + gap);
+    const double y = gap + row * (card_h + gap);
+    const gboolean exists = _item_exists_in_mode(it, d->import_case);
+    const gboolean hovered = ((int)i == d->from.hover_idx);
+
+    cairo_rectangle(cr, x, y, card_w, card_h);
+    if(it->checked)
+      cairo_set_source_rgb(cr, 0.25, 0.25, 0.25);
+    else
+      cairo_set_source_rgb(cr, 0.17, 0.17, 0.17);
+    cairo_fill_preserve(cr);
+    if(it->checked)
+    {
+      cairo_set_source_rgb(cr, 0.90, 0.56, 0.18);
+      cairo_set_line_width(cr, DT_PIXEL_APPLY_DPI(2.0));
+    }
+    else
+    {
+      cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, hovered ? 0.35 : 0.12);
+      cairo_set_line_width(cr, DT_PIXEL_APPLY_DPI(1.0));
+    }
+    cairo_stroke(cr);
+
+    const double pad = DT_PIXEL_APPLY_DPI(6);
+    const double bw = card_w - 2.0 * pad;
+    const double bh = img_h - 2.0 * pad;
+    if(it->pixbuf)
+    {
+      const int pw = gdk_pixbuf_get_width(it->pixbuf);
+      const int ph = gdk_pixbuf_get_height(it->pixbuf);
+      if(pw > 0 && ph > 0)
+      {
+        const double sc = fmin(bw / pw, bh / ph);
+        const double dw = pw * sc, dh = ph * sc;
+        const double dx = x + pad + (bw - dw) * 0.5;
+        const double dy = y + pad + (bh - dh) * 0.5;
+        cairo_save(cr);
+        cairo_translate(cr, dx, dy);
+        cairo_scale(cr, sc, sc);
+        gdk_cairo_set_source_pixbuf(cr, it->pixbuf, 0, 0);
+        if(!it->checked)
+          cairo_paint_with_alpha(cr, 0.45);
+        else
+          cairo_paint(cr);
+        cairo_restore(cr);
+      }
+    }
+    else
+    {
+      cairo_rectangle(cr, x + pad, y + pad, bw, bh);
+      cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.05);
+      cairo_fill(cr);
+    }
+
+    const double cb_sz = DT_PIXEL_APPLY_DPI(18);
+    const double cb_x = x + DT_PIXEL_APPLY_DPI(8);
+    const double cb_y = y + DT_PIXEL_APPLY_DPI(8);
+    cairo_rectangle(cr, cb_x, cb_y, cb_sz, cb_sz);
+    if(it->checked)
+      cairo_set_source_rgb(cr, 0.90, 0.56, 0.18);
+    else
+      cairo_set_source_rgba(cr, 0.1, 0.1, 0.1, 0.78);
+    cairo_fill_preserve(cr);
+    cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, it->checked ? 0.95 : 0.65);
+    cairo_set_line_width(cr, DT_PIXEL_APPLY_DPI(1.3));
+    cairo_stroke(cr);
+    if(it->checked)
+    {
+      cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
+      cairo_set_line_width(cr, DT_PIXEL_APPLY_DPI(2.0));
+      cairo_move_to(cr, cb_x + cb_sz * 0.22, cb_y + cb_sz * 0.52);
+      cairo_line_to(cr, cb_x + cb_sz * 0.44, cb_y + cb_sz * 0.74);
+      cairo_line_to(cr, cb_x + cb_sz * 0.80, cb_y + cb_sz * 0.28);
+      cairo_stroke(cr);
+    }
+
+    if(exists)
+    {
+      const double bx = x + card_w - DT_PIXEL_APPLY_DPI(52);
+      const double by = y + DT_PIXEL_APPLY_DPI(8);
+      cairo_rectangle(cr, bx, by, DT_PIXEL_APPLY_DPI(44), DT_PIXEL_APPLY_DPI(18));
+      cairo_set_source_rgba(cr, 0.12, 0.55, 0.28, 0.90);
+      cairo_fill(cr);
+      cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
+      cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+      cairo_set_font_size(cr, DT_PIXEL_APPLY_DPI(10));
+      cairo_move_to(cr, bx + DT_PIXEL_APPLY_DPI(6), by + DT_PIXEL_APPLY_DPI(13));
+      cairo_show_text(cr, _("imported"));
+    }
+
+    const char *lbl = g_path_get_basename(it->fullname);
+    pango_layout_set_text(layout, lbl, -1);
+    cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, it->checked ? 0.92 : 0.55);
+    cairo_move_to(cr, x + DT_PIXEL_APPLY_DPI(6), y + card_h - DT_PIXEL_APPLY_DPI(22));
+    pango_cairo_show_layout(cr, layout);
+  }
+  g_object_unref(layout);
+  return TRUE;
+}
+
+static int _grid_index_at(dt_lib_module_t *self, const double x, const double y)
+{
+  dt_lib_import_t *d = self->data;
+  if(!d->from.grid_items || d->from.grid_items->len == 0) return -1;
+  GtkAllocation salloc;
+  gtk_widget_get_allocation(d->from.grid_scroll, &salloc);
+  const int avail_w = MAX(salloc.width - DT_PIXEL_APPLY_DPI(20), DT_PIXEL_APPLY_DPI(200));
+  const int gap = DT_PIXEL_APPLY_DPI(10);
+  const int card_w = DT_PIXEL_APPLY_DPI(d->from.thumb_px);
+  const int card_h = card_w + DT_PIXEL_APPLY_DPI(26);
+  const int cols = MAX(1, (avail_w + gap) / (card_w + gap));
+
+  const int col = (int)floor((x - gap) / (card_w + gap));
+  const int row = (int)floor((y - gap) / (card_h + gap));
+  if(col < 0 || col >= cols || row < 0) return -1;
+  const double lx = x - (gap + col * (card_w + gap));
+  const double ly = y - (gap + row * (card_h + gap));
+  if(lx < 0 || lx > card_w || ly < 0 || ly > card_h) return -1;
+  const guint idx = (guint)(row * cols + col);
+  return (idx < d->from.grid_items->len) ? (int)idx : -1;
+}
+
+static void _grid_button_press_cb(GtkGestureSingle *gesture, int n_press,
+                                  double x, double y, dt_lib_module_t *self)
+{
+  dt_lib_import_t *d = self->data;
+  if(gtk_gesture_single_get_current_button(gesture) != GDK_BUTTON_PRIMARY) return;
+  const int idx = _grid_index_at(self, x, y);
+  if(idx < 0 || !d->from.grid_items || (guint)idx >= d->from.grid_items->len) return;
+  dt_import_grid_item_t *it = g_ptr_array_index(d->from.grid_items, (guint)idx);
+
+  if(n_press >= 2)
+  {
+    for(guint i = 0; i < d->from.grid_items->len; i++)
+      ((dt_import_grid_item_t *)g_ptr_array_index(d->from.grid_items, i))->checked = (i == (guint)idx);
+    _update_images_number(self, 1);
+    gtk_dialog_response(GTK_DIALOG(d->from.dialog), GTK_RESPONSE_ACCEPT);
+    return;
+  }
+
+  const GdkModifierType state = dt_gui_get_current_event_state(GTK_EVENT_CONTROLLER(gesture));
+  if((state & GDK_SHIFT_MASK) && d->from.last_clicked_idx >= 0
+     && (guint)d->from.last_clicked_idx < d->from.grid_items->len)
+  {
+    const gboolean val = !it->checked;
+    const int i0 = MIN(idx, d->from.last_clicked_idx);
+    const int i1 = MAX(idx, d->from.last_clicked_idx);
+    for(int i = i0; i <= i1; i++)
+      ((dt_import_grid_item_t *)g_ptr_array_index(d->from.grid_items, (guint)i))->checked = val;
+  }
+  else
+  {
+    it->checked = !it->checked;
+    d->from.last_clicked_idx = idx;
+  }
+  const guint nb_sel = _grid_checked_count(self);
+  _update_images_number(self, nb_sel);
+  if(!d->is_importing)
+    gtk_dialog_set_response_sensitive(GTK_DIALOG(d->from.dialog), GTK_RESPONSE_ACCEPT, nb_sel > 0);
+  gtk_widget_queue_draw(d->from.grid_area);
+}
+
+static void _grid_motion_cb(GtkEventControllerMotion *ctrl, double x, double y, dt_lib_module_t *self)
+{
+  (void)ctrl;
+  dt_lib_import_t *d = self->data;
+  const int idx = _grid_index_at(self, x, y);
+  if(idx != d->from.hover_idx)
+  {
+    d->from.hover_idx = idx;
+    gtk_widget_queue_draw(d->from.grid_area);
+  }
+}
+
+static void _grid_scroll_changed_cb(GtkAdjustment *adj, dt_lib_module_t *self)
+{
+  (void)adj;
+  _queue_visible_grid_thumbs(self);
+}
+
+static void _grid_size_allocate_cb(GtkWidget *widget, GtkAllocation *alloc, dt_lib_module_t *self)
+{
+  (void)widget;
+  (void)alloc;
+  _grid_recompute_layout(self);
+  _queue_visible_grid_thumbs(self);
+}
+
+static void _thumb_size_changed_cb(GtkRange *range, dt_lib_module_t *self)
+{
+  dt_lib_import_t *d = self->data;
+  d->from.thumb_px = CLAMP((int)round(gtk_range_get_value(range)), 100, 260);
+  dt_conf_set_int("ui_last/import_thumb_size", d->from.thumb_px);
+  _grid_recompute_layout(self);
+  _queue_visible_grid_thumbs(self);
+  if(d->from.grid_area) gtk_widget_queue_draw(d->from.grid_area);
+}
+
+static gint _grid_item_cmp(gconstpointer a, gconstpointer b)
+{
+  const dt_import_grid_item_t *ia = *(const dt_import_grid_item_t *const *)a;
+  const dt_import_grid_item_t *ib = *(const dt_import_grid_item_t *const *)b;
+  return g_strcmp0(ia->relname, ib->relname);
+}
+
+static void _import_mode_toggled_cb(GtkToggleButton *btn, dt_lib_module_t *self)
+{
+  dt_lib_import_t *d = self->data;
+  if(d->from.updating_mode) return;
+  if(!gtk_toggle_button_get_active(btn))
+  {
+    d->from.updating_mode = TRUE;
+    gtk_toggle_button_set_active(btn, TRUE);
+    d->from.updating_mode = FALSE;
+    return;
+  }
+  d->from.updating_mode = TRUE;
+  const gboolean is_copy = (GTK_WIDGET(btn) == d->from.mode_copy_btn);
+  d->import_case = is_copy ? DT_IMPORT_COPY : DT_IMPORT_INPLACE;
+  dt_conf_set_bool("ui_last/import_mode_copy", is_copy);
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(d->from.mode_add_btn), !is_copy);
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(d->from.mode_copy_btn), is_copy);
+  d->from.updating_mode = FALSE;
+
+  if(d->from.mode_desc_lbl)
+    gtk_label_set_text(GTK_LABEL(d->from.mode_desc_lbl),
+                       is_copy ? _("copy files to destination folder and add to catalog")
+                               : _("add to catalog in place without moving original files"));
+  if(d->from.dest_bar)
+    gtk_widget_set_visible(d->from.dest_bar, is_copy);
+  if(dt_conf_get_bool("ui_last/import_select_new"))
+  {
+    const guint nb_sel = _do_select_new(self);
+    _update_images_number(self, nb_sel);
+    if(!d->is_importing)
+      gtk_dialog_set_response_sensitive(GTK_DIALOG(d->from.dialog), GTK_RESPONSE_ACCEPT, nb_sel > 0);
+  }
+  if(d->from.grid_area) gtk_widget_queue_draw(d->from.grid_area);
+}
+
+static gboolean _import_dialog_key_pressed(GtkEventControllerKey *ctrl,
+                                           const guint keyval,
+                                           const guint keycode,
+                                           const GdkModifierType state,
+                                           dt_lib_module_t *self)
+{
+  dt_lib_import_t *d = self->data;
+  if((keyval == GDK_KEY_a || keyval == GDK_KEY_A) && dt_modifier_is(state, GDK_CONTROL_MASK))
+  {
+    GtkWidget *fw = gtk_window_get_focus(GTK_WINDOW(d->from.dialog));
+    if(fw && GTK_IS_ENTRY(fw)) return FALSE;
+    _do_select_all(self);
+    return TRUE;
+  }
+  return dt_handle_dialog_enter(ctrl, keyval, keycode, state, self);
+}
+
 static void _thumb_set_in_listview(GtkTreeModel *model,
                                    GtkTreeIter *iter,
                                    const gboolean thumb_sel,
@@ -559,6 +1147,7 @@ static void _thumb_set_in_listview(GtkTreeModel *model,
   g_free(fullname);
 }
 
+#ifdef HAVE_GPHOTO2
 static void _files_button_press_cb(GtkGestureSingle *gesture, int n_press,
                                        double x, double y,
                                        dt_lib_module_t *self)
@@ -610,6 +1199,7 @@ static void _files_button_press_cb(GtkGestureSingle *gesture, int n_press,
     }
   }
 }
+#endif
 
 static gboolean _thumb_set(dt_lib_module_t *self)
 {
@@ -629,6 +1219,7 @@ static gboolean _thumb_set(dt_lib_module_t *self)
   return FALSE;
 }
 
+#ifdef HAVE_GPHOTO2
 static void _all_thumb_toggled(GtkTreeViewColumn *column,
                                dt_lib_module_t *self)
 {
@@ -658,10 +1249,12 @@ static void _all_thumb_toggled(GtkTreeViewColumn *column,
       d->from.event = g_timeout_add_full(G_PRIORITY_LOW, 100, (GSourceFunc)_thumb_set, self, NULL);
   }
 }
+#endif
 
 static void _show_all_thumbs(dt_lib_module_t* self)
 {
   dt_lib_import_t *d = self->data;
+  if(!d->from.thumbs) return;
   const gboolean thumb_sel =
     gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(d->from.thumbs));
   if(!d->from.event && thumb_sel)
@@ -694,6 +1287,7 @@ static void _import_active(dt_lib_module_t *self,
 {
   dt_lib_import_t *d = self->data;
 
+  if(!d->from.dialog) return;
   gtk_widget_set_sensitive(d->select_all, active);
   gtk_widget_set_sensitive(d->select_none, active);
   gtk_widget_set_sensitive(d->select_new, active);
@@ -750,8 +1344,12 @@ static void _import_add_file_callback(GObject *direnum,
     }
     else
     {
-      // Nothing more to parse, do select the images
-      // according to the preference.
+      // Nothing more to parse, sort and select images according to preference.
+      if(d->from.grid_items)
+      {
+        g_ptr_array_sort(d->from.grid_items, _grid_item_cmp);
+        _grid_recompute_layout(self);
+      }
       uint32_t count_sel = 0;
 
       if(dt_conf_get_bool("ui_last/import_select_new"))
@@ -767,8 +1365,16 @@ static void _import_add_file_callback(GObject *direnum,
       _import_active(self, TRUE, count_sel);
       _update_images_number(self, count_sel);
 
-      gtk_tree_sortable_set_sort_column_id(GTK_TREE_SORTABLE(d->from.store),
-                                           DT_IMPORT_DATETIME, GTK_SORT_ASCENDING);
+      if(d->from.grid_area)
+      {
+        _kick_thumb_loader(self);
+        gtk_widget_queue_draw(d->from.grid_area);
+      }
+      else if(d->from.store)
+      {
+        gtk_tree_sortable_set_sort_column_id(GTK_TREE_SORTABLE(d->from.store),
+                                             DT_IMPORT_DATETIME, GTK_SORT_ASCENDING);
+      }
     }
 
     return;
@@ -842,37 +1448,47 @@ static void _import_add_file_callback(GObject *direnum,
            (ext && ((dt_imageio_is_raw_by_extension(ext)) ||
                     !g_ascii_strncasecmp(ext, ".dng", sizeof(".dng")))))
         {
-          gboolean already_imported = FALSE;
-          if(d->import_case == DT_IMPORT_INPLACE)
+          gboolean exists_inplace = FALSE;
+          if(filmroll_id != -1)
+            exists_inplace = dt_image_get_id(filmroll_id, filename) != NO_IMGID;
+
+          gchar *basename = g_path_get_basename(filename);
+          char dtid[DT_DATETIME_EXIF_LENGTH];
+          dt_datetime_unix_to_exif(dtid, sizeof(dtid), &datetime);
+          const gboolean exists_copy = dt_metadata_already_imported(basename, dtid);
+          g_free(basename);
+
+          if(d->from.grid_items)
           {
-            /* check if image is already imported, using previously
-             * fetched filmroll id */
-            if(filmroll_id != -1)
-              already_imported = dt_image_get_id(filmroll_id, filename) == NO_IMGID
-                ? FALSE : TRUE;
+            dt_import_grid_item_t *item = g_new0(dt_import_grid_item_t, 1);
+            item->fullname = g_strdup(fullname);
+            item->relname = g_strdup(&fullname[offset]);
+            item->mtime = datetime;
+            item->exists_inplace = exists_inplace;
+            item->exists_copy = exists_copy;
+            const gboolean already = _item_exists_in_mode(item, d->import_case);
+            item->checked = dt_conf_get_bool("ui_last/import_select_new") ? !already : TRUE;
+            g_ptr_array_add(d->from.grid_items, item);
+            d->from.nb++;
           }
           else
           {
-            gchar *basename = g_path_get_basename(filename);
-            char dtid[DT_DATETIME_EXIF_LENGTH];
-            dt_datetime_unix_to_exif(dtid, sizeof(dtid), &datetime);
-            already_imported = dt_metadata_already_imported(basename, dtid);
-            g_free(basename);
+            const gboolean already_imported = (d->import_case == DT_IMPORT_INPLACE) ? exists_inplace : exists_copy;
+            GDateTime *dt_datetime = g_date_time_new_from_unix_local(datetime);
+            gchar *dt_txt = g_date_time_format(dt_datetime, "%x %X");
+
+            gtk_list_store_insert_with_values(d->from.store, NULL, -1,
+                               DT_IMPORT_UI_EXISTS, already_imported ? "✔" : " ",
+                               DT_IMPORT_UI_FILENAME, &fullname[offset],
+                               DT_IMPORT_FILENAME, fullname,
+                               DT_IMPORT_UI_DATETIME, dt_txt,
+                               DT_IMPORT_DATETIME, datetime,
+                               DT_IMPORT_THUMB, d->from.eye,
+                               -1);
+            d->from.nb++;
+            g_free(dt_txt);
+            g_date_time_unref(dt_datetime);
           }
-
-          GDateTime *dt_datetime = g_date_time_new_from_unix_local(datetime);
-          gchar *dt_txt = g_date_time_format(dt_datetime, "%x %X");
-
-          gtk_list_store_insert_with_values(d->from.store, NULL, -1,
-                             DT_IMPORT_UI_EXISTS, already_imported ? "✔" : " ",
-                             DT_IMPORT_UI_FILENAME, &fullname[offset],
-                             DT_IMPORT_FILENAME, fullname,
-                             DT_IMPORT_UI_DATETIME, dt_txt,
-                             DT_IMPORT_DATETIME, datetime,
-                             DT_IMPORT_THUMB, d->from.eye,
-                             -1);
-          d->from.nb++;
-          g_free(dt_txt);
         }
 
         g_free(fullname);
@@ -881,6 +1497,12 @@ static void _import_add_file_callback(GObject *direnum,
     }
 
     g_free(folder);
+  }
+  if(d->from.grid_items && d->from.grid_items->len > 0)
+  {
+    _grid_recompute_layout(self);
+    _kick_thumb_loader(self);
+    gtk_widget_queue_draw(d->from.grid_area);
   }
   g_list_free(file_list);
 }
@@ -950,11 +1572,12 @@ static void _import_set_file_list_start(const gchar *folder,
   d->is_importing = TRUE;
 
   // new selected folder, disable the thumb display button
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(d->from.thumbs), FALSE);
+  if(d->from.thumbs)
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(d->from.thumbs), FALSE);
 
   const gboolean recursive = dt_conf_get_bool("ui_last/import_recursive");
 
-  if(recursive)
+  if(recursive && d->from.store)
   {
     // disable sorting as it is very costly for large set of files
     gtk_tree_sortable_set_sort_column_id(GTK_TREE_SORTABLE(d->from.store),
@@ -972,6 +1595,7 @@ static void _update_images_number(dt_lib_module_t* self,
 {
   dt_lib_import_t *d = self->data;
   GtkWidget *label = d->from.img_nb;
+  if(!label) return;
   char text[256] = { 0 };
   snprintf(text, sizeof(text),
            ngettext("%d image out of %d selected", "%d images out of %d selected",
@@ -979,6 +1603,7 @@ static void _update_images_number(dt_lib_module_t* self,
   gtk_label_set_text(GTK_LABEL(label), text);
 }
 
+#ifdef HAVE_GPHOTO2
 static void _import_from_selection_changed(GtkTreeSelection *selection,
                                            dt_lib_module_t* self)
 {
@@ -1007,12 +1632,34 @@ static void _usefn_toggled(GtkWidget *widget,
 {
   _update_layout(self);
 }
+#endif
 
 static gboolean _update_files_list(dt_lib_module_t *self)
 {
   dt_lib_import_t *d = self->data;
   // clear parallel thumb refresh
   d->from.event = 0;
+  g_atomic_int_inc(&d->from.thumb_gen);
+  if(d->from.idle_feed_id)
+  {
+    g_source_remove(d->from.idle_feed_id);
+    d->from.idle_feed_id = 0;
+  }
+
+  if(d->from.grid_items)
+  {
+    g_ptr_array_set_size(d->from.grid_items, 0);
+    d->from.last_clicked_idx = -1;
+    d->from.hover_idx = -1;
+    char *folder = dt_conf_get_path("ui_last/import_last_directory");
+    if(folder[0])
+      _import_set_file_list_start(folder, self);
+    g_free(folder);
+    _grid_recompute_layout(self);
+    if(d->from.grid_area) gtk_widget_queue_draw(d->from.grid_area);
+    return FALSE;
+  }
+
   GtkTreeModel *model = GTK_TREE_MODEL(d->from.store);
   g_object_ref(model);
   gtk_tree_view_set_model(d->from.treeview, NULL);
@@ -1108,7 +1755,7 @@ static gboolean _find_iter_folder(GtkTreeModel *model,
   char *path;
   do
   {
-    gtk_tree_model_get(model, iter, DT_FOLDER_PATH, &path, -1);
+  gtk_tree_model_get(model, iter, DT_FOLDER_PATH, &path, -1);
     found = !g_strcmp0(folder, path);
     g_free(path);
     if(found) return found;
@@ -1126,12 +1773,87 @@ static gboolean _find_iter_folder(GtkTreeModel *model,
   return found;
 }
 
+static cairo_surface_t *_create_folder_icon_surface(GtkWidget *widget, const int logical_px)
+{
+  const int scale = widget ? MAX(1, gtk_widget_get_scale_factor(widget)) : 1;
+  const int dim = MAX(12, (int)DT_PIXEL_APPLY_DPI(logical_px));
+  cairo_surface_t *cst = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, dim * scale, dim * scale);
+  cairo_surface_set_device_scale(cst, scale, scale);
+  cairo_t *cr = cairo_create(cst);
+
+  const double w = dim;
+  const double h = dim;
+  const double pad = w * 0.08;
+  const double top = h * 0.18;
+  const double bot = h * 0.84;
+  const double r = w * 0.08;
+
+  cairo_set_source_rgba(cr, 0.90, 0.74, 0.40, 0.92);
+  cairo_new_sub_path(cr);
+  cairo_move_to(cr, pad, top + r);
+  cairo_arc(cr, pad + r, top + r, r, G_PI, 1.5 * G_PI);
+  cairo_line_to(cr, w * 0.42, top);
+  cairo_line_to(cr, w * 0.52, top + h * 0.11);
+  cairo_line_to(cr, w - pad - r, top + h * 0.11);
+  cairo_arc(cr, w - pad - r, top + h * 0.11 + r, r, 1.5 * G_PI, 0.0);
+  cairo_line_to(cr, w - pad, bot - r);
+  cairo_arc(cr, w - pad - r, bot - r, r, 0.0, 0.5 * G_PI);
+  cairo_line_to(cr, pad + r, bot);
+  cairo_arc(cr, pad + r, bot - r, r, 0.5 * G_PI, G_PI);
+  cairo_close_path(cr);
+  cairo_fill(cr);
+
+  cairo_destroy(cr);
+  return cst;
+}
+
+static gboolean _path_is_same_or_descendant(const char *path, const char *prefix)
+{
+  if(!path || !path[0] || !prefix || !prefix[0]) return FALSE;
+  const size_t plen = strlen(prefix);
+  if(strncmp(path, prefix, plen) != 0) return FALSE;
+  return path[plen] == '\0'
+         || G_IS_DIR_SEPARATOR(prefix[plen - 1])
+         || G_IS_DIR_SEPARATOR(path[plen]);
+}
+
+static gint _folder_sort_func(GtkTreeModel *model,
+                              GtkTreeIter *a,
+                              GtkTreeIter *b,
+                              gpointer user_data)
+{
+  (void)user_data;
+  gint oa = 0, ob = 0;
+  gchar *na = NULL, *nb = NULL;
+  gtk_tree_model_get(model, a, DT_FOLDER_ROOT_ORDER, &oa, DT_FOLDER_NAME, &na, -1);
+  gtk_tree_model_get(model, b, DT_FOLDER_ROOT_ORDER, &ob, DT_FOLDER_NAME, &nb, -1);
+
+  if(oa > 0 || ob > 0)
+  {
+    g_free(na);
+    g_free(nb);
+    if(oa > 0 && ob > 0) return oa - ob;
+    return oa > 0 ? -1 : 1;
+  }
+
+  gchar *ka = g_utf8_collate_key_for_filename(na ? na : "", -1);
+  gchar *kb = g_utf8_collate_key_for_filename(nb ? nb : "", -1);
+  const gint cmp = g_strcmp0(ka, kb);
+  g_free(ka);
+  g_free(kb);
+  g_free(na);
+  g_free(nb);
+  return cmp;
+}
+
 static void _get_folders_list(GtkTreeStore *store,
                               GtkTreeIter *parent,
                               const gchar *folder,
+                              const gchar *root_display_name,
+                              const gint root_order,
                               const char *selected)
 {
-  if(!folder[0])
+  if(!folder || !folder[0])
     return;
 
   // each time a new folder is added, it is set as not expanded and
@@ -1146,21 +1868,31 @@ static void _get_folders_list(GtkTreeStore *store,
                                   G_FILE_ATTRIBUTE_STANDARD_IS_HIDDEN ","
                                   G_FILE_ATTRIBUTE_ACCESS_CAN_READ,
                                   G_FILE_QUERY_INFO_NONE, NULL, &error);
+  g_clear_error(&error);
+  g_object_unref(gfolder);
 
   gboolean expanded = FALSE;
   GtkTreeIter iter;
   GtkTreeIter parent2;
   if(!parent)
   {
-    gchar *basename = g_path_get_basename(folder);
+    gchar *fallback = NULL;
+    const gchar *disp = root_display_name;
+    if(!disp || !disp[0])
+    {
+      fallback = g_path_get_basename(folder);
+      disp = fallback;
+    }
     gtk_tree_store_insert_with_values(store, &parent2, NULL, -1,
-                                      DT_FOLDER_NAME, basename,
+                                      DT_FOLDER_NAME, disp,
                                       DT_FOLDER_PATH, folder,
-                                      DT_FOLDER_EXPANDED, FALSE, -1);
+                                      DT_FOLDER_EXPANDED, FALSE,
+                                      DT_FOLDER_ROOT_ORDER, root_order, -1);
     // fake child
     gtk_tree_store_insert_with_values(store, &iter, &parent2, -1,
-                                      DT_FOLDER_EXPANDED, FALSE, -1);
-    g_free(basename);
+                                      DT_FOLDER_EXPANDED, FALSE,
+                                      DT_FOLDER_ROOT_ORDER, 0, -1);
+    g_free(fallback);
   }
   else
   {
@@ -1175,7 +1907,10 @@ static void _get_folders_list(GtkTreeStore *store,
     {
       const char *filename = g_file_info_get_name(info);
       if(!filename)
+      {
+        g_object_unref(info);
         continue;
+      }
       const gboolean ishidden =
         g_file_info_get_attribute_boolean(info, G_FILE_ATTRIBUTE_STANDARD_IS_HIDDEN);
       const gboolean canread =
@@ -1196,10 +1931,12 @@ static void _get_folders_list(GtkTreeStore *store,
             gtk_tree_store_append(store, &iter, &parent2);
           gtk_tree_store_set(store, &iter, DT_FOLDER_NAME, basename,
                                            DT_FOLDER_PATH, fullname,
-                                           DT_FOLDER_EXPANDED, FALSE, -1);
+                                           DT_FOLDER_EXPANDED, FALSE,
+                                           DT_FOLDER_ROOT_ORDER, 0, -1);
           // fake child
           gtk_tree_store_append(store, &child, &iter);
-          gtk_tree_store_set(store, &iter, DT_FOLDER_EXPANDED, FALSE, -1);
+          gtk_tree_store_set(store, &child, DT_FOLDER_EXPANDED, FALSE,
+                                           DT_FOLDER_ROOT_ORDER, 0, -1);
           g_free(uifullname);
           g_free(basename);
         }
@@ -1213,22 +1950,23 @@ static void _get_folders_list(GtkTreeStore *store,
             break;
           }
         }
-        if(selected[0] && g_str_has_prefix(selected, fullname))
-          _get_folders_list(store, &iter, fullname, selected);
+        if(selected && selected[0] && _path_is_same_or_descendant(selected, fullname))
+          _get_folders_list(store, &iter, fullname, NULL, 0, selected);
         g_free(fullname);
         i++;
       }
       gtk_tree_store_set(store, &parent2, DT_FOLDER_EXPANDED, TRUE, -1);
       g_object_unref(info);
     }
+    g_clear_error(&error);
     g_file_enumerator_close(dir_files, NULL, NULL);
     g_object_unref(dir_files);
   }
   if(!i)
   {
     // remove the fake child as there is no child
-    gtk_tree_model_iter_children(GTK_TREE_MODEL(store), &iter, &parent2);
-    gtk_tree_store_remove(store, &iter);
+    if(gtk_tree_model_iter_children(GTK_TREE_MODEL(store), &iter, &parent2))
+      gtk_tree_store_remove(store, &iter);
   }
 }
 
@@ -1244,70 +1982,6 @@ static gboolean _clear_parasitic_selection(dt_lib_module_t *self)
       gtk_tree_selection_unselect_all(selection);
   }
   return FALSE;
-}
-
-static void _remove_selected_place(GtkWidget *widget, dt_lib_module_t *self)
-{
-  dt_lib_import_t *d = (dt_lib_import_t *)self->data;
-
-  GtkTreeModel *model = gtk_tree_view_get_model(GTK_TREE_VIEW(d->placesView));
-  GtkTreeSelection *place_selection = gtk_tree_view_get_selection(GTK_TREE_VIEW(d->placesView));
-  GList *path = gtk_tree_selection_get_selected_rows(place_selection, &model);
-
-  if(!path)
-    return;
-
-  GtkTreeIter iter;
-  gtk_tree_model_get_iter(model, &iter, path->data);
-  char *folder_path;
-  gtk_tree_model_get(model, &iter, 1, &folder_path, -1);
-  _remove_place(folder_path, iter, self);
-
-  dt_conf_set_string("ui_last/import_last_place", "");
-  dt_conf_set_string("ui_last/import_last_directory", "");
-
-  _update_folders_list(self);
-  _update_files_list(self);
-}
-
-static void _places_button_press_cb(GtkGestureSingle *gesture, int n_press,
-                                        double x, double y,
-                                        dt_lib_module_t *self)
-{
-  GtkWidget *view = dt_gui_get_widget(gesture);
-  GtkTreePath *path = NULL;
-  /* gesture coordinates are relative to the widget allocation, while the
-   * treeview coordinate APIs expect bin-window coordinates */
-  gint bin_x, bin_y;
-  gtk_tree_view_convert_widget_to_bin_window_coords(GTK_TREE_VIEW(view),
-                                                    (gint)x, (gint)y, &bin_x, &bin_y);
-  if(gtk_tree_view_get_path_at_pos(GTK_TREE_VIEW(view),
-                                   bin_x, bin_y, &path, NULL, NULL, NULL))
-  {
-    GtkTreeModel *model = gtk_tree_view_get_model(GTK_TREE_VIEW(view));
-    GtkTreeIter iter;
-    gtk_tree_model_get_iter(model, &iter, path);
-
-    char *folder_name, *folder_path;
-    gtk_tree_model_get(model, &iter, 0, &folder_name, 1, &folder_path, -1);
-
-    // left-click: set as new root
-    if(gtk_gesture_single_get_current_button(gesture) == GDK_BUTTON_PRIMARY)
-    {
-      GtkTreeSelection *place_selection = gtk_tree_view_get_selection(GTK_TREE_VIEW(view));
-      gtk_tree_selection_select_path(place_selection, path);
-      dt_conf_set_string("ui_last/import_last_place", folder_path);
-      dt_conf_set_string("ui_last/import_last_directory", "");
-      _import_cancel(self);
-      _update_folders_list(self);
-      _update_files_list(self);
-    }
-
-    g_free(folder_name);
-    g_free(folder_path);
-  }
-
-  gtk_tree_path_free(path);
 }
 
 static void _folders_button_press_cb(GtkGestureSingle *gesture, int n_press,
@@ -1340,7 +2014,7 @@ static void _folders_button_press_cb(GtkGestureSingle *gesture, int n_press,
                                                            bin_x, bin_y,
                                                            NULL, NULL, NULL, NULL);
       // select and save new folder only if not click on expander
-      if(blank || (bin_x > rect.x))
+      if(blank || (bin_x >= rect.x))
       {
         GtkTreeSelection *selection = gtk_tree_view_get_selection(d->from.folderview);
         gtk_tree_selection_select_path(selection, path);
@@ -1375,152 +2049,106 @@ static void _folders_button_press_cb(GtkGestureSingle *gesture, int n_press,
   g_timeout_add_full(G_PRIORITY_DEFAULT_IDLE, 100, (GSourceFunc)_clear_parasitic_selection, self, NULL);
 }
 
-static void _folder_order_clicked(GtkTreeViewColumn *column,
-                                  dt_lib_module_t *self)
-{
-  dt_conf_set_bool("ui_last/import_last_folder_descending",
-                  !dt_conf_get_bool("ui_last/import_last_folder_descending"));
-}
-
 static void _row_expanded(GtkTreeView *view,
                           GtkTreeIter *iter,
                           GtkTreePath *path,
                           dt_lib_module_t *self)
 {
+  (void)path;
+  (void)self;
   GtkTreeModel *model = gtk_tree_view_get_model(view);
   gtk_tree_sortable_set_sort_column_id(GTK_TREE_SORTABLE(model),
                                        GTK_TREE_SORTABLE_UNSORTED_SORT_COLUMN_ID,
                                        GTK_SORT_ASCENDING);
   char *fullname;
   gtk_tree_model_get(model, iter, DT_FOLDER_PATH, &fullname, -1);
-  _get_folders_list(GTK_TREE_STORE(model), iter, fullname, "");
+  _get_folders_list(GTK_TREE_STORE(model), iter, fullname, NULL, 0, "");
   g_free(fullname);
-  gtk_tree_sortable_set_sort_column_id
-    (GTK_TREE_SORTABLE(model), DT_FOLDER_PATH,
-     dt_conf_get_bool("ui_last/import_last_folder_descending")
-     ? GTK_SORT_DESCENDING : GTK_SORT_ASCENDING);
+  gtk_tree_sortable_set_sort_column_id(GTK_TREE_SORTABLE(model),
+                                       GTK_TREE_SORTABLE_DEFAULT_SORT_COLUMN_ID,
+                                       GTK_SORT_ASCENDING);
 }
 
 static void _paned_position_changed(GtkWidget *widget, GParamSpec *pspec, gpointer user_data)
 {
+  (void)pspec;
+  (void)user_data;
   const gint position = gtk_paned_get_position(GTK_PANED(widget));
   dt_conf_set_int("ui_last/import_dialog_paned_pos", position);
 }
 
-static void _paned_places_position_changed(GtkWidget *widget, GParamSpec *pspec, gpointer user_data)
-{
-  const gint position = gtk_paned_get_position(GTK_PANED(widget));
-  dt_conf_set_int("ui_last/import_dialog_paned_places_pos", position);
-}
-
-static void _places_reset_callback(GtkWidget *widget,
-                                   dt_lib_module_t* self)
-{
-  dt_conf_set_bool("ui_last/import_dialog_show_home", TRUE);
-  dt_conf_set_bool("ui_last/import_dialog_show_pictures", TRUE);
-  dt_conf_set_bool("ui_last/import_dialog_show_mounted", TRUE);
-
-  _update_places_list(self);
-}
-
-static void _set_places_list(GtkWidget *places_paned,
-                             dt_lib_module_t* self)
+static void _set_folders_list(GtkWidget *lbox, dt_lib_module_t *self)
 {
   dt_lib_import_t *d = self->data;
-  d->placesModel = gtk_list_store_new(DT_PLACES_NUM_COLS, G_TYPE_STRING,
-                                      G_TYPE_STRING, G_TYPE_INT);
-  d->placesView = gtk_tree_view_new_with_model(GTK_TREE_MODEL(d->placesModel));
+  GtkTreeStore *store = gtk_tree_store_new(DT_FOLDER_NUM_COLS,
+                                           G_TYPE_STRING,
+                                           G_TYPE_STRING,
+                                           G_TYPE_BOOLEAN,
+                                           G_TYPE_INT);
+  gtk_tree_sortable_set_default_sort_func(GTK_TREE_SORTABLE(store),
+                                          _folder_sort_func, NULL, NULL);
+  gtk_tree_sortable_set_sort_column_id(GTK_TREE_SORTABLE(store),
+                                       GTK_TREE_SORTABLE_DEFAULT_SORT_COLUMN_ID,
+                                       GTK_SORT_ASCENDING);
 
-  GtkWidget *places_top_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-  GtkWidget *places_header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-  gtk_widget_set_tooltip_text(places_header,
-                              _("choose the root of the folder tree below"));
-
-  GtkWidget *places_label = gtk_label_new(NULL);
-  gchar *markup = g_strdup_printf("<b>  %s</b>",_("places"));
-  gtk_label_set_markup(GTK_LABEL(places_label), markup);
-  g_free(markup);
-  gtk_box_pack_start(GTK_BOX(places_header), places_label, FALSE, FALSE, 0);
-
-  GtkWidget *places_reset = dtgtk_button_new_full(dtgtk_cairo_paint_reset, 0, NULL,
-      &(dtgtk_button_config_t){
-        .tooltip = _("restore all default places you have removed"),
-        .clicked_cb = G_CALLBACK(_places_reset_callback),
-        .clicked_data = self,
-      });
-  gtk_box_pack_end(GTK_BOX(places_header), places_reset, FALSE, FALSE, 0);
-
-  d->remove_place_button = dtgtk_button_new_full(dtgtk_cairo_paint_minus_simple, 0, NULL,
-      &(dtgtk_button_config_t){
-        .tooltip = _("remove the selected custom place"),
-        .clicked_cb = G_CALLBACK(_remove_selected_place),
-        .clicked_data = self,
-      });
-  gtk_box_pack_end(GTK_BOX(places_header), d->remove_place_button, FALSE, FALSE, 0);
-
-  GtkWidget *places_add = dtgtk_button_new_full(dtgtk_cairo_paint_plus_simple, 0, NULL,
-      &(dtgtk_button_config_t){
-        .tooltip = _("add a custom place"),
-        .clicked_cb = G_CALLBACK(_lib_import_select_folder),
-        .clicked_data = self,
-      });
-  gtk_box_pack_end(GTK_BOX(places_header), places_add, FALSE, FALSE, 0);
-
-  gtk_box_pack_start(GTK_BOX(places_top_box), places_header, FALSE, FALSE, 0);
-
-  GtkWidget *placesWindow = dt_gui_scroll_wrap(d->placesView);
-  gtk_widget_set_tooltip_text(placesWindow,
-                              _("you can add custom places using the plus icon"));
-
-  gtk_tree_view_set_headers_visible(GTK_TREE_VIEW(d->placesView),FALSE);
-  gtk_tree_view_set_tooltip_column(GTK_TREE_VIEW(d->placesView), DT_PLACES_PATH);
-
-  GtkTreeViewColumn* placesColumn =
-    gtk_tree_view_column_new_with_attributes("", gtk_cell_renderer_text_new(),
-                                             "text", 0, NULL);
-  gtk_tree_view_append_column(GTK_TREE_VIEW(d->placesView), placesColumn);
-
-  gtk_box_pack_start(GTK_BOX(places_top_box), placesWindow, TRUE, TRUE, 0);
-  gtk_paned_pack1(GTK_PANED(places_paned), places_top_box, TRUE, TRUE);
-
-
-  dt_gui_connect_click(d->placesView, _places_button_press_cb, NULL, self);
-}
-
-static void _set_folders_list(GtkWidget *places_paned, dt_lib_module_t* self)
-{
-  dt_lib_import_t *d = self->data;
-  GtkTreeStore *store = gtk_tree_store_new(DT_FOLDER_NUM_COLS, G_TYPE_STRING,
-                                           G_TYPE_STRING, G_TYPE_BOOLEAN);
   d->from.folderview = GTK_TREE_VIEW(gtk_tree_view_new());
+  gtk_widget_set_name(GTK_WIDGET(d->from.folderview), "import-folder-view");
+  gtk_tree_view_set_headers_visible(d->from.folderview, FALSE);
+  gtk_tree_view_set_tooltip_column(d->from.folderview, DT_FOLDER_PATH);
+
   GtkWidget *w = dt_gui_scroll_wrap(GTK_WIDGET(d->from.folderview));
-  gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(w), GTK_POLICY_AUTOMATIC,
-                                 GTK_POLICY_ALWAYS);
+  gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(w),
+                                 GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
   gtk_widget_set_tooltip_text(GTK_WIDGET(d->from.folderview),
                               _("select a folder to see the content"));
 
+  d->from.folder_surface = _create_folder_icon_surface(d->from.dialog, 14);
+  GtkTreeViewColumn *column = gtk_tree_view_column_new();
+  GtkCellRenderer *icon_renderer = gtk_cell_renderer_pixbuf_new();
+  if(d->from.folder_surface)
+    g_object_set(icon_renderer, "surface", d->from.folder_surface, NULL);
+  gtk_cell_renderer_set_padding(icon_renderer,
+                                (gint)DT_PIXEL_APPLY_DPI(4),
+                                (gint)DT_PIXEL_APPLY_DPI(2));
+  gtk_tree_view_column_pack_start(column, icon_renderer, FALSE);
+
   GtkCellRenderer *renderer = gtk_cell_renderer_text_new();
-  GtkTreeViewColumn *column = gtk_tree_view_column_new_with_attributes(_("folders"),
-                                                                       renderer, "text",
-                                                    DT_FOLDER_NAME, NULL);
+  gtk_cell_renderer_set_padding(renderer,
+                                (gint)DT_PIXEL_APPLY_DPI(4),
+                                (gint)DT_PIXEL_APPLY_DPI(4));
+  gtk_tree_view_column_pack_start(column, renderer, TRUE);
+  gtk_tree_view_column_add_attribute(column, renderer, "text", DT_FOLDER_NAME);
+
   gtk_tree_view_append_column(d->from.folderview, column);
   gtk_tree_view_column_set_expand(column, TRUE);
   gtk_tree_view_column_set_resizable(column, TRUE);
   gtk_tree_view_set_expander_column(d->from.folderview, column);
   g_signal_connect(d->from.folderview, "row-expanded", G_CALLBACK(_row_expanded), self);
   dt_gui_connect_click(d->from.folderview, _folders_button_press_cb, NULL, self);
-  gtk_tree_view_column_set_sort_column_id(column, DT_FOLDER_PATH);
-  gtk_tree_sortable_set_sort_column_id(GTK_TREE_SORTABLE(store), DT_FOLDER_PATH,
-                                dt_conf_get_bool("ui_last/import_last_folder_descending")
-                                ? GTK_SORT_DESCENDING : GTK_SORT_ASCENDING);
-  g_signal_connect(column, "clicked", G_CALLBACK(_folder_order_clicked), self);
-  gtk_tree_view_column_set_min_width(column, DT_PIXEL_APPLY_DPI(200));
+  gtk_tree_view_column_set_min_width(column, DT_PIXEL_APPLY_DPI(190));
   d->from.foldercol = column;
   gtk_scrolled_window_set_min_content_width(GTK_SCROLLED_WINDOW(w),
-                                            DT_PIXEL_APPLY_DPI(200));
+                                            DT_PIXEL_APPLY_DPI(190));
   gtk_tree_view_set_model(d->from.folderview, GTK_TREE_MODEL(store));
-  gtk_tree_view_set_headers_visible(d->from.folderview, TRUE);
-  gtk_paned_pack2(GTK_PANED(places_paned), w, TRUE, TRUE);
+
+  GtkWidget *folder_hdr = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, DT_PIXEL_APPLY_DPI(4));
+  GtkWidget *hdr_lbl = gtk_label_new(NULL);
+  gchar *markup = g_strdup_printf("<b>%s</b>", _("folders"));
+  gtk_label_set_markup(GTK_LABEL(hdr_lbl), markup);
+  g_free(markup);
+  gtk_label_set_xalign(GTK_LABEL(hdr_lbl), 0.0f);
+  gtk_widget_set_valign(hdr_lbl, GTK_ALIGN_CENTER);
+
+  GtkWidget *browse_btn = gtk_button_new_with_label(_("other folder..."));
+  gtk_widget_set_tooltip_text(browse_btn, _("browse and jump to any folder on disk"));
+  gtk_widget_set_valign(browse_btn, GTK_ALIGN_CENTER);
+  g_signal_connect(browse_btn, "clicked", G_CALLBACK(_lib_import_select_folder), self);
+
+  gtk_box_pack_start(GTK_BOX(folder_hdr), hdr_lbl, FALSE, FALSE, DT_PIXEL_APPLY_DPI(2));
+  gtk_box_pack_start(GTK_BOX(folder_hdr), browse_btn, FALSE, FALSE, DT_PIXEL_APPLY_DPI(6));
+
+  gtk_box_pack_start(GTK_BOX(lbox), folder_hdr, FALSE, FALSE, 0);
+  gtk_box_pack_start(GTK_BOX(lbox), w, TRUE, TRUE, 0);
 }
 
 static void _expand_folder(const char *folder,
@@ -1556,277 +2184,187 @@ static void _expand_folder(const char *folder,
   }
 }
 
-static void _update_places_list(dt_lib_module_t* self)
+typedef struct dt_import_root_entry_t
 {
-  dt_lib_import_t *d = self->data;
-  gtk_list_store_clear(d->placesModel);
+  char *name;
+  char *path;
+} dt_import_root_entry_t;
 
-  // add default folders
-
-  GtkTreeIter iter, current_iter;
-  d->placesSelection = gtk_tree_view_get_selection(GTK_TREE_VIEW(d->placesView));
-  char *last_place = dt_conf_get_string("ui_last/import_last_place");
-  char *current_place = NULL;
-
-  if(dt_conf_get_bool("ui_last/import_dialog_show_home"))
-  {
-    gchar *homedir = dt_loc_get_home_dir(NULL);
-    if(homedir)
-    {
-      current_place = homedir;
-      gtk_list_store_insert_with_values(d->placesModel, &iter, -1,
-                                        DT_PLACES_NAME, _("home"), DT_PLACES_PATH,
-                                        current_place, DT_PLACES_TYPE, DT_TYPE_HOME, -1);
-      if(!g_strcmp0(current_place, last_place))
-        gtk_tree_selection_select_iter(d->placesSelection, &iter);
-      current_iter = iter;
-    }
-  }
-
-  if(dt_conf_get_bool("ui_last/import_dialog_show_pictures")
-     && g_get_user_special_dir(G_USER_DIRECTORY_PICTURES))
-  {
-    g_free(current_place);
-    current_place = g_strdup(g_get_user_special_dir(G_USER_DIRECTORY_PICTURES));
-    gtk_list_store_insert_with_values(d->placesModel, &iter, -1,
-                                      DT_PLACES_NAME, _("pictures"), DT_PLACES_PATH,
-                                      current_place, DT_PLACES_TYPE, DT_TYPE_PIC, -1);
-    if(!g_strcmp0(current_place, last_place))
-      gtk_tree_selection_select_iter(d->placesSelection, &iter);
-    current_iter = iter;
-  }
-
-  // set home/pictures as default
-  if(last_place[0] == '\0' && current_place)
-  {
-    dt_conf_set_string("ui_last/import_last_place", current_place);
-    gtk_tree_selection_select_iter(d->placesSelection, &current_iter);
-  }
-  g_free(current_place);
-
-  // add mounted drives
-  if(dt_conf_get_bool("ui_last/import_dialog_show_mounted"))
-  {
-    GVolumeMonitor *placesMonitor = g_volume_monitor_get();
-    GList *drives, *drive, *volumes, *volume;
-    drives = g_volume_monitor_get_connected_drives(placesMonitor);
-
-    for(drive = drives; drive; drive = drive->next)
-    {
-      volumes = g_drive_get_volumes(drive->data);
-      for(volume = volumes; volume; volume = volume->next)
-      {
-        GMount *placesMount = g_volume_get_mount(volume->data);
-        if(placesMount)
-        {
-          GFile *placesFile = g_mount_get_root(placesMount);
-          g_object_unref(placesMount);
-
-          gchar *volname = g_volume_get_name(volume->data);
-          gchar *path = g_file_get_path(placesFile);
-          gtk_list_store_insert_with_values(d->placesModel, &iter, -1,
-                                            DT_PLACES_NAME, volname,
-                                            DT_PLACES_PATH, path,
-                                            DT_PLACES_TYPE, DT_TYPE_MOUNT, -1);
-          g_free(volname);
-          g_free(path);
-
-          if(!g_strcmp0(g_file_get_path(placesFile), last_place))
-            gtk_tree_selection_select_iter(d->placesSelection, &iter);
-        }
-      }
-      g_list_free(volumes);
-    }
-    g_list_free(drives);
-  }
-
-  // add folders added by user
-  GList *places = _get_custom_places();
-
-  for(GList *places_iter = places; places_iter; places_iter = places_iter->next)
-  {
-    gchar *basename = g_path_get_basename(places_iter->data);
-
-#ifdef WIN32
-    // special case: root folder shall keep the drive letter in the basename
-    if(basename[0] == G_DIR_SEPARATOR && !basename[1])
-    {
-      g_free(basename);
-      basename = g_strdup(places_iter->data);
-    }
-#endif
-
-    gtk_list_store_insert_with_values(d->placesModel, &iter, -1,
-                                      DT_PLACES_NAME, basename,
-                                      DT_PLACES_PATH, (char *)places_iter->data,
-                                      DT_PLACES_TYPE, DT_TYPE_CUSTOM, -1);
-    g_free(basename);
-    if(!g_strcmp0(places_iter->data, last_place))
-      gtk_tree_selection_select_iter(d->placesSelection, &iter);
-  }
-  g_free(last_place);
-  // the list returned by _get_custom_places references a single
-  // string that has been split on commas.  Release it by freeing the
-  // data of the list's first node
-  if(places)
-    g_free(places->data);
-  g_list_free(places);
-
-  _update_folders_list(self);
-  _update_files_list(self);
+static void _import_root_entry_free(gpointer data)
+{
+  dt_import_root_entry_t *e = (dt_import_root_entry_t *)data;
+  if(!e) return;
+  g_free(e->name);
+  g_free(e->path);
+  g_free(e);
 }
 
-static void _update_folders_list(dt_lib_module_t* self)
+static void _append_import_root(GPtrArray *roots, const char *name, const char *raw_path)
+{
+  if(!raw_path || !raw_path[0] || !g_file_test(raw_path, G_FILE_TEST_IS_DIR))
+    return;
+
+  char *path = g_strdup(raw_path);
+  size_t len = strlen(path);
+  while(len > 1 && G_IS_DIR_SEPARATOR(path[len - 1])
+#ifdef _WIN32
+        && !(len == 3 && path[1] == ':')
+#endif
+        )
+    path[--len] = '\0';
+
+  for(guint i = 0; i < roots->len; i++)
+  {
+    const dt_import_root_entry_t *existing = g_ptr_array_index(roots, i);
+    if(!g_strcmp0(existing->path, path))
+    {
+      g_free(path);
+      return;
+    }
+  }
+
+  dt_import_root_entry_t *e = g_new0(dt_import_root_entry_t, 1);
+  e->name = (name && name[0]) ? g_strdup(name) : g_path_get_basename(path);
+  e->path = path;
+  g_ptr_array_add(roots, e);
+}
+
+static void _update_folders_list(dt_lib_module_t *self)
 {
   dt_lib_import_t *d = self->data;
   GtkTreeModel *model = gtk_tree_view_get_model(GTK_TREE_VIEW(d->from.folderview));
   g_object_ref(model);
   gtk_tree_view_set_model(d->from.folderview, NULL);
   gtk_tree_store_clear(GTK_TREE_STORE(model));
-  const char *last_place = dt_conf_get_string_const("ui_last/import_last_place");
+
+  GPtrArray *roots = g_ptr_array_new_with_free_func(_import_root_entry_free);
+  _append_import_root(roots, _("desktop"), g_get_user_special_dir(G_USER_DIRECTORY_DESKTOP));
+  _append_import_root(roots, _("downloads"), g_get_user_special_dir(G_USER_DIRECTORY_DOWNLOAD));
+  _append_import_root(roots, _("pictures"), g_get_user_special_dir(G_USER_DIRECTORY_PICTURES));
+
+  gchar *homedir = dt_loc_get_home_dir(NULL);
+  _append_import_root(roots, _("home folder"), homedir);
+  g_free(homedir);
+
+#ifdef _WIN32
+  for(char drv = 'A'; drv <= 'Z'; drv++)
+  {
+    char dpath[4] = { drv, ':', '\\', '\0' };
+    if(g_file_test(dpath, G_FILE_TEST_IS_DIR))
+      _append_import_root(roots, dpath, dpath);
+  }
+#else
+#ifdef __APPLE__
+  GDir *vdir = g_dir_open("/Volumes", 0, NULL);
+  if(vdir)
+  {
+    const char *entry = NULL;
+    while((entry = g_dir_read_name(vdir)))
+    {
+      if(entry[0] == '.') continue;
+      gchar *vpath = g_build_filename("/Volumes", entry, NULL);
+      char *resolved = realpath(vpath, NULL);
+      const gboolean is_root = resolved && !g_strcmp0(resolved, "/");
+      free(resolved);
+      if(!is_root && g_file_test(vpath, G_FILE_TEST_IS_DIR))
+        _append_import_root(roots, entry, vpath);
+      g_free(vpath);
+    }
+    g_dir_close(vdir);
+  }
+#endif
+  GVolumeMonitor *vm = g_volume_monitor_get();
+  if(vm)
+  {
+    GList *mounts = g_volume_monitor_get_mounts(vm);
+    for(GList *m = mounts; m; m = g_list_next(m))
+    {
+      GMount *mount = G_MOUNT(m->data);
+      GFile *root = g_mount_get_root(mount);
+      if(root)
+      {
+        gchar *mp = g_file_get_path(root);
+        gchar *mname = g_mount_get_name(mount);
+        if(mp && g_strcmp0(mp, "/") != 0 && g_file_test(mp, G_FILE_TEST_IS_DIR))
+          _append_import_root(roots, mname, mp);
+        g_free(mname);
+        g_free(mp);
+        g_object_unref(root);
+      }
+    }
+    g_list_free_full(mounts, g_object_unref);
+    g_object_unref(vm);
+  }
+  _append_import_root(roots, _("system disk"), "/");
+#endif
+
   char *folder = dt_conf_get_path("ui_last/import_last_directory");
+  if(!folder[0] || !g_file_test(folder, G_FILE_TEST_IS_DIR))
+  {
+    g_free(folder);
+    folder = dt_conf_get_path("ui_last/import_last_place");
+  }
+  if((!folder[0] || !g_file_test(folder, G_FILE_TEST_IS_DIR)) && roots->len > 0)
+  {
+    g_free(folder);
+    folder = g_strdup(((const dt_import_root_entry_t *)g_ptr_array_index(roots, 0))->path);
+  }
+  if(folder[0] && g_file_test(folder, G_FILE_TEST_IS_DIR))
+    dt_conf_set_string("ui_last/import_last_directory", folder);
+
+  int best_idx = -1;
+  size_t best_len = 0;
+  for(guint i = 0; i < roots->len; i++)
+  {
+    const dt_import_root_entry_t *e = g_ptr_array_index(roots, i);
+    if(_path_is_same_or_descendant(folder, e->path))
+    {
+      const size_t l = strlen(e->path);
+      if(best_idx < 0 || l > best_len)
+      {
+        best_idx = (int)i;
+        best_len = l;
+      }
+    }
+  }
+  if(best_idx < 0 && folder[0] && g_file_test(folder, G_FILE_TEST_IS_DIR))
+  {
+    _append_import_root(roots, NULL, folder);
+    best_idx = (int)roots->len - 1;
+  }
+
   gtk_tree_sortable_set_sort_column_id(GTK_TREE_SORTABLE(model),
                                        GTK_TREE_SORTABLE_UNSORTED_SORT_COLUMN_ID,
                                        GTK_SORT_ASCENDING);
-  gtk_widget_set_sensitive(d->remove_place_button, last_place[0]);
-  _get_folders_list(GTK_TREE_STORE(model), NULL, last_place, folder);
-  gtk_tree_sortable_set_sort_column_id
-    (GTK_TREE_SORTABLE(model), DT_FOLDER_PATH,
-     dt_conf_get_bool("ui_last/import_last_folder_descending")
-     ? GTK_SORT_DESCENDING : GTK_SORT_ASCENDING);
+
+  for(guint i = 0; i < roots->len; i++)
+  {
+    const dt_import_root_entry_t *e = g_ptr_array_index(roots, i);
+    _get_folders_list(GTK_TREE_STORE(model),
+                      NULL,
+                      e->path,
+                      e->name,
+                      (gint)(i + 1),
+                      ((int)i == best_idx) ? folder : "");
+  }
+
+  gtk_tree_sortable_set_sort_column_id(GTK_TREE_SORTABLE(model),
+                                       GTK_TREE_SORTABLE_DEFAULT_SORT_COLUMN_ID,
+                                       GTK_SORT_ASCENDING);
   gtk_tree_view_set_model(d->from.folderview, model);
   g_object_unref(model);
 
-  if(folder[0] && strncmp(folder, last_place, strlen(last_place)) == 0)
+  if(folder[0])
     _expand_folder(folder, TRUE, self);
-  else
-    _expand_folder(last_place, FALSE, self);
 
+  g_ptr_array_free(roots, TRUE);
   g_free(folder);
-}
-
-static void _escape_place_name_comma(char *name)
-{
-  for(int i = 0; name && i < strlen(name); i++)
-    if(name[i] == ',') name[i] = '\1';
-}
-
-static void _restore_place_name_comma(char *name)
-{
-  for(int i = 0; name && i < strlen(name); i++)
-    if(name[i] == '\1') name[i] = ',';
-}
-
-static gboolean _find_iter_place(GtkTreeModel *model,
-                                 GtkTreeIter *iter,
-                                 const char *place)
-{
-  gboolean found = FALSE;
-  if(!place) return found;
-  char *path;
-  do
-  {
-    gtk_tree_model_get(model, iter, DT_PLACES_PATH, &path, -1);
-    found = !g_strcmp0(place, path);
-    g_free(path);
-    if(found) return found;
-  } while(gtk_tree_model_iter_next(model, iter));
-  return found;
-}
-
-static void _add_custom_place(gchar *place,
-                              dt_lib_module_t* self)
-{
-  dt_lib_import_t *d = self->data;
-
-  GtkTreeIter iter;
-  gboolean found = gtk_tree_model_get_iter_first(GTK_TREE_MODEL(d->placesModel), &iter);
-  if(found)
-    found = _find_iter_place(GTK_TREE_MODEL(d->placesModel), &iter, place);
-
-  if(!found)
-  {
-    const char *current_places = dt_conf_get_string_const("ui_last/import_custom_places");
-    _escape_place_name_comma(place);
-    gchar *places = g_strdup_printf("%s%s,", current_places, place);
-    dt_conf_set_string("ui_last/import_custom_places", places);
-    g_free(places);
-
-    _restore_place_name_comma(place);
-    gchar *basename = g_path_get_basename(place);
-#ifdef WIN32
-    // special case: root folder shall keep the drive letter in the basename
-    if(G_IS_DIR_SEPARATOR(basename[0]) && !basename[1])
-    {
-      g_free(basename);
-      basename = g_strdup(place);
-    }
-#endif
-    gtk_list_store_insert_with_values(d->placesModel, &iter, -1,
-                                      DT_PLACES_NAME, basename,
-                                      DT_PLACES_PATH, (char *)place,
-                                      DT_PLACES_TYPE, DT_TYPE_CUSTOM, -1);
-    g_free(basename);
-  }
-
-  dt_conf_set_string("ui_last/import_last_place", place);
-  gtk_tree_selection_select_iter(d->placesSelection, &iter);
-}
-
-static void _remove_place(gchar *place, GtkTreeIter iter, dt_lib_module_t* self)
-{
-  dt_lib_import_t *d = self->data;
-  _escape_place_name_comma(place);
-  const char *current_places = dt_conf_get_string_const("ui_last/import_custom_places");
-  int type = 0;
-  gtk_tree_model_get(GTK_TREE_MODEL(d->placesModel), &iter,
-                     DT_PLACES_TYPE, &type, -1);
-
-  if(type == DT_TYPE_HOME)
-    dt_conf_set_bool("ui_last/import_dialog_show_home", FALSE);
-  if(type == DT_TYPE_PIC)
-    dt_conf_set_bool("ui_last/import_dialog_show_pictures", FALSE);
-  if(type == DT_TYPE_MOUNT)
-    dt_conf_set_bool("ui_last/import_dialog_show_mounted", FALSE);
-  if(type == DT_TYPE_CUSTOM)
-  {
-    gchar *pattern = g_strdup_printf("%s,", place);
-    gchar *places = dt_util_str_replace(current_places, pattern, "");
-    dt_conf_set_string("ui_last/import_custom_places", places);
-    g_free(pattern);
-    g_free(places);
-  }
-
-  _update_places_list(self);
-}
-
-static GList* _get_custom_places()
-{
-  GList *places = NULL;
-  gchar *saved = dt_conf_get_string("ui_last/import_custom_places");
-  const int nb_saved = saved[0] ? dt_util_str_occurence(saved, ",") + 1 : 0;
-
-  for(int i = 0; i < nb_saved; i++)
-  {
-    char *next = g_strstr_len(saved, strlen(saved), ",");
-    if(next)
-      next[0] = '\0';
-    if(saved[0])
-    {
-      places = g_list_append(places, saved);
-      _restore_place_name_comma(saved);
-      if(next)
-        saved = next + 1;
-    }
-  }
-
-  return places;
 }
 
 static void _lib_import_select_folder(GtkWidget *widget,
                                       dt_lib_module_t *self)
 {
-  dt_lib_import_t *d = self->data;
+  (void)widget;
   GtkWidget *win = dt_ui_main_window(darktable.gui->ui);
 
   GtkFileChooserNative *filechooser = gtk_file_chooser_native_new(
@@ -1834,23 +2372,27 @@ static void _lib_import_select_folder(GtkWidget *widget,
       GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER, _("_open"), _("_cancel"));
 
   // run the native dialog
-  dt_conf_get_folder_to_file_chooser("ui_last/import_last_place",
+  const char *last_dir = dt_conf_get_string_const("ui_last/import_last_directory");
+  dt_conf_get_folder_to_file_chooser((last_dir && last_dir[0])
+                                     ? "ui_last/import_last_directory"
+                                     : "ui_last/import_last_place",
                                      GTK_FILE_CHOOSER(filechooser));
   if(gtk_native_dialog_run(GTK_NATIVE_DIALOG(filechooser)) == GTK_RESPONSE_ACCEPT)
   {
     char *dirname = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(filechooser));
-    _add_custom_place(dirname, self);
+    if(dirname && dirname[0])
+    {
+      dt_conf_set_string("ui_last/import_last_directory", dirname);
+      _import_cancel(self);
+      _update_folders_list(self);
+      _update_files_list(self);
+    }
     g_free(dirname);
   }
   g_object_unref(filechooser);
-
-  dt_conf_set_string("ui_last/import_last_directory", "");
-  dt_conf_set_bool("ui_last/import_recursive", FALSE);
-  dt_gui_preferences_bool_update(d->recursive);
-  _update_folders_list(self);
-  _update_files_list(self);
 }
 
+#ifdef HAVE_GPHOTO2
 static void _set_files_list(GtkWidget *rbox, dt_lib_module_t* self)
 {
   dt_lib_import_t *d = self->data;
@@ -1930,6 +2472,7 @@ static void _set_files_list(GtkWidget *rbox, dt_lib_module_t* self)
 
   gtk_box_pack_start(GTK_BOX(rbox), GTK_WIDGET(d->from.w), TRUE, TRUE, 0);
 }
+#endif
 
 static void _browse_basedir_clicked(GtkWidget *widget,
                                     GtkEntry *basedir)
@@ -1966,6 +2509,7 @@ static void _browse_basedir_clicked(GtkWidget *widget,
   g_object_unref(filechooser);
 }
 
+#ifdef HAVE_GPHOTO2
 static void _set_expander_content(GtkWidget *rbox,
                                   dt_lib_module_t* self)
 {
@@ -2027,6 +2571,7 @@ static void _set_expander_content(GtkWidget *rbox,
   gtk_box_pack_end(GTK_BOX(box), GTK_WIDGET(grid), FALSE, FALSE, 0);
   gtk_box_pack_start(GTK_BOX(rbox), GTK_WIDGET(box), FALSE, FALSE, 0);
 }
+#endif
 
 static void _import_from_dialog_new(dt_lib_module_t* self)
 {
@@ -2034,10 +2579,11 @@ static void _import_from_dialog_new(dt_lib_module_t* self)
   GtkWidget *win = dt_ui_main_window(darktable.gui->ui);
 
   d->from.dialog = gtk_dialog_new_with_buttons
-    (_(_import_text[d->import_case]), NULL,
+    (d->import_case == DT_IMPORT_CAMERA ? _(_import_text[DT_IMPORT_CAMERA]) : _("import photos"),
+     NULL,
      GTK_DIALOG_MODAL,
      _("_cancel"), GTK_RESPONSE_CANCEL,
-     _(_import_text[d->import_case]), GTK_RESPONSE_ACCEPT,
+     _("import"), GTK_RESPONSE_ACCEPT,
      NULL);
   gtk_dialog_set_default_response(GTK_DIALOG(d->from.dialog), GTK_RESPONSE_ACCEPT);
   dt_gui_dialog_add_help(GTK_DIALOG(d->from.dialog), "import_dialog");
@@ -2045,111 +2591,218 @@ static void _import_from_dialog_new(dt_lib_module_t* self)
 #ifdef GDK_WINDOWING_QUARTZ
   dt_osx_disallow_fullscreen(d->from.dialog);
 #endif
+  gtk_window_set_default_size(GTK_WINDOW(d->from.dialog),
+                              DT_PIXEL_APPLY_DPI(1120), DT_PIXEL_APPLY_DPI(720));
   dt_gui_dialog_restore_size(GTK_DIALOG(d->from.dialog), "import");
   gtk_window_set_transient_for(GTK_WINDOW(d->from.dialog), GTK_WINDOW(win));
-  dt_gui_connect_key(d->from.dialog, dt_handle_dialog_enter, self);
-
-  // images numbers in action-box
-  GtkWidget *box = dt_gui_container_first_child(GTK_CONTAINER(d->from.dialog));
-  box = dt_gui_container_first_child(GTK_CONTAINER(box)); // action-box
-
-  d->select_all = gtk_button_new_with_label(_("select all"));
-  gtk_box_pack_start(GTK_BOX(box), d->select_all, FALSE, FALSE, 2);
-  g_signal_connect(d->select_all, "clicked", G_CALLBACK(_do_select_all_clicked), self);
-
-  d->select_none = gtk_button_new_with_label(_("select none"));
-  gtk_box_pack_start(GTK_BOX(box), d->select_none, FALSE, FALSE, 2);
-  g_signal_connect(d->select_none, "clicked", G_CALLBACK(_do_select_none_clicked), self);
-
-  d->select_new = gtk_button_new_with_label(_("select new"));
-  gtk_box_pack_start(GTK_BOX(box), d->select_new, FALSE, FALSE, 2);
-  g_signal_connect(d->select_new, "clicked", G_CALLBACK(_do_select_new_clicked), self);
-
-  d->from.img_nb = gtk_label_new("");
-  gtk_widget_set_halign(d->from.img_nb, GTK_ALIGN_END);
-  gtk_box_pack_start(GTK_BOX(box), GTK_WIDGET(d->from.img_nb), TRUE, TRUE, 0);
-
-  GtkWidget *paned = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
-  gtk_paned_set_position(GTK_PANED(paned),
-                         dt_conf_get_int("ui_last/import_dialog_paned_pos"));
-
-  // right pane
-  GtkWidget *rbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
-  gtk_paned_pack2(GTK_PANED(paned), rbox, TRUE, FALSE);
-  dt_gui_dialog_add(GTK_DIALOG(d->from.dialog), paned);
-
-  guint line = 0;
-  guint col = 0;
-  GtkGrid *grid = GTK_GRID(gtk_grid_new());
-  gtk_grid_set_column_spacing(grid, DT_PIXEL_APPLY_DPI(5));
-
-  d->import_new = dt_gui_preferences_bool(grid, "ui_last/import_select_new", col++,
-                                          line, TRUE);
-  gtk_widget_set_hexpand(gtk_grid_get_child_at(grid, col++, line), TRUE);
-  g_signal_connect(G_OBJECT(d->import_new), "toggled",
-                   G_CALLBACK(_import_new_toggled), self);
+  dt_gui_connect_key(d->from.dialog, _import_dialog_key_pressed, self);
 
   if(d->import_case != DT_IMPORT_CAMERA)
   {
-    d->recursive = dt_gui_preferences_bool(grid, "ui_last/import_recursive", col++,
-                                           line, TRUE);
-    gtk_widget_set_hexpand(gtk_grid_get_child_at(grid, col++, line), TRUE);
-    g_signal_connect(G_OBJECT(d->recursive), "toggled",
-                     G_CALLBACK(_recursive_toggled), self);
+    d->from.grid_items = g_ptr_array_new_with_free_func(_grid_item_free);
+    d->from.thumb_px = dt_conf_get_int("ui_last/import_thumb_size");
+    if(d->from.thumb_px < 100 || d->from.thumb_px > 260) d->from.thumb_px = 160;
+    d->from.last_clicked_idx = -1;
+    d->from.hover_idx = -1;
+    d->from.thumb_pool = g_thread_pool_new(_thumb_worker, NULL, 4, FALSE, NULL);
+    g_atomic_int_set(&d->from.thumb_gen, 1);
+
+    // Top Lightroom-style mode bar: centered long [添加] [复制] buttons + description below
+    GtkWidget *top_bar = gtk_box_new(GTK_ORIENTATION_VERTICAL, DT_PIXEL_APPLY_DPI(6));
+    gtk_widget_set_margin_top(top_bar, DT_PIXEL_APPLY_DPI(8));
+    gtk_widget_set_margin_bottom(top_bar, DT_PIXEL_APPLY_DPI(6));
+    gtk_widget_set_margin_start(top_bar, DT_PIXEL_APPLY_DPI(12));
+    gtk_widget_set_margin_end(top_bar, DT_PIXEL_APPLY_DPI(12));
+
+    GtkWidget *seg_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_set_name(seg_box, "import-mode-switch");
+    dt_gui_add_class(seg_box, "linked");
+    gtk_box_set_homogeneous(GTK_BOX(seg_box), TRUE);
+    gtk_widget_set_halign(seg_box, GTK_ALIGN_CENTER);
+    d->from.mode_add_btn = gtk_toggle_button_new_with_label(_("add"));
+    d->from.mode_copy_btn = gtk_toggle_button_new_with_label(_("copy"));
+    gtk_widget_set_size_request(d->from.mode_add_btn, DT_PIXEL_APPLY_DPI(190), DT_PIXEL_APPLY_DPI(32));
+    gtk_widget_set_size_request(d->from.mode_copy_btn, DT_PIXEL_APPLY_DPI(190), DT_PIXEL_APPLY_DPI(32));
+    d->from.updating_mode = TRUE;
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(d->from.mode_add_btn), d->import_case == DT_IMPORT_INPLACE);
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(d->from.mode_copy_btn), d->import_case == DT_IMPORT_COPY);
+    d->from.updating_mode = FALSE;
+    g_signal_connect(d->from.mode_add_btn, "toggled", G_CALLBACK(_import_mode_toggled_cb), self);
+    g_signal_connect(d->from.mode_copy_btn, "toggled", G_CALLBACK(_import_mode_toggled_cb), self);
+    gtk_box_pack_start(GTK_BOX(seg_box), d->from.mode_add_btn, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(seg_box), d->from.mode_copy_btn, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(top_bar), seg_box, FALSE, FALSE, 0);
+
+    d->from.mode_desc_lbl = gtk_label_new(
+        d->import_case == DT_IMPORT_COPY
+            ? _("copy files to destination folder and add to catalog")
+            : _("add to catalog in place without moving original files"));
+    gtk_widget_set_name(d->from.mode_desc_lbl, "import-mode-desc");
+    gtk_label_set_xalign(GTK_LABEL(d->from.mode_desc_lbl), 0.5f);
+    gtk_widget_set_halign(d->from.mode_desc_lbl, GTK_ALIGN_CENTER);
+    gtk_box_pack_start(GTK_BOX(top_bar), d->from.mode_desc_lbl, FALSE, FALSE, 0);
+
+    // Destination bar (only shown in Copy mode)
+    d->from.dest_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, DT_PIXEL_APPLY_DPI(6));
+    const char *cur_base = dt_conf_get_string_const("session/base_directory_pattern");
+    if(!cur_base || !cur_base[0])
+      dt_conf_set_string("session/base_directory_pattern", "$(PICTURES_FOLDER)/Darktable");
+    GtkGrid *dgrid = GTK_GRID(gtk_grid_new());
+    gtk_grid_set_column_spacing(dgrid, DT_PIXEL_APPLY_DPI(6));
+    GtkWidget *dest_lbl = gtk_label_new(_("destination:"));
+    d->from.dest_entry = dt_gui_preferences_string(dgrid, "session/base_directory_pattern", 0, 0);
+    g_object_ref(d->from.dest_entry);
+    gtk_container_remove(GTK_CONTAINER(dgrid), d->from.dest_entry);
+    gtk_widget_set_hexpand(d->from.dest_entry, TRUE);
+    GtkWidget *browsedir = gtk_button_new_with_label(_("choose folder..."));
+    g_signal_connect(browsedir, "clicked", G_CALLBACK(_browse_basedir_clicked), d->from.dest_entry);
+    GtkWidget *sub_lbl = gtk_label_new(_("subfolder:"));
+    GtkWidget *sub_entry = dt_gui_preferences_string(dgrid, "session/sub_directory_pattern", 0, 1);
+    g_object_ref(sub_entry);
+    gtk_container_remove(GTK_CONTAINER(dgrid), sub_entry);
+    gtk_widget_set_size_request(sub_entry, DT_PIXEL_APPLY_DPI(170), -1);
+
+    gtk_box_pack_start(GTK_BOX(d->from.dest_bar), dest_lbl, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(d->from.dest_bar), d->from.dest_entry, TRUE, TRUE, 0);
+    g_object_unref(d->from.dest_entry);
+    gtk_box_pack_start(GTK_BOX(d->from.dest_bar), browsedir, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(d->from.dest_bar), sub_lbl, FALSE, FALSE, 4);
+    gtk_box_pack_start(GTK_BOX(d->from.dest_bar), sub_entry, FALSE, FALSE, 0);
+    g_object_unref(sub_entry);
+    gtk_box_pack_start(GTK_BOX(top_bar), d->from.dest_bar, FALSE, FALSE, 0);
+    gtk_widget_set_no_show_all(d->from.dest_bar, TRUE);
+    gtk_widget_set_visible(d->from.dest_bar, d->import_case == DT_IMPORT_COPY);
+
+    dt_gui_dialog_add(GTK_DIALOG(d->from.dialog), top_bar);
+    GtkWidget *hdr_sep = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
+    gtk_widget_set_name(hdr_sep, "import-header-sep");
+    dt_gui_dialog_add(GTK_DIALOG(d->from.dialog), hdr_sep);
   }
-  GtkWidget *ignore_nonraws =
-    dt_gui_preferences_bool(grid, "ui_last/import_ignore_nonraws", col++, line, TRUE);
-  gtk_widget_set_hexpand(gtk_grid_get_child_at(grid, col++, line++), TRUE);
-  g_signal_connect(G_OBJECT(ignore_nonraws), "toggled",
-                   G_CALLBACK(_ignore_nonraws_toggled), self);
-  gtk_box_pack_start(GTK_BOX(rbox), GTK_WIDGET(grid), FALSE, FALSE, 8);
 
-  // files list
-  _set_files_list(rbox, self);
-  g_timeout_add_full(G_PRIORITY_LOW, 100, (GSourceFunc)_update_files_list, self, NULL);
+  GtkWidget *paned = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
+  gtk_widget_set_name(paned, "import-main-paned");
+  int paned_pos = dt_conf_get_int("ui_last/import_dialog_paned_pos");
+  if(paned_pos < DT_PIXEL_APPLY_DPI(200)) paned_pos = DT_PIXEL_APPLY_DPI(280);
+  gtk_paned_set_position(GTK_PANED(paned), paned_pos);
 
-#ifdef HAVE_GPHOTO2
-  if(d->import_case == DT_IMPORT_CAMERA)
+  // right pane
+  GtkWidget *rbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, DT_PIXEL_APPLY_DPI(6));
+  gtk_widget_set_margin_top(rbox, DT_PIXEL_APPLY_DPI(6));
+  gtk_widget_set_margin_bottom(rbox, DT_PIXEL_APPLY_DPI(6));
+  gtk_widget_set_margin_start(rbox, DT_PIXEL_APPLY_DPI(12));
+  gtk_widget_set_margin_end(rbox, DT_PIXEL_APPLY_DPI(10));
+  gtk_paned_pack2(GTK_PANED(paned), rbox, TRUE, FALSE);
+  dt_gui_dialog_add(GTK_DIALOG(d->from.dialog), paned);
+
+  if(d->import_case != DT_IMPORT_CAMERA)
   {
+    // Right toolbar: Select All / None / New + count + Thumbnail size slider
+    GtkWidget *rbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, DT_PIXEL_APPLY_DPI(6));
+    d->select_all = gtk_button_new_with_label(_("select all"));
+    g_signal_connect(d->select_all, "clicked", G_CALLBACK(_do_select_all_clicked), self);
+    d->select_none = gtk_button_new_with_label(_("select none"));
+    g_signal_connect(d->select_none, "clicked", G_CALLBACK(_do_select_none_clicked), self);
+    d->select_new = gtk_button_new_with_label(_("select new"));
+    g_signal_connect(d->select_new, "clicked", G_CALLBACK(_do_select_new_clicked), self);
+    d->from.img_nb = gtk_label_new("");
+    gtk_widget_set_margin_start(d->from.img_nb, DT_PIXEL_APPLY_DPI(8));
+
+    GtkWidget *sz_lbl = gtk_label_new(_("thumbnail size"));
+    d->from.thumb_scale = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 100, 260, 10);
+    gtk_scale_set_draw_value(GTK_SCALE(d->from.thumb_scale), FALSE);
+    gtk_range_set_value(GTK_RANGE(d->from.thumb_scale), d->from.thumb_px);
+    gtk_widget_set_size_request(d->from.thumb_scale, DT_PIXEL_APPLY_DPI(120), -1);
+    g_signal_connect(d->from.thumb_scale, "value-changed", G_CALLBACK(_thumb_size_changed_cb), self);
+
+    gtk_box_pack_start(GTK_BOX(rbar), d->select_all, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(rbar), d->select_none, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(rbar), d->select_new, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(rbar), d->from.img_nb, TRUE, TRUE, 0);
+    gtk_box_pack_end(GTK_BOX(rbar), d->from.thumb_scale, FALSE, FALSE, 0);
+    gtk_box_pack_end(GTK_BOX(rbar), sz_lbl, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(rbox), rbar, FALSE, FALSE, 0);
+
+    // Virtualized Cairo photo preview grid
+    d->from.grid_area = gtk_drawing_area_new();
+    gtk_widget_add_events(d->from.grid_area,
+                          GDK_BUTTON_PRESS_MASK | GDK_POINTER_MOTION_MASK | GDK_LEAVE_NOTIFY_MASK);
+    g_signal_connect(d->from.grid_area, "draw", G_CALLBACK(_grid_draw_cb), self);
+    dt_gui_connect_click(d->from.grid_area, _grid_button_press_cb, NULL, self);
+    dt_gui_connect_motion(d->from.grid_area, _grid_motion_cb, NULL, NULL, self);
+
+    d->from.grid_scroll = gtk_scrolled_window_new(NULL, NULL);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(d->from.grid_scroll),
+                                   GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+    gtk_container_add(GTK_CONTAINER(d->from.grid_scroll), d->from.grid_area);
+    g_signal_connect(d->from.grid_scroll, "size-allocate", G_CALLBACK(_grid_size_allocate_cb), self);
+    GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(d->from.grid_scroll));
+    g_signal_connect(vadj, "value-changed", G_CALLBACK(_grid_scroll_changed_cb), self);
+    gtk_box_pack_start(GTK_BOX(rbox), d->from.grid_scroll, TRUE, TRUE, 0);
+
+    // Left pane: unified folder tree + options
+    g_signal_connect(paned, "notify::position", G_CALLBACK(_paned_position_changed), self);
+    GtkWidget *lbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, DT_PIXEL_APPLY_DPI(6));
+    gtk_widget_set_margin_top(lbox, DT_PIXEL_APPLY_DPI(6));
+    gtk_widget_set_margin_bottom(lbox, DT_PIXEL_APPLY_DPI(6));
+    gtk_widget_set_margin_start(lbox, DT_PIXEL_APPLY_DPI(10));
+    gtk_widget_set_margin_end(lbox, DT_PIXEL_APPLY_DPI(12));
+    gtk_paned_pack1(GTK_PANED(paned), lbox, TRUE, FALSE);
+
+    _set_folders_list(lbox, self);
+
+    GtkGrid *opt_grid = GTK_GRID(gtk_grid_new());
+    gtk_grid_set_column_spacing(opt_grid, DT_PIXEL_APPLY_DPI(5));
+    d->recursive = dt_gui_preferences_bool(opt_grid, "ui_last/import_recursive", 0, 0, FALSE);
+    g_signal_connect(G_OBJECT(d->recursive), "toggled", G_CALLBACK(_recursive_toggled), self);
+    d->import_new = dt_gui_preferences_bool(opt_grid, "ui_last/import_select_new", 0, 1, FALSE);
+    g_signal_connect(G_OBJECT(d->import_new), "toggled", G_CALLBACK(_import_new_toggled), self);
+    GtkWidget *ignore_nonraws =
+      dt_gui_preferences_bool(opt_grid, "ui_last/import_ignore_nonraws", 0, 2, FALSE);
+    g_signal_connect(G_OBJECT(ignore_nonraws), "toggled", G_CALLBACK(_ignore_nonraws_toggled), self);
+    gtk_box_pack_start(GTK_BOX(lbox), GTK_WIDGET(opt_grid), FALSE, FALSE, 4);
+
+    _update_folders_list(self);
+    _update_files_list(self);
+    gtk_widget_show_all(d->from.dialog);
+    gtk_widget_set_visible(d->from.dest_bar, d->import_case == DT_IMPORT_COPY);
+  }
+#ifdef HAVE_GPHOTO2
+  else
+  {
+    GtkWidget *box = dt_gui_container_first_child(GTK_CONTAINER(d->from.dialog));
+    box = dt_gui_container_first_child(GTK_CONTAINER(box));
+    d->select_all = gtk_button_new_with_label(_("select all"));
+    gtk_box_pack_start(GTK_BOX(box), d->select_all, FALSE, FALSE, 2);
+    g_signal_connect(d->select_all, "clicked", G_CALLBACK(_do_select_all_clicked), self);
+    d->select_none = gtk_button_new_with_label(_("select none"));
+    gtk_box_pack_start(GTK_BOX(box), d->select_none, FALSE, FALSE, 2);
+    g_signal_connect(d->select_none, "clicked", G_CALLBACK(_do_select_none_clicked), self);
+    d->select_new = gtk_button_new_with_label(_("select new"));
+    gtk_box_pack_start(GTK_BOX(box), d->select_new, FALSE, FALSE, 2);
+    g_signal_connect(d->select_new, "clicked", G_CALLBACK(_do_select_new_clicked), self);
+    d->from.img_nb = gtk_label_new("");
+    gtk_widget_set_halign(d->from.img_nb, GTK_ALIGN_END);
+    gtk_box_pack_start(GTK_BOX(box), GTK_WIDGET(d->from.img_nb), TRUE, TRUE, 0);
+
+    GtkGrid *grid = GTK_GRID(gtk_grid_new());
+    gtk_grid_set_column_spacing(grid, DT_PIXEL_APPLY_DPI(5));
+    d->import_new = dt_gui_preferences_bool(grid, "ui_last/import_select_new", 0, 0, TRUE);
+    g_signal_connect(G_OBJECT(d->import_new), "toggled", G_CALLBACK(_import_new_toggled), self);
+    GtkWidget *ignore_nonraws =
+      dt_gui_preferences_bool(grid, "ui_last/import_ignore_nonraws", 2, 0, TRUE);
+    g_signal_connect(G_OBJECT(ignore_nonraws), "toggled", G_CALLBACK(_ignore_nonraws_toggled), self);
+    gtk_box_pack_start(GTK_BOX(rbox), GTK_WIDGET(grid), FALSE, FALSE, 8);
+    _set_files_list(rbox, self);
+    g_timeout_add_full(G_PRIORITY_LOW, 100, (GSourceFunc)_update_files_list, self, NULL);
     d->from.info = dt_ui_label_new
       (_("please wait while prefetching the list of images from camera..."));
     gtk_label_set_single_line_mode(GTK_LABEL(d->from.info), FALSE);
     gtk_box_pack_start(GTK_BOX(rbox), d->from.info, FALSE, FALSE, 0);
-  }
-  else
-#endif
-  {
-    // left pane
-    g_signal_connect(paned, "notify::position", G_CALLBACK(_paned_position_changed), self);
-    GtkWidget *lbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
-    gtk_paned_pack1(GTK_PANED(paned), lbox, TRUE, FALSE);
-
-    GtkWidget *places_paned = gtk_paned_new(GTK_ORIENTATION_VERTICAL);
-
-    gtk_paned_set_position(GTK_PANED(places_paned),
-                           dt_conf_get_int("ui_last/import_dialog_paned_places_pos"));
-    g_signal_connect(places_paned, "notify::position",
-                     G_CALLBACK(_paned_places_position_changed), self);
-
-    _set_places_list(places_paned, self);
-    _set_folders_list(places_paned, self);
-    gtk_box_pack_start(GTK_BOX(lbox), places_paned, TRUE, TRUE, 0);
-
-    _update_places_list(self);
-    _update_folders_list(self);
-  }
-
-  // patterns expander
-  if(d->import_case != DT_IMPORT_INPLACE)
-  {
     _set_expander_content(rbox, self);
     gtk_widget_show_all(d->from.dialog);
     dt_gui_update_collapsible_section(&d->from.cs);
   }
-  else
-  {
-    gtk_widget_show_all(d->from.dialog);
-  }
+#endif
 
   // make sure no buttons focused, so default button is marked
   gtk_window_set_focus(GTK_WINDOW(d->from.dialog), NULL);
@@ -2182,6 +2835,17 @@ static void _import_set_collection(const char *dirname)
 static void _do_select_all(dt_lib_module_t* self)
 {
   dt_lib_import_t *d = self->data;
+  if(d->from.grid_items)
+  {
+    for(guint i = 0; i < d->from.grid_items->len; i++)
+      ((dt_import_grid_item_t *)g_ptr_array_index(d->from.grid_items, i))->checked = TRUE;
+    const guint nb = d->from.grid_items->len;
+    _update_images_number(self, nb);
+    if(!d->is_importing && d->from.dialog)
+      gtk_dialog_set_response_sensitive(GTK_DIALOG(d->from.dialog), GTK_RESPONSE_ACCEPT, nb > 0);
+    if(d->from.grid_area) gtk_widget_queue_draw(d->from.grid_area);
+    return;
+  }
 
   GtkTreeSelection *selection = gtk_tree_view_get_selection(d->from.treeview);
   gtk_tree_selection_select_all(selection);
@@ -2190,6 +2854,16 @@ static void _do_select_all(dt_lib_module_t* self)
 static void _do_select_none(dt_lib_module_t* self)
 {
   dt_lib_import_t *d = self->data;
+  if(d->from.grid_items)
+  {
+    for(guint i = 0; i < d->from.grid_items->len; i++)
+      ((dt_import_grid_item_t *)g_ptr_array_index(d->from.grid_items, i))->checked = FALSE;
+    _update_images_number(self, 0);
+    if(!d->is_importing && d->from.dialog)
+      gtk_dialog_set_response_sensitive(GTK_DIALOG(d->from.dialog), GTK_RESPONSE_ACCEPT, FALSE);
+    if(d->from.grid_area) gtk_widget_queue_draw(d->from.grid_area);
+    return;
+  }
 
   GtkTreeSelection *selection = gtk_tree_view_get_selection(d->from.treeview);
   gtk_tree_selection_unselect_all(selection);
@@ -2198,6 +2872,21 @@ static void _do_select_none(dt_lib_module_t* self)
 static uint32_t _do_select_new(dt_lib_module_t* self)
 {
   dt_lib_import_t *d = self->data;
+  if(d->from.grid_items)
+  {
+    uint32_t count = 0;
+    for(guint i = 0; i < d->from.grid_items->len; i++)
+    {
+      dt_import_grid_item_t *it = g_ptr_array_index(d->from.grid_items, i);
+      it->checked = !_item_exists_in_mode(it, d->import_case);
+      if(it->checked) count++;
+    }
+    _update_images_number(self, count);
+    if(!d->is_importing && d->from.dialog)
+      gtk_dialog_set_response_sensitive(GTK_DIALOG(d->from.dialog), GTK_RESPONSE_ACCEPT, count > 0);
+    if(d->from.grid_area) gtk_widget_queue_draw(d->from.grid_area);
+    return count;
+  }
 
   GtkTreeIter iter;
   GtkTreeModel *model = gtk_tree_view_get_model(GTK_TREE_VIEW(d->from.treeview));
@@ -2233,29 +2922,40 @@ static void _import_from_dialog_run(dt_lib_module_t* self)
     // reset filter so that view isn't empty
     dt_view_filtering_reset(darktable.view_manager, TRUE);
     GList *imgs = NULL;
-    GtkTreeModel *model = GTK_TREE_MODEL(d->from.store);
-    GtkTreeSelection *selection = gtk_tree_view_get_selection(d->from.treeview);
-    GList *paths = gtk_tree_selection_get_selected_rows(selection, &model);
     char *folder = (d->import_case == DT_IMPORT_CAMERA)
       ? g_strdup("")
       : dt_conf_get_path("ui_last/import_last_directory");
 
-    for(GList *path = paths; path; path = g_list_next(path))
+    if(d->from.grid_items)
     {
-      GtkTreeIter iter;
-      gtk_tree_model_get_iter(model, &iter, (GtkTreePath *)path->data);
-      char *fullname;
-      gtk_tree_model_get(model, &iter, DT_IMPORT_FILENAME, &fullname, -1);
-      imgs = g_list_prepend(imgs, fullname);
+      for(guint i = 0; i < d->from.grid_items->len; i++)
+      {
+        const dt_import_grid_item_t *it = g_ptr_array_index(d->from.grid_items, i);
+        if(it->checked) imgs = g_list_prepend(imgs, g_strdup(it->fullname));
+      }
     }
-    g_list_free_full(paths, (GDestroyNotify)gtk_tree_path_free);
+    else
+    {
+      GtkTreeModel *model = GTK_TREE_MODEL(d->from.store);
+      GtkTreeSelection *selection = gtk_tree_view_get_selection(d->from.treeview);
+      GList *paths = gtk_tree_selection_get_selected_rows(selection, &model);
+      for(GList *path = paths; path; path = g_list_next(path))
+      {
+        GtkTreeIter iter;
+        gtk_tree_model_get_iter(model, &iter, (GtkTreePath *)path->data);
+        char *fullname;
+        gtk_tree_model_get(model, &iter, DT_IMPORT_FILENAME, &fullname, -1);
+        imgs = g_list_prepend(imgs, fullname);
+      }
+      g_list_free_full(paths, (GDestroyNotify)gtk_tree_path_free);
+    }
 
     if(imgs)
     {
       const gboolean unique = !imgs->next;
       imgs = g_list_reverse(imgs);
       char datetime_override[DT_DATETIME_LENGTH] = {0};
-      if(d->import_case != DT_IMPORT_INPLACE)
+      if(d->import_case == DT_IMPORT_CAMERA && d->from.datetime)
       {
         const char *entry = gtk_entry_get_text(GTK_ENTRY(d->from.datetime));
         if(entry[0]
@@ -2263,6 +2963,8 @@ static void _import_from_dialog_run(dt_lib_module_t* self)
                                          sizeof(datetime_override), entry))
         {
           dt_control_log(_("invalid override date/time format"));
+          g_list_free_full(imgs, g_free);
+          g_free(folder);
           break;
         }
         dt_gui_preferences_string_reset(d->from.datetime);
@@ -2291,14 +2993,8 @@ static void _import_from_dialog_run(dt_lib_module_t* self)
         }
       }
     }
-    gtk_tree_selection_unselect_all(selection);
-    if((d->import_case == DT_IMPORT_INPLACE)
-       || !dt_conf_get_bool("ui_last/import_keep_open"))
-    {
-      g_free(folder);
-      break;
-    }
     g_free(folder);
+    break;
   }
 
   _import_cancel(self);
@@ -2308,41 +3004,66 @@ static void _import_from_dialog_free(dt_lib_module_t* self)
 {
   dt_lib_import_t *d = self->data;
   d->from.event = 0;
-  g_object_unref(d->from.eye);
-  g_object_unref(d->from.store);
-  if(d->import_case != DT_IMPORT_CAMERA)
+  g_atomic_int_inc(&d->from.thumb_gen);
+  if(d->from.idle_feed_id)
+  {
+    g_source_remove(d->from.idle_feed_id);
+    d->from.idle_feed_id = 0;
+  }
+  if(d->from.thumb_pool)
+  {
+    g_thread_pool_free(d->from.thumb_pool, TRUE, FALSE);
+    d->from.thumb_pool = NULL;
+  }
+  if(d->from.grid_items)
+  {
+    g_ptr_array_free(d->from.grid_items, TRUE);
+    d->from.grid_items = NULL;
+  }
+  d->from.grid_area = NULL;
+  d->from.grid_scroll = NULL;
+  d->from.mode_add_btn = NULL;
+  d->from.mode_copy_btn = NULL;
+  d->from.mode_desc_lbl = NULL;
+  d->from.dest_bar = NULL;
+  d->from.dest_entry = NULL;
+  d->from.thumb_scale = NULL;
+  d->from.img_nb = NULL;
+  d->from.thumbs = NULL;
+  d->from.treeview = NULL;
+
+  if(d->from.eye)
+  {
+    g_object_unref(d->from.eye);
+    d->from.eye = NULL;
+  }
+  if(d->from.folder_surface)
+  {
+    cairo_surface_destroy(d->from.folder_surface);
+    d->from.folder_surface = NULL;
+  }
+  if(d->from.store)
+  {
+    g_object_unref(d->from.store);
+    d->from.store = NULL;
+  }
+  if(d->from.folderview)
   {
     GtkTreeModel *model = gtk_tree_view_get_model(d->from.folderview);
-    g_object_unref(GTK_TREE_STORE(model));
+    if(model) g_object_unref(GTK_TREE_STORE(model));
+    d->from.folderview = NULL;
   }
   // Destroy and quit
   gtk_widget_destroy(d->from.dialog);
+  d->from.dialog = NULL;
 }
 
 static void _lib_import_from_callback(GtkWidget *widget, dt_lib_module_t* self)
 {
+  (void)widget;
   dt_lib_import_t *d = self->data;
-  d->import_case = (widget == GTK_WIDGET(d->import_inplace))
-    ? DT_IMPORT_INPLACE : DT_IMPORT_COPY;
-
-  if(d->import_case == DT_IMPORT_COPY)
-  {
-    const gboolean setup = dt_conf_get_bool("setup_import_directory");
-    if(setup == FALSE)
-    {
-      const gboolean understood = dt_gui_show_standalone_yes_no_dialog
-        (_("import base directory"),
-         _("before copying images to the darktable base directory make sure it is defined as you prefer."
-           "\nfurther information can be found in the darktable manual."
-           "\n\ninspect darktable preferences -> import."
-           "\ncheck and possibly correct the 'base directory naming pattern'"),
-         _("_come back & check"), _("_understood & done"));
-      if(understood)
-        dt_conf_set_bool("setup_import_directory", TRUE);
-      else
-        return;
-    }
-  }
+  d->import_case = dt_conf_get_bool("ui_last/import_mode_copy")
+    ? DT_IMPORT_COPY : DT_IMPORT_INPLACE;
 
 #ifdef HAVE_GPHOTO2
   // on some systems, GPhoto2 is somewhat prone to crashing while
@@ -2398,24 +3119,18 @@ void gui_init(dt_lib_module_t *self)
   dt_lib_import_t *d = g_malloc0(sizeof(dt_lib_import_t));
   self->data = (void *)d;
 
-  // add import buttons
-  GtkWidget *widget = dt_action_button_new(self, N_("add to library..."),
-                                           _lib_import_from_callback, self,
-                                           _("add existing images to the library"), 0, 0);
-  d->import_inplace = GTK_BUTTON(widget);
-  gtk_widget_set_can_focus(widget, TRUE);
-  gtk_widget_set_receives_default(widget, TRUE);
+  // Single Lightroom-style import button
+  GtkWidget *import_btn = dt_action_button_new(
+      self, N_("import..."),
+      _lib_import_from_callback, self,
+      _("open import window to add photos in place or copy them into a folder"),
+      GDK_KEY_i, GDK_CONTROL_MASK | GDK_SHIFT_MASK);
+  d->import_inplace = GTK_BUTTON(import_btn);
+  gtk_widget_set_size_request(import_btn, -1, DT_PIXEL_APPLY_DPI(30));
+  gtk_widget_set_can_focus(import_btn, TRUE);
+  gtk_widget_set_receives_default(import_btn, TRUE);
 
-  widget = dt_action_button_new
-    (self, N_("copy & import..."),
-     _lib_import_from_callback, self,
-     _("copy and optionally rename images before adding them to the library"
-       "\npatterns can be defined to rename the images and specify the destination folders"),
-     GDK_KEY_i, GDK_CONTROL_MASK | GDK_SHIFT_MASK);
-  gtk_widget_set_can_focus(widget, TRUE);
-  gtk_widget_set_receives_default(widget, TRUE);
-
-  self->widget = dt_gui_vbox(dt_gui_hbox(d->import_inplace, widget));
+  self->widget = dt_gui_vbox(import_btn);
   
 #ifdef HAVE_GPHOTO2
   /* add devices container for cameras */
@@ -2429,9 +3144,11 @@ void gui_init(dt_lib_module_t *self)
   dt_action_define(DT_ACTION(self), NULL, N_("unmount camera"), NULL, &dt_action_def_button);
 #endif
 
-  // collapsible section
+  // Keep parameter widgets off-screen for preset/Lua compatibility
+  d->hidden_params_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+  g_object_ref_sink(d->hidden_params_box);
 
-  _expander_create(&d->cs, GTK_BOX(self->widget),
+  _expander_create(&d->cs, GTK_BOX(d->hidden_params_box),
                    _("parameters"), "ui_last/expander_import", self);
 
   GtkGrid *grid = GTK_GRID(gtk_grid_new());
@@ -2457,8 +3174,6 @@ void gui_init(dt_lib_module_t *self)
 
   gtk_widget_show_all(self->widget);
   gtk_widget_set_no_show_all(self->widget, TRUE);
-
-  dt_gui_update_collapsible_section(&d->cs);
 }
 
 void gui_cleanup(dt_lib_module_t *self)
@@ -2468,6 +3183,12 @@ void gui_cleanup(dt_lib_module_t *self)
   detach_lua_widgets(d->extra_lua_widgets);
 #endif
   dt_import_metadata_cleanup(&d->metadata);
+  if(d->hidden_params_box)
+  {
+    gtk_widget_destroy(d->hidden_params_box);
+    g_object_unref(d->hidden_params_box);
+    d->hidden_params_box = NULL;
+  }
   /* cleanup mem */
   g_free(self->data);
   self->data = NULL;

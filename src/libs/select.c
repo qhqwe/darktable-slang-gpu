@@ -140,15 +140,15 @@ void gui_init(dt_lib_module_t *self)
   int line = 0;
 
   d->select_all_button = dt_action_button_new(self, N_("select all"), button_clicked, GINT_TO_POINTER(0),
-                                              _("select all images in current collection"), GDK_KEY_a, GDK_CONTROL_MASK);
+                                              _("select all images in current collection"), 0, 0);
   gtk_grid_attach(grid, d->select_all_button, 0, line, 1, 1);
 
   d->select_none_button = dt_action_button_new(self, N_("select none"), button_clicked, GINT_TO_POINTER(1),
-                                              _("clear selection"), GDK_KEY_a, GDK_CONTROL_MASK | GDK_SHIFT_MASK);
+                                              _("clear selection"), 0, 0);
   gtk_grid_attach(grid, d->select_none_button, 1, line++, 1, 1);
 
   d->select_invert_button = dt_action_button_new(self, N_("invert selection"), button_clicked, GINT_TO_POINTER(2),
-                                              _("select unselected images\nin current collection"), GDK_KEY_i, GDK_CONTROL_MASK);
+                                              _("select unselected images\nin current collection"), 0, 0);
   gtk_grid_attach(grid, d->select_invert_button, 0, line, 1, 1);
 
   d->select_film_roll_button = dt_action_button_new(self, N_("select film roll"), button_clicked, GINT_TO_POINTER(3),

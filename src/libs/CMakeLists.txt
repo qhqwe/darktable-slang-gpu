@@ -26,6 +26,7 @@ set(MODULES ${MODULES} log_history)
 
 # modules
 add_library(import MODULE "import.c")
+target_link_libraries(import TIFF::TIFF)
 add_library(export MODULE "export.c" "export_metadata.c")
 add_library(copy_history MODULE "copy_history.c")
 add_library(styles MODULE "styles.c")

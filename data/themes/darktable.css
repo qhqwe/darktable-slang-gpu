@@ -1302,6 +1302,51 @@ treeview header label
   margin: 0.21em 0;
 }
 
+/* Prominent Lightroom-style folder typography in Collections and Import */
+#collect-view
+{
+  font-size: 1.18em;
+  color: @grey_90;
+}
+
+#collect-view:selected,
+#collect-view *:selected:not(check)
+{
+  background-color: shade(@field_selected_bg, 1.2);
+  color: @grey_95;
+  font-weight: 600;
+}
+
+#import-folder-view
+{
+  font-size: 1.12em;
+  color: @grey_85;
+}
+
+#import-mode-switch button
+{
+  font-size: 1.1em;
+  font-weight: 600;
+}
+
+#import-mode-desc
+{
+  color: @grey_70;
+  margin-top: 0.1em;
+}
+
+#import-header-sep
+{
+  background-color: shade(@bg_color, 0.72);
+  min-height: 1px;
+}
+
+#import-main-paned > separator
+{
+  background-color: shade(@bg_color, 0.72);
+  min-width: 1px;
+}
+
 /* Set main title in top of accel window reminder */
 .dt_accels_cat_title
 {

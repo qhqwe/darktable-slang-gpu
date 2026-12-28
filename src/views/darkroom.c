@@ -2128,7 +2128,7 @@ static void zoom_in_callback(dt_action_t *action)
   dt_view_t *self = dt_action_view(action);
   dt_develop_t *dev = self->data;
 
-  scrolled(self, dev->full.width / 2, dev->full.height / 2, 1, GDK_CONTROL_MASK);
+  scrolled(self, dev->full.width / 2, dev->full.height / 2, 1, dt_primary_accel_mask(GDK_CONTROL_MASK));
 }
 
 static void zoom_out_callback(dt_action_t *action)
@@ -2136,7 +2136,7 @@ static void zoom_out_callback(dt_action_t *action)
   dt_view_t *self = dt_action_view(action);
   dt_develop_t *dev = self->data;
 
-  scrolled(self, dev->full.width / 2, dev->full.height / 2, 0, GDK_CONTROL_MASK);
+  scrolled(self, dev->full.width / 2, dev->full.height / 2, 0, dt_primary_accel_mask(GDK_CONTROL_MASK));
 }
 
 static void skip_f_key_accel_callback(dt_action_t *action)
@@ -2159,10 +2159,13 @@ static void _toggle_pin_second_window_action(dt_action_t *action)
 static void skip_b_key_accel_callback(dt_action_t *action)
 {
   dt_develop_t *dev = dt_action_view(action)->data;
+  if(dev && dev->gui_module && dev->cropping_ext.dustspot_key_pressed
+     && dev->cropping_ext.dustspot_key_pressed(dev->gui_module, GDK_KEY_BackSpace))
+    return;
   if(dev && dev->gui_module && dev->cropping_ext.split_delete_selected_box
      && dev->cropping_ext.split_delete_selected_box(dev->gui_module))
     return;
-  _dev_jump_image(dev, -1, TRUE);
+  dt_control_prompt_remove_or_delete_images();
 }
 
 static void _darkroom_queue_redraw_tree(GtkWidget *widget);
@@ -2960,6 +2963,10 @@ static gboolean _darkroom_split_key_pressed(GtkEventControllerKey *controller,
   dt_develop_t *dev = (dt_develop_t *)user_data;
   if(!dev || !dev->gui_module)
     return FALSE;
+
+  if(dev->cropping_ext.dustspot_key_pressed
+     && dev->cropping_ext.dustspot_key_pressed(dev->gui_module, keyval))
+    return TRUE;
 
   if(keyval == GDK_KEY_BackSpace
      || keyval == GDK_KEY_Delete
@@ -4131,16 +4138,25 @@ void gui_init(dt_view_t *self)
                      GDK_KEY_1, GDK_MOD1_MASK);
 
   // zoom in/out
-  dt_action_register(DT_ACTION(self), N_("zoom in"), zoom_in_callback,
-                     GDK_KEY_plus, GDK_CONTROL_MASK);
-  dt_action_register(DT_ACTION(self), N_("zoom out"), zoom_out_callback,
-                     GDK_KEY_minus, GDK_CONTROL_MASK);
+  ac = dt_action_register(DT_ACTION(self), N_("zoom in"), zoom_in_callback,
+                          GDK_KEY_equal, GDK_CONTROL_MASK);
+  dt_shortcut_register(ac, 0, DT_ACTION_EFFECT_ACTIVATE, GDK_KEY_plus, GDK_CONTROL_MASK);
+  dt_shortcut_register(ac, 0, DT_ACTION_EFFECT_ACTIVATE, GDK_KEY_KP_Add, GDK_CONTROL_MASK);
 
-  // Shortcut to skip images
+  ac = dt_action_register(DT_ACTION(self), N_("zoom out"), zoom_out_callback,
+                          GDK_KEY_minus, GDK_CONTROL_MASK);
+  dt_shortcut_register(ac, 0, DT_ACTION_EFFECT_ACTIVATE, GDK_KEY_underscore, GDK_CONTROL_MASK);
+  dt_shortcut_register(ac, 0, DT_ACTION_EFFECT_ACTIVATE, GDK_KEY_KP_Subtract, GDK_CONTROL_MASK);
+
+  // Shortcut to skip images / delete
   dt_action_register(DT_ACTION(self), N_("image forward"), skip_f_key_accel_callback,
                      GDK_KEY_space, 0);
   dt_action_register(DT_ACTION(self), N_("image back"), skip_b_key_accel_callback,
-                     GDK_KEY_BackSpace, 0);
+                     0, 0);
+  ac = dt_action_register(DT_ACTION(self), N_("delete or remove images"),
+                          skip_b_key_accel_callback, GDK_KEY_BackSpace, 0);
+  dt_shortcut_register(ac, 0, DT_ACTION_EFFECT_ACTIVATE, GDK_KEY_Delete, 0);
+  dt_shortcut_register(ac, 0, DT_ACTION_EFFECT_ACTIVATE, GDK_KEY_KP_Delete, 0);
 
   // cycle overlay colors
   dt_action_register(DT_ACTION(self), N_("cycle overlay colors"),
@@ -5284,7 +5300,10 @@ gboolean gesture_pan(dt_view_t *self,
   }
 
   // Let active modules consume scroll for their own interactions (e.g. brush size).
+  const gboolean dustspot_pass = dt_iop_module_is(dev->gui_module, "dustspot")
+                                 && !dt_modifier_is(state, GDK_SHIFT_MASK);
   if(dev->gui_module && dev->gui_module->scrolled
+     && !dustspot_pass
      && !darktable.develop->darkroom_skip_mouse_events
      && !dt_iop_color_picker_is_visible(dev)
      && dt_dev_modulegroups_test_activated(darktable.develop))

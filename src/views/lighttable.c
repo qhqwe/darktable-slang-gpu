@@ -1061,7 +1061,7 @@ static void zoom_out_callback(dt_action_t *action)
   int zoom = dt_view_lighttable_get_zoom(darktable.view_manager);
 
   zoom++;
-  if(zoom > 2 * DT_LIGHTTABLE_MAX_ZOOM) zoom = 2 * DT_LIGHTTABLE_MAX_ZOOM;
+  if(zoom > DT_LIGHTTABLE_MAX_ZOOM) zoom = DT_LIGHTTABLE_MAX_ZOOM;
 
   dt_view_lighttable_set_zoom(darktable.view_manager, zoom);
 }
@@ -1325,12 +1325,16 @@ void gui_init(dt_view_t *self)
                      _accel_culling_zoom_fit, 0, 0);
 
   // zoom in/out/min/max
-  dt_action_register(DT_ACTION(self), N_("zoom in"),
-                     zoom_in_callback, GDK_KEY_plus, GDK_CONTROL_MASK);
+  ac = dt_action_register(DT_ACTION(self), N_("zoom in"),
+                          zoom_in_callback, GDK_KEY_equal, GDK_CONTROL_MASK);
+  dt_shortcut_register(ac, 0, DT_ACTION_EFFECT_ACTIVATE, GDK_KEY_plus, GDK_CONTROL_MASK);
+  dt_shortcut_register(ac, 0, DT_ACTION_EFFECT_ACTIVATE, GDK_KEY_KP_Add, GDK_CONTROL_MASK);
   dt_action_register(DT_ACTION(self), N_("zoom max"),
                      zoom_max_callback, GDK_KEY_plus, GDK_MOD1_MASK);
-  dt_action_register(DT_ACTION(self), N_("zoom out"),
-                     zoom_out_callback, GDK_KEY_minus, GDK_CONTROL_MASK);
+  ac = dt_action_register(DT_ACTION(self), N_("zoom out"),
+                          zoom_out_callback, GDK_KEY_minus, GDK_CONTROL_MASK);
+  dt_shortcut_register(ac, 0, DT_ACTION_EFFECT_ACTIVATE, GDK_KEY_underscore, GDK_CONTROL_MASK);
+  dt_shortcut_register(ac, 0, DT_ACTION_EFFECT_ACTIVATE, GDK_KEY_KP_Subtract, GDK_CONTROL_MASK);
   dt_action_register(DT_ACTION(self), N_("zoom min"),
                      zoom_min_callback, GDK_KEY_minus, GDK_MOD1_MASK);
 }

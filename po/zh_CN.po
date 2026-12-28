@@ -38509,9 +38509,6 @@ msgstr "鼠标行为"
 #~ "在处理模块上操纵\n"
 #~ "用于遮罩的绘制形状"
 
-#~ msgid "feather"
-#~ msgstr "羽化"
-
 #~ msgid "duplicate this shape"
 #~ msgstr "复制此形状"
 
@@ -44857,3 +44854,160 @@ msgstr "整条底片序列（共 %d 格）"
 
 msgid "restored split sequence (%d frames)"
 msgstr "已恢复分割序列（共 %d 格）"
+
+msgid "dust spot healing"
+msgstr "灰尘修复"
+
+msgid "dust|spot|heal|clone|scratch|hair|srd"
+msgstr "灰尘|污点|划痕|毛发|修复|仿制|除尘"
+
+msgid "manually click dust specks or drag over scratches and hairs on film scans to fill them from the surrounding image texture"
+msgstr "在底片扫描图上单击灰尘点，或拖动涂抹划痕与毛发，依据周边图像纹理自动取样填充"
+
+msgid "brush size"
+msgstr "画笔大小"
+
+msgid "number of spots"
+msgstr "修复点数量"
+
+msgid "%d spots healed"
+msgstr "已修复 %d 处"
+
+msgid "no spots yet"
+msgstr "尚未修复任何污点"
+
+msgid "feather"
+msgstr "边缘羽化"
+
+msgid "softness of the spot edge"
+msgstr "修复点边缘的柔和程度"
+
+msgid "maximum number of spots reached"
+msgstr "已达到修复点数量上限"
+
+msgid "removed all dust spots"
+msgstr "已清除全部修复点"
+
+msgid "click a dust speck to heal it, drag to paint a healing strip\nhold Space + drag to pan the image, Shift+scroll or [ ] to resize\ndrag a spot or strip to move it, drag its edge to resize it,\ndrag the dashed source outline to choose another source\nright-click or Backspace/Delete removes the selected spot"
+msgstr "单击灰尘点即可修复，左键拖动可绘制连续条形修复选区\n按住空格键 + 拖动可平移画面，Shift + 滚轮或 [ ] 键调整大小\n拖动选区可移动，拖动边缘可调整粗细，\n拖动虚线取样框可重新选择取样位置\n右键或 Backspace/Delete 删除选中的修复点"
+
+msgid "heal: copy texture and match the surrounding color and brightness\nclone: copy the source pixels unchanged"
+msgstr "修复：复制纹理并匹配周边颜色与亮度\n仿制：原样复制取样处像素"
+
+msgid "import photos"
+msgstr "导入照片"
+
+msgid "open import window to add photos in place or copy them into a folder"
+msgstr "打开导入窗口，可原位添加照片或复制到指定文件夹"
+
+msgid "add to catalog in place without moving original files"
+msgstr "保留原文件位置不变，直接添加到图库目录"
+
+msgid "copy files to destination folder and add to catalog"
+msgstr "将照片复制到目标文件夹后再添加到图库"
+
+msgid "destination:"
+msgstr "复制到："
+
+msgid "choose folder..."
+msgstr "选择目录..."
+
+msgid "subfolder:"
+msgstr "子目录："
+
+msgid "thumbnail size"
+msgstr "缩略图大小"
+
+msgid "scanning folder..."
+msgstr "正在扫描文件夹..."
+
+msgid "no supported photos in this folder"
+msgstr "此文件夹中没有支持的照片"
+
+msgid "imported"
+msgstr "已导入"
+
+msgid "desktop"
+msgstr "桌面"
+
+msgid "all photos"
+msgstr "全部照片"
+
+msgid "show all photos in library"
+msgstr "显示图库中的全部照片"
+
+msgid "folder list"
+msgstr "文件夹"
+
+msgid "folder tree"
+msgstr "目录树"
+
+msgid "search folders..."
+msgstr "搜索文件夹..."
+
+msgid "delete selected folders..."
+msgstr "删除所选文件夹..."
+
+msgid "delete %d selected folders..."
+msgstr "删除所选 %d 个文件夹..."
+
+msgid "delete selected folders"
+msgstr "删除所选文件夹"
+
+msgid "delete the selected folder (%d photo)?"
+msgid_plural "delete %d selected folders (%d photos total)?"
+msgstr[0] "确定要删除所选 %d 个文件夹（共 %d 张照片）吗？"
+
+msgid "• remove from library only: removes folder records from catalog and keeps files on disk.\n• delete from disk: moves photos in these folders to Trash."
+msgstr "• 仅从软件中移除：仅从目录中移除记录，保留磁盘上的原始文件。\n• 从磁盘删除：将这些文件夹中的照片移至废纸篓。"
+
+msgid "• remove from library only: removes folder records from catalog and keeps files on disk.\n• delete from disk: moves photos in these folders to Recycle Bin."
+msgstr "• 仅从软件中移除：仅从目录中移除记录，保留磁盘上的原始文件。\n• 从磁盘删除：将这些文件夹中的照片移至回收站。"
+
+msgid "remove or delete the selected folders (Cmd/Ctrl+click or Shift+click to select multiple)"
+msgstr "移除或删除所选文件夹（按住 Cmd/Ctrl 点击可多选，Shift 点击可连续多选）"
+
+msgid "show in local directory"
+msgstr "在本地目录中显示"
+
+msgid "remove or delete images"
+msgstr "移除或删除图像"
+
+msgid "delete or remove images"
+msgstr "删除或移除图像"
+
+msgid "remove or delete the selected image?"
+msgid_plural "remove or delete the %d selected images?"
+msgstr[0] "确定要移除或删除选中的 %d 张图像吗？"
+
+msgid "how do you want to remove the selected image?\n\n• remove from library only: keeps the original file on disk.\n• delete from disk: moves the original file to Trash."
+msgid_plural "how do you want to remove the %d selected images?\n\n• remove from library only: keeps the original files on disk.\n• delete from disk: moves the original files to Trash."
+msgstr[0] "请选择如何处理选中的 %d 张图像：\n\n• 仅从软件中移除：保留磁盘上的原始文件。\n• 从磁盘删除：将原始文件移至废纸篓。"
+
+msgid "how do you want to remove the selected image?\n\n• remove from library only: keeps the original file on disk.\n• delete from disk: moves the original file to Recycle Bin."
+msgid_plural "how do you want to remove the %d selected images?\n\n• remove from library only: keeps the original files on disk.\n• delete from disk: moves the original files to Recycle Bin."
+msgstr[0] "请选择如何处理选中的 %d 张图像：\n\n• 仅从软件中移除：保留磁盘上的原始文件。\n• 从磁盘删除：将原始文件移至回收站。"
+
+msgid "remove from library only"
+msgstr "仅从软件中移除"
+
+msgid "delete from disk (move to Trash)"
+msgstr "从磁盘删除（移至废纸篓）"
+
+msgid "delete from disk (move to Recycle Bin)"
+msgstr "从磁盘删除（移至回收站）"
+
+msgid "downloads"
+msgstr "下载"
+
+msgid "home folder"
+msgstr "个人主目录"
+
+msgid "system disk"
+msgstr "系统磁盘"
+
+msgid "other folder..."
+msgstr "其他文件夹..."
+
+msgid "browse and jump to any folder on disk"
+msgstr "浏览并跳转到磁盘上的任意文件夹"

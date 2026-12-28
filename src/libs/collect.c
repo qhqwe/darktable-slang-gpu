@@ -31,7 +31,9 @@
 #include "common/utility.h"
 #include "control/conf.h"
 #include "control/control.h"
+#include "control/jobs/control_jobs.h"
 #include "dtgtk/button.h"
+#include <glib/gstdio.h>
 #include "dtgtk/thumbtable.h"
 #include "gui/accelerators.h"
 #include "gui/gtk.h"
@@ -109,6 +111,11 @@ typedef struct dt_lib_collect_t
 
   GtkWidget *history_box, *history_button;
   GtkWidget *back, *forward;
+  GtkWidget *all_photos_btn, *tab_filmroll_btn, *tab_folders_btn;
+  GtkWidget *delete_folders_btn;
+  GtkTreePath *anchor_path;
+  gboolean updating_tabs;
+  cairo_surface_t *folder_surface;
 
   GSimpleActionGroup *action_group;
 } dt_lib_collect_t;
@@ -571,65 +578,264 @@ error:
   g_free(new_path);
 }
 
+static gchar *_folder_plain_path(const char *text);
+int _combo_get_active_collection(GtkWidget *combo);
+
+static void _collect_update_delete_btn(dt_lib_collect_t *d)
+{
+  if(!d || !d->delete_folders_btn) return;
+  const int prop = _combo_get_active_collection(d->rule[d->active_rule].combo);
+  const gboolean is_folder_mode = (prop == DT_COLLECTION_PROP_FILMROLL
+                                   || prop == DT_COLLECTION_PROP_FOLDERS);
+  gtk_widget_set_visible(d->delete_folders_btn, is_folder_mode);
+  if(!is_folder_mode) return;
+
+  GtkTreeSelection *sel = gtk_tree_view_get_selection(d->view);
+  const int n = sel ? gtk_tree_selection_count_selected_rows(sel) : 0;
+  gtk_widget_set_sensitive(d->delete_folders_btn, n > 0);
+  if(n > 1)
+  {
+    gchar *lbl = g_strdup_printf(_("delete %d selected folders..."), n);
+    gtk_button_set_label(GTK_BUTTON(d->delete_folders_btn), lbl);
+    g_free(lbl);
+  }
+  else
+  {
+    gtk_button_set_label(GTK_BUTTON(d->delete_folders_btn), _("delete selected folders..."));
+  }
+}
+
+static void _collect_selection_changed_cb(GtkTreeSelection *sel, dt_lib_collect_t *d)
+{
+  (void)sel;
+  _collect_update_delete_btn(d);
+}
+
+static void _collect_delete_selected_folders(dt_lib_collect_t *d)
+{
+  if(!d || !d->view) return;
+  GtkTreeSelection *selection = gtk_tree_view_get_selection(d->view);
+  GtkTreeModel *model = NULL;
+  GList *paths = gtk_tree_selection_get_selected_rows(selection, &model);
+  if(!paths || !model)
+  {
+    g_list_free_full(paths, (GDestroyNotify)gtk_tree_path_free);
+    return;
+  }
+
+  GList *folders = NULL;
+  GList *names = NULL;
+  for(GList *l = paths; l; l = g_list_next(l))
+  {
+    GtkTreeIter iter;
+    if(gtk_tree_model_get_iter(model, &iter, (GtkTreePath *)l->data))
+    {
+      gchar *raw_path = NULL;
+      gchar *disp = NULL;
+      gtk_tree_model_get(model, &iter,
+                         DT_LIB_COLLECT_COL_PATH, &raw_path,
+                         DT_LIB_COLLECT_COL_TEXT, &disp, -1);
+      gchar *plain = _folder_plain_path(raw_path);
+      g_free(raw_path);
+      if(plain && plain[0])
+      {
+        folders = g_list_prepend(folders, plain);
+        names = g_list_prepend(names, disp ? disp : g_strdup(plain));
+      }
+      else
+      {
+        g_free(plain);
+        g_free(disp);
+      }
+    }
+  }
+  g_list_free_full(paths, (GDestroyNotify)gtk_tree_path_free);
+
+  if(!folders)
+  {
+    g_list_free_full(names, g_free);
+    return;
+  }
+  folders = g_list_reverse(folders);
+  names = g_list_reverse(names);
+
+  GHashTable *seen = g_hash_table_new(g_direct_hash, g_direct_equal);
+  GList *imgs = NULL;
+  for(GList *f = folders; f; f = g_list_next(f))
+  {
+    const char *fp = (const char *)f->data;
+    gchar *child_pat = g_strconcat(fp, G_DIR_SEPARATOR_S, "%", NULL);
+    sqlite3_stmt *stmt = NULL;
+    DT_DEBUG_SQLITE3_PREPARE_V2(
+        dt_database_get(darktable.db),
+        "SELECT DISTINCT mi.id FROM main.images AS mi"
+        " JOIN main.film_rolls AS fr ON mi.film_id = fr.id"
+        " WHERE fr.folder = ?1 OR fr.folder LIKE ?2",
+        -1, &stmt, NULL);
+    DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 1, fp, -1, SQLITE_TRANSIENT);
+    DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 2, child_pat, -1, SQLITE_TRANSIENT);
+    while(sqlite3_step(stmt) == SQLITE_ROW)
+    {
+      const dt_imgid_t iid = (dt_imgid_t)sqlite3_column_int(stmt, 0);
+      if(dt_is_valid_imgid(iid) && !g_hash_table_contains(seen, GINT_TO_POINTER(iid)))
+      {
+        g_hash_table_add(seen, GINT_TO_POINTER(iid));
+        imgs = g_list_prepend(imgs, GINT_TO_POINTER(iid));
+      }
+    }
+    sqlite3_finalize(stmt);
+    g_free(child_pat);
+  }
+  g_hash_table_destroy(seen);
+  imgs = g_list_reverse(imgs);
+
+  const int n_folders = g_list_length(folders);
+  const int n_imgs = g_list_length(imgs);
+
+  GString *preview = g_string_new("");
+  int shown = 0;
+  for(GList *nl = names; nl && shown < 5; nl = g_list_next(nl), shown++)
+  {
+    if(shown > 0) g_string_append(preview, "\n");
+    g_string_append_printf(preview, "  • %s", (const char *)nl->data);
+  }
+  if(n_folders > 5)
+    g_string_append_printf(preview, "\n  ...");
+
+  GtkWidget *win = dt_ui_main_window(darktable.gui->ui);
+  GtkWidget *dialog = gtk_message_dialog_new(
+      GTK_WINDOW(win),
+      GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
+      GTK_MESSAGE_QUESTION,
+      GTK_BUTTONS_NONE,
+      ngettext("delete the selected folder (%d photo)?",
+               "delete %d selected folders (%d photos total)?", n_folders),
+      n_folders == 1 ? n_imgs : n_folders, n_imgs);
+#ifdef GDK_WINDOWING_QUARTZ
+  dt_osx_disallow_fullscreen(dialog);
+#endif
+  gtk_window_set_title(GTK_WINDOW(dialog), _("delete selected folders"));
+  gtk_message_dialog_format_secondary_text(
+      GTK_MESSAGE_DIALOG(dialog),
+      "%s\n\n%s",
+      preview->str,
+#ifdef __APPLE__
+      _("• remove from library only: removes folder records from catalog and keeps files on disk.\n"
+        "• delete from disk: moves photos in these folders to Trash.")
+#else
+      _("• remove from library only: removes folder records from catalog and keeps files on disk.\n"
+        "• delete from disk: moves photos in these folders to Recycle Bin.")
+#endif
+  );
+  g_string_free(preview, TRUE);
+
+  gtk_dialog_add_button(GTK_DIALOG(dialog), _("_cancel"), GTK_RESPONSE_CANCEL);
+  gtk_dialog_add_button(GTK_DIALOG(dialog), _("remove from library only"), 1);
+  GtkWidget *del_btn = gtk_dialog_add_button(
+      GTK_DIALOG(dialog),
+#ifdef __APPLE__
+      _("delete from disk (move to Trash)"),
+#else
+      _("delete from disk (move to Recycle Bin)"),
+#endif
+      2);
+  dt_gui_add_class(del_btn, "destructive-action");
+  gtk_dialog_set_default_response(GTK_DIALOG(dialog), 1);
+
+  const gint resp = gtk_dialog_run(GTK_DIALOG(dialog));
+  gtk_widget_destroy(dialog);
+
+  if(resp == 1 || resp == 2)
+  {
+    for(GList *f = folders; f; f = g_list_next(f))
+    {
+      const char *fp = (const char *)f->data;
+      gchar *child_pat = g_strconcat(fp, G_DIR_SEPARATOR_S, "%", NULL);
+      sqlite3_stmt *stmt = NULL;
+      DT_DEBUG_SQLITE3_PREPARE_V2(
+          dt_database_get(darktable.db),
+          "DELETE FROM main.film_rolls"
+          " WHERE (folder = ?1 OR folder LIKE ?2)"
+          " AND id NOT IN (SELECT DISTINCT film_id FROM main.images)",
+          -1, &stmt, NULL);
+      DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 1, fp, -1, SQLITE_TRANSIENT);
+      DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 2, child_pat, -1, SQLITE_TRANSIENT);
+      sqlite3_step(stmt);
+      sqlite3_finalize(stmt);
+      g_free(child_pat);
+    }
+    if(imgs)
+    {
+      dt_control_remove_or_delete_images_direct(imgs, resp == 2);
+      imgs = NULL;
+    }
+    else
+    {
+      dt_film_remove_empty();
+      d->view_rule = -1;
+      dt_collection_update_query(darktable.collection, DT_COLLECTION_CHANGE_NEW_QUERY,
+                                 DT_COLLECTION_PROP_UNDEF, NULL);
+      DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_FILMROLLS_CHANGED);
+    }
+    if(resp == 2)
+    {
+      for(GList *f = folders; f; f = g_list_next(f))
+        (void)g_rmdir((const char *)f->data);
+    }
+  }
+  else
+  {
+    g_list_free(imgs);
+  }
+
+  g_list_free_full(folders, g_free);
+  g_list_free_full(names, g_free);
+}
+
 static void _view_popup_menu_onRemove(GSimpleAction *action,
                                       GVariant *parameter,
                                       gpointer user_data)
 {
+  (void)action;
+  (void)parameter;
+  GtkWidget *treeview = GTK_WIDGET(user_data);
+  dt_lib_collect_t *d = g_object_get_data(G_OBJECT(treeview), "dt-collect-data");
+  if(d) _collect_delete_selected_folders(d);
+}
+
+static void _view_popup_menu_onReveal(GSimpleAction *action,
+                                      GVariant *parameter,
+                                      gpointer user_data)
+{
+  (void)action;
+  (void)parameter;
   GtkTreeView *treeview = GTK_TREE_VIEW(user_data);
-
-  GtkTreeSelection *selection;
-  GtkTreeIter iter, model_iter;
-  GtkTreeModel *model;
-
-  /* Get info about the filmroll (or parent) selected */
-  model = gtk_tree_view_get_model(treeview);
-  selection = gtk_tree_view_get_selection(GTK_TREE_VIEW(treeview));
-  if(gtk_tree_selection_get_selected(selection, &model, &iter))
+  GtkTreeSelection *selection = gtk_tree_view_get_selection(treeview);
+  GtkTreeModel *model = NULL;
+  GList *paths = gtk_tree_selection_get_selected_rows(selection, &model);
+  if(paths && model)
   {
-    gchar *filmroll_path = NULL;
-    gchar *fullq = NULL;
-
-    gtk_tree_model_get(model, &iter, DT_LIB_COLLECT_COL_PATH, &filmroll_path, -1);
-    char *escaped_filmroll_path = sqlite3_mprintf("%q", filmroll_path);
-
-    /* Clean selected images, and add to the table those which are going to be deleted */
-    DT_DEBUG_SQLITE3_EXEC(dt_database_get(darktable.db),
-                          "DELETE FROM main.selected_images", NULL, NULL, NULL);
-
-    // clang-format off
-    fullq = g_strdup_printf
-      ("INSERT INTO main.selected_images (imgid)"
-       " SELECT id"
-       " FROM main.images"
-       " WHERE film_id IN (SELECT id FROM main.film_rolls WHERE folder LIKE '%s%%')",
-       escaped_filmroll_path);
-    // clang-format on
-
-    DT_DEBUG_SQLITE3_EXEC(dt_database_get(darktable.db), fullq, NULL, NULL, NULL);
-    g_free(filmroll_path);
-    sqlite3_free(escaped_filmroll_path);
-
-    if(dt_control_remove_images())
+    GtkTreeIter iter;
+    if(gtk_tree_model_get_iter(model, &iter, (GtkTreePath *)paths->data))
     {
-      gtk_tree_model_filter_convert_iter_to_child_iter
-        (GTK_TREE_MODEL_FILTER(model), &model_iter, &iter);
-
-      if(gtk_tree_model_get_flags(model) == GTK_TREE_MODEL_LIST_ONLY)
+      gchar *raw = NULL;
+      gtk_tree_model_get(model, &iter, DT_LIB_COLLECT_COL_PATH, &raw, -1);
+      gchar *plain = _folder_plain_path(raw);
+      g_free(raw);
+      if(plain && plain[0])
       {
-        gtk_list_store_remove
-          (GTK_LIST_STORE(gtk_tree_model_filter_get_model(GTK_TREE_MODEL_FILTER(model))),
-           &model_iter);
+        gchar *uri = g_filename_to_uri(plain, NULL, NULL);
+        if(uri)
+        {
+          gtk_show_uri_on_window(GTK_WINDOW(dt_ui_main_window(darktable.gui->ui)),
+                                 uri, GDK_CURRENT_TIME, NULL);
+          g_free(uri);
+        }
       }
-      else
-      {
-        gtk_tree_store_remove
-          (GTK_TREE_STORE(gtk_tree_model_filter_get_model(GTK_TREE_MODEL_FILTER(model))),
-           &model_iter);
-      }
+      g_free(plain);
     }
-
-    g_free(fullq);
   }
+  g_list_free_full(paths, (GDestroyNotify)gtk_tree_path_free);
 }
 
 static void _view_popup_menu(GtkWidget *treeview,
@@ -642,6 +848,7 @@ static void _view_popup_menu(GtkWidget *treeview,
     GActionEntry action_entries[] =
     {
       { "update", _view_popup_menu_onSearchFilmroll, NULL, NULL },
+      { "reveal", _view_popup_menu_onReveal,         NULL, NULL },
       { "remove", _view_popup_menu_onRemove,         NULL, NULL }
     };
 
@@ -656,9 +863,16 @@ static void _view_popup_menu(GtkWidget *treeview,
     g_object_unref(action_group);
   }
 
+  GtkTreeSelection *sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(treeview));
+  const int n_sel = sel ? gtk_tree_selection_count_selected_rows(sel) : 0;
+
   GMenu *menu = g_menu_new();
-  g_menu_append(menu, _("update path to files..."), "collections.update");
-  g_menu_append(menu, _("remove..."), "collections.remove");
+  if(n_sel <= 1)
+  {
+    g_menu_append(menu, _("show in local directory"), "collections.reveal");
+    g_menu_append(menu, _("update path to files..."), "collections.update");
+  }
+  g_menu_append(menu, _("delete selected folders..."), "collections.remove");
 
   // popup the menu
   GtkWidget *popover_menu = dt_gui_popover_menu_from_model(GTK_WIDGET(treeview), menu);
@@ -813,6 +1027,69 @@ static void view_onButtonPressed_cb(GtkGestureSingle *gesture, int n_press,
 
   // case of a range selection
   GtkTreeSelection *selection = gtk_tree_view_get_selection(GTK_TREE_VIEW(treeview));
+  const gboolean is_folder_rule = (d->view_rule == DT_COLLECTION_PROP_FILMROLL
+                                   || d->view_rule == DT_COLLECTION_PROP_FOLDERS);
+
+  if(get_path && is_folder_rule)
+  {
+    if(button == GDK_BUTTON_PRIMARY && dt_modifier_is(mod_state, GDK_CONTROL_MASK))
+    {
+      if(gtk_tree_selection_path_is_selected(selection, path))
+        gtk_tree_selection_unselect_path(selection, path);
+      else
+        gtk_tree_selection_select_path(selection, path);
+      if(d->anchor_path) gtk_tree_path_free(d->anchor_path);
+      d->anchor_path = gtk_tree_path_copy(path);
+      _collect_update_delete_btn(d);
+      gtk_tree_path_free(path);
+      return;
+    }
+    if(button == GDK_BUTTON_PRIMARY && dt_modifier_is(mod_state, GDK_SHIFT_MASK))
+    {
+      GtkTreePath *anchor = d->anchor_path;
+      if(!anchor && gtk_tree_selection_count_selected_rows(selection) > 0)
+      {
+        GList *sels = gtk_tree_selection_get_selected_rows(selection, NULL);
+        anchor = (GtkTreePath *)sels->data;
+        gtk_tree_selection_unselect_all(selection);
+        if(gtk_tree_path_compare(path, anchor) > 0)
+          gtk_tree_selection_select_range(selection, anchor, path);
+        else
+          gtk_tree_selection_select_range(selection, path, anchor);
+        g_list_free_full(sels, (GDestroyNotify)gtk_tree_path_free);
+      }
+      else if(anchor)
+      {
+        gtk_tree_selection_unselect_all(selection);
+        if(gtk_tree_path_compare(path, anchor) > 0)
+          gtk_tree_selection_select_range(selection, anchor, path);
+        else
+          gtk_tree_selection_select_range(selection, path, anchor);
+      }
+      else
+      {
+        gtk_tree_selection_select_path(selection, path);
+        d->anchor_path = gtk_tree_path_copy(path);
+      }
+      _collect_update_delete_btn(d);
+      gtk_tree_path_free(path);
+      return;
+    }
+    if(button == GDK_BUTTON_SECONDARY)
+    {
+      if(!gtk_tree_selection_path_is_selected(selection, path))
+      {
+        gtk_tree_selection_unselect_all(selection);
+        gtk_tree_selection_select_path(selection, path);
+        row_activated_with_event(GTK_TREE_VIEW(treeview), path, NULL, (GdkEventButton *)event, d);
+      }
+      _collect_update_delete_btn(d);
+      _view_popup_menu(treeview, path, d);
+      gtk_tree_path_free(path);
+      return;
+    }
+  }
+
   if(get_path && dt_modifier_is(mod_state, GDK_SHIFT_MASK)
      && gtk_tree_selection_count_selected_rows(selection) > 0
      && (d->view_rule == DT_COLLECTION_PROP_DAY
@@ -845,6 +1122,8 @@ static void view_onButtonPressed_cb(GtkGestureSingle *gesture, int n_press,
   {
     gtk_tree_selection_unselect_all(selection);
     gtk_tree_selection_select_path(selection, path);
+    if(d->anchor_path) gtk_tree_path_free(d->anchor_path);
+    d->anchor_path = gtk_tree_path_copy(path);
   }
 
   // case of a context-menu (folder/filmroll)
@@ -1470,21 +1749,28 @@ void tree_count_show(GtkTreeViewColumn *col,
                      GtkTreeIter *iter,
                      gpointer data)
 {
-  gchar *name;
-  guint count;
+  (void)col;
+  const gboolean is_count_col = GPOINTER_TO_INT(data) != 0;
+  gchar *name = NULL;
+  guint count = 0;
 
   gtk_tree_model_get(model, iter,
                      DT_LIB_COLLECT_COL_TEXT, &name,
                      DT_LIB_COLLECT_COL_COUNT, &count, -1);
-  if(!count)
+  if(is_count_col)
   {
-    g_object_set(renderer, "text", name, NULL);
+    if(count > 0)
+    {
+      gchar *ct = g_strdup_printf("<span weight=\"600\" alpha=\"80%%\">%u</span>", count);
+      g_object_set(renderer, "markup", ct, NULL);
+      g_free(ct);
+    }
+    else
+      g_object_set(renderer, "text", "", NULL);
   }
   else
   {
-    gchar *coltext = g_strdup_printf("%s (%u)", name, count);
-    g_object_set(renderer, "text", coltext, NULL);
-    g_free(coltext);
+    g_object_set(renderer, "text", name ? name : "", NULL);
   }
 
   g_free(name);
@@ -1986,7 +2272,9 @@ static void _tree_view(dt_lib_collect_rule_t *dr)
     d->treefilter = _create_filtered_model(model, dr);
 
     GtkTreeSelection *selection = gtk_tree_view_get_selection(GTK_TREE_VIEW(d->view));
-    if(property == DT_COLLECTION_PROP_DAY || _is_time_property(property))
+    if(property == DT_COLLECTION_PROP_DAY
+       || _is_time_property(property)
+       || property == DT_COLLECTION_PROP_FOLDERS)
     {
       gtk_tree_selection_set_mode(selection, GTK_SELECTION_MULTIPLE);
     }
@@ -2034,7 +2322,8 @@ static void _tree_view(dt_lib_collect_rule_t *dr)
     needle[strlen(needle) - 2] = '\0';
   else if(g_str_has_suffix(needle, "*") || g_str_has_suffix(needle, "%"))
     needle[strlen(needle) - 1] = '\0';
-  dr->startwildcard = needle[0] == '%';
+  dr->startwildcard = (needle[0] == '%')
+    || (property == DT_COLLECTION_PROP_FOLDERS && dr->typing && needle[0] && needle[0] != '/');
   dr->searchstring =  needle[0] == '%' ? &needle[1] : needle;
   dr->expanded_path = NULL;
 
@@ -2681,7 +2970,8 @@ static void _list_view(dt_lib_collect_rule_t *dr)
        || property == DT_COLLECTION_PROP_ISO
        || property == DT_COLLECTION_PROP_EXPOSURE
        || property == DT_COLLECTION_PROP_ASPECT_RATIO
-       || property == DT_COLLECTION_PROP_RATING)
+       || property == DT_COLLECTION_PROP_RATING
+       || property == DT_COLLECTION_PROP_FILMROLL)
     {
       gtk_tree_selection_set_mode(selection, GTK_SELECTION_MULTIPLE);
     }
@@ -2955,6 +3245,17 @@ static void _lib_collect_gui_update(dt_lib_module_t *self)
 
   // update list of proposals if the module's contents are visible
   d->active_rule = active;
+  if(d->tab_filmroll_btn && d->tab_folders_btn)
+  {
+    const int p0 = _combo_get_active_collection(d->rule[0].combo);
+    d->updating_tabs = TRUE;
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(d->tab_filmroll_btn),
+                                 p0 == DT_COLLECTION_PROP_FILMROLL);
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(d->tab_folders_btn),
+                                 p0 == DT_COLLECTION_PROP_FOLDERS);
+    d->updating_tabs = FALSE;
+  }
+  _collect_update_delete_btn(d);
   dt_lib_gui_queue_update(self);
   DT_LEAVE_GUI_UPDATE();
 }
@@ -4327,12 +4628,126 @@ static gboolean _is_typed_search(const char *text)
   return memchr(text, '%', len) != NULL;
 }
 
+static void _collect_all_photos_clicked(GtkWidget *w, dt_lib_module_t *self)
+{
+  (void)w;
+  gui_reset(self);
+}
+
+static void _collect_tab_toggled(GtkToggleButton *btn, dt_lib_module_t *self)
+{
+  dt_lib_collect_t *d = self->data;
+  if(d->updating_tabs) return;
+  if(!gtk_toggle_button_get_active(btn))
+  {
+    d->updating_tabs = TRUE;
+    gtk_toggle_button_set_active(btn, TRUE);
+    d->updating_tabs = FALSE;
+    return;
+  }
+  const gboolean is_tree = (GTK_WIDGET(btn) == d->tab_folders_btn);
+  d->updating_tabs = TRUE;
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(d->tab_filmroll_btn), !is_tree);
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(d->tab_folders_btn), is_tree);
+  d->updating_tabs = FALSE;
+  d->active_rule = 0;
+  _combo_set_active_collection(d->rule[0].combo,
+                               is_tree ? DT_COLLECTION_PROP_FOLDERS : DT_COLLECTION_PROP_FILMROLL);
+}
+
+static void _collect_delete_btn_clicked(GtkWidget *w, dt_lib_module_t *self)
+{
+  (void)w;
+  dt_lib_collect_t *d = self->data;
+  _collect_delete_selected_folders(d);
+}
+
+static cairo_surface_t *_collect_create_folder_surface(GtkWidget *widget)
+{
+  const int scale = widget ? MAX(1, gtk_widget_get_scale_factor(widget)) : 1;
+  const int dim = MAX(12, (int)DT_PIXEL_APPLY_DPI(15));
+  cairo_surface_t *cst = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, dim * scale, dim * scale);
+  cairo_surface_set_device_scale(cst, scale, scale);
+  cairo_t *cr = cairo_create(cst);
+
+  const double w = dim;
+  const double h = dim;
+  const double pad = w * 0.08;
+  const double top = h * 0.18;
+  const double bot = h * 0.84;
+  const double r = w * 0.08;
+
+  cairo_set_source_rgba(cr, 0.92, 0.75, 0.38, 0.95);
+  cairo_new_sub_path(cr);
+  cairo_move_to(cr, pad, top + r);
+  cairo_arc(cr, pad + r, top + r, r, G_PI, 1.5 * G_PI);
+  cairo_line_to(cr, w * 0.42, top);
+  cairo_line_to(cr, w * 0.52, top + h * 0.11);
+  cairo_line_to(cr, w - pad - r, top + h * 0.11);
+  cairo_arc(cr, w - pad - r, top + h * 0.11 + r, r, 1.5 * G_PI, 0.0);
+  cairo_line_to(cr, w - pad, bot - r);
+  cairo_arc(cr, w - pad - r, bot - r, r, 0.0, 0.5 * G_PI);
+  cairo_line_to(cr, pad + r, bot);
+  cairo_arc(cr, pad + r, bot - r, r, 0.5 * G_PI, G_PI);
+  cairo_close_path(cr);
+  cairo_fill(cr);
+
+  cairo_destroy(cr);
+  return cst;
+}
+
+static void _tree_icon_show(GtkTreeViewColumn *col,
+                            GtkCellRenderer *renderer,
+                            GtkTreeModel *model,
+                            GtkTreeIter *iter,
+                            gpointer data)
+{
+  (void)col;
+  (void)model;
+  (void)iter;
+  dt_lib_collect_t *d = (dt_lib_collect_t *)data;
+  const int prop = _combo_get_active_collection(d->rule[d->active_rule].combo);
+  const gboolean show_icon = (prop == DT_COLLECTION_PROP_FILMROLL
+                              || prop == DT_COLLECTION_PROP_FOLDERS);
+  gtk_cell_renderer_set_visible(renderer, show_icon);
+  if(show_icon && d->folder_surface)
+    g_object_set(renderer, "surface", d->folder_surface, NULL);
+}
+
 void gui_init(dt_lib_module_t *self)
 {
   dt_lib_collect_t *d = self->data = calloc(1, sizeof(dt_lib_collect_t));
 
+  if(!dt_conf_get_bool("plugins/lighttable/collect/lr_layout_v2"))
+  {
+    dt_conf_set_bool("plugins/lighttable/collect/lr_layout_v2", TRUE);
+    dt_conf_set_bool("plugins/lighttable/collect/single-click", TRUE);
+    if(dt_conf_get_int("plugins/lighttable/collect/windowheight") > 340)
+      dt_conf_set_int("plugins/lighttable/collect/windowheight", 300);
+  }
+
   self->widget = dt_gui_vbox();
   dt_gui_add_class(self->widget, "dt_spacing_sw");
+
+  // Lightroom-style quick bar: All Photos | Folder List | Folder Tree
+  d->all_photos_btn = gtk_button_new_with_label(_("all photos"));
+  gtk_widget_set_can_focus(d->all_photos_btn, FALSE);
+  gtk_widget_set_tooltip_text(d->all_photos_btn, _("show all photos in library"));
+  g_signal_connect(d->all_photos_btn, "clicked", G_CALLBACK(_collect_all_photos_clicked), self);
+
+  GtkWidget *tab_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+  dt_gui_add_class(tab_box, "linked");
+  d->tab_filmroll_btn = gtk_toggle_button_new_with_label(_("folder list"));
+  d->tab_folders_btn = gtk_toggle_button_new_with_label(_("folder tree"));
+  gtk_widget_set_can_focus(d->tab_filmroll_btn, FALSE);
+  gtk_widget_set_can_focus(d->tab_folders_btn, FALSE);
+  g_signal_connect(d->tab_filmroll_btn, "toggled", G_CALLBACK(_collect_tab_toggled), self);
+  g_signal_connect(d->tab_folders_btn, "toggled", G_CALLBACK(_collect_tab_toggled), self);
+  gtk_box_pack_start(GTK_BOX(tab_box), d->tab_filmroll_btn, TRUE, TRUE, 0);
+  gtk_box_pack_start(GTK_BOX(tab_box), d->tab_folders_btn, TRUE, TRUE, 0);
+
+  GtkWidget *quick_bar = dt_gui_hbox(d->all_photos_btn, dt_gui_expand(tab_box));
+  dt_gui_box_add(self->widget, quick_bar);
 
   // setup the actions for this module
   const GActionEntry entries[] = {
@@ -4367,6 +4782,7 @@ void gui_init(dt_lib_module_t *self)
                      G_CALLBACK(combo_changed), d->rule + i);
 
     d->rule[i].text = w = dt_ui_entry_new(10);
+    gtk_entry_set_placeholder_text(GTK_ENTRY(w), _("search folders..."));
     gtk_widget_add_events(w, GDK_FOCUS_CHANGE_MASK | GDK_KEY_PRESS_MASK);
     dt_gui_connect_focus(w, entry_focus_in_callback, NULL, d->rule + i);
     g_signal_connect(G_OBJECT(w), "changed", G_CALLBACK(entry_changed), d->rule + i);
@@ -4385,6 +4801,8 @@ void gui_init(dt_lib_module_t *self)
   GtkTreeView *view = GTK_TREE_VIEW(gtk_tree_view_new());
   d->view_rule = -1;
   d->view = view;
+  gtk_widget_set_name(GTK_WIDGET(view), "collect-view");
+  g_object_set_data(G_OBJECT(view), "dt-collect-data", d);
   gtk_tree_view_set_headers_visible(view, FALSE);
   /* the treeview owns an internal bubble-phase GtkGestureMultiPress that
    * would fight our own selection handling: use a CAPTURE-phase gesture
@@ -4400,14 +4818,40 @@ void gui_init(dt_lib_module_t *self)
   g_signal_connect(G_OBJECT(view), "popup-menu", G_CALLBACK(view_onPopupMenu), d);
 
   GtkTreeViewColumn *col = gtk_tree_view_column_new();
+  gtk_tree_view_column_set_expand(col, TRUE);
   gtk_tree_view_append_column(view, col);
+
+  d->folder_surface = _collect_create_folder_surface(self->widget);
+  GtkCellRenderer *icon_renderer = gtk_cell_renderer_pixbuf_new();
+  gtk_cell_renderer_set_padding(icon_renderer,
+                                (gint)DT_PIXEL_APPLY_DPI(4),
+                                (gint)DT_PIXEL_APPLY_DPI(2));
+  gtk_tree_view_column_pack_start(col, icon_renderer, FALSE);
+  gtk_tree_view_column_set_cell_data_func(col, icon_renderer, _tree_icon_show, d, NULL);
+
   GtkCellRenderer *renderer = gtk_cell_renderer_text_new();
   gtk_tree_view_column_pack_start(col, renderer, TRUE);
-  gtk_tree_view_column_set_cell_data_func(col, renderer, tree_count_show, NULL, NULL);
-  g_object_set(renderer, "strikethrough", TRUE, "ellipsize",
-               PANGO_ELLIPSIZE_MIDDLE, (gchar *)0);
+  gtk_tree_view_column_set_cell_data_func(col, renderer, tree_count_show, GINT_TO_POINTER(0), NULL);
+  g_object_set(renderer,
+               "strikethrough", TRUE,
+               "ellipsize", PANGO_ELLIPSIZE_MIDDLE,
+               (gchar *)0);
+  gtk_cell_renderer_set_padding(renderer,
+                                (gint)DT_PIXEL_APPLY_DPI(4),
+                                (gint)DT_PIXEL_APPLY_DPI(4));
   gtk_tree_view_column_add_attribute(col, renderer, "strikethrough-set",
                                      DT_LIB_COLLECT_COL_UNREACHABLE);
+
+  GtkCellRenderer *count_renderer = gtk_cell_renderer_text_new();
+  gtk_tree_view_column_pack_end(col, count_renderer, FALSE);
+  gtk_tree_view_column_set_cell_data_func(col, count_renderer, tree_count_show, GINT_TO_POINTER(1), NULL);
+  gtk_cell_renderer_set_alignment(count_renderer, 1.0f, 0.5f);
+  gtk_cell_renderer_set_padding(count_renderer,
+                                (gint)DT_PIXEL_APPLY_DPI(8),
+                                (gint)DT_PIXEL_APPLY_DPI(4));
+
+  g_signal_connect(gtk_tree_view_get_selection(view), "changed",
+                   G_CALLBACK(_collect_selection_changed_cb), d);
 
   GtkTreeModel *listmodel = GTK_TREE_MODEL
     (gtk_list_store_new
@@ -4457,8 +4901,17 @@ void gui_init(dt_lib_module_t *self)
   gtk_widget_show_all(d->history_box);
   gtk_widget_set_no_show_all(d->history_button, TRUE);
 
-  dt_gui_box_add(self->widget, dt_ui_resize_wrap(GTK_WIDGET(view), 200,
+  d->delete_folders_btn = gtk_button_new_with_label(_("delete selected folders..."));
+  gtk_widget_set_can_focus(d->delete_folders_btn, FALSE);
+  gtk_widget_set_tooltip_text(
+      d->delete_folders_btn,
+      _("remove or delete the selected folders (Cmd/Ctrl+click or Shift+click to select multiple)"));
+  g_signal_connect(d->delete_folders_btn, "clicked",
+                   G_CALLBACK(_collect_delete_btn_clicked), self);
+
+  dt_gui_box_add(self->widget, dt_ui_resize_wrap(GTK_WIDGET(view), 180,
                                                  "plugins/lighttable/collect/windowheight"),
+                               d->delete_folders_btn,
                                d->history_box);
 
   /* setup proxy */
@@ -4524,6 +4977,16 @@ void gui_cleanup(dt_lib_module_t *self)
   dt_lib_collect_t *d = self->data;
 
   darktable.view_manager->proxy.module_collect.module = NULL;
+  if(d->folder_surface)
+  {
+    cairo_surface_destroy(d->folder_surface);
+    d->folder_surface = NULL;
+  }
+  if(d->anchor_path)
+  {
+    gtk_tree_path_free(d->anchor_path);
+    d->anchor_path = NULL;
+  }
   free(d->params);
 
   /* cleanup mem */

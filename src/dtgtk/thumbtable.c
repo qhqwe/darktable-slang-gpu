@@ -4053,6 +4053,12 @@ static void _accel_select_untouched(dt_action_t *action)
   dt_selection_select_unaltered(darktable.selection);
 }
 
+static void _accel_delete_or_remove(dt_action_t *action)
+{
+  (void)action;
+  dt_control_prompt_remove_or_delete_images();
+}
+
 // init all accels
 static void _thumbtable_init_accels()
 {
@@ -4086,6 +4092,11 @@ static void _thumbtable_init_accels()
                      _accel_select_film, 0, 0);
   dt_action_register(thumb_actions, N_("select untouched"),
                      _accel_select_untouched, 0, 0);
+
+  dt_action_t *del_ac = dt_action_register(thumb_actions, N_("delete or remove images"),
+                                           _accel_delete_or_remove, GDK_KEY_BackSpace, 0);
+  dt_shortcut_register(del_ac, 0, DT_ACTION_EFFECT_ACTIVATE, GDK_KEY_Delete, 0);
+  dt_shortcut_register(del_ac, 0, DT_ACTION_EFFECT_ACTIVATE, GDK_KEY_KP_Delete, 0);
 }
 
 static gboolean _filemanager_ensure_rowid_visibility(dt_thumbtable_t *table,

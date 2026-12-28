@@ -495,6 +495,7 @@ typedef struct dt_develop_t
 
     gboolean (*split_delete_selected_box)(struct dt_iop_module_t *crop_mod);
     gboolean (*split_confirm_execute)(struct dt_iop_module_t *crop_mod);
+    gboolean (*dustspot_key_pressed)(struct dt_iop_module_t *mod, guint keyval);
   } cropping_ext;
 } dt_develop_t;
 

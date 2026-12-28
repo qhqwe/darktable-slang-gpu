@@ -36,6 +36,8 @@ void dt_control_write_sidecar_files(void);
 void dt_control_write_sidecar_files_list(GList *imgs);
 void dt_control_delete_images(void);
 void dt_control_delete_images_list(GList *imgs);
+void dt_control_remove_or_delete_images_direct(GList *imgs, const gboolean delete_from_disk);
+void dt_control_prompt_remove_or_delete_images(void);
 void dt_control_delete_duplicate(const dt_imgid_t imgid);
 void dt_control_duplicate_images(const gboolean virgin);
 void dt_control_duplicate_images_list(const gboolean virgin, GList *imgs);

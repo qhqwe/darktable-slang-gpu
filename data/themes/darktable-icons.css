@@ -196,6 +196,11 @@
     background-image: url('../pixmaps/plugins/darkroom/spots.svg');
 }
 
+#iop-panel-icon-dustspot
+{
+    background-image: url('../pixmaps/plugins/darkroom/spots.svg');
+}
+
 #iop-panel-icon-lens
 {
     background-image: url('../pixmaps/plugins/darkroom/lens.svg');

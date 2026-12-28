@@ -727,16 +727,31 @@ static inline void dt_unlock_image_pair(const dt_imgid_t imgid1,
 
 extern GdkModifierType dt_modifier_shortcuts;
 
+static inline GdkModifierType dt_primary_accel_mask(const GdkModifierType mask)
+{
+#ifdef __APPLE__
+  if(mask & GDK_CONTROL_MASK)
+#if GTK_CHECK_VERSION(4, 0, 0)
+    return (GdkModifierType)((mask & ~GDK_CONTROL_MASK) | GDK_META_MASK);
+#else
+    return (GdkModifierType)((mask & ~GDK_CONTROL_MASK) | GDK_MOD2_MASK);
+#endif
+#endif
+  return mask;
+}
+
 // check whether the specified mask of modifier keys exactly matches,
 // among the set Shift+Control+(Alt/Meta).  ignores the state of any
 // other shifting keys
 static inline gboolean dt_modifier_is(const GdkModifierType state,
                                       const GdkModifierType desired_modifier_mask)
 {
-  const GdkModifierType modifiers = gtk_accelerator_get_default_mod_mask();
-//TODO: on Macs, remap the GDK_CONTROL_MASK bit in
-//desired_modifier_mask to be the bit for the Cmd key
-  return ((state | dt_modifier_shortcuts) & modifiers) == desired_modifier_mask;
+  GdkModifierType modifiers = gtk_accelerator_get_default_mod_mask();
+#ifdef __APPLE__
+  modifiers = (GdkModifierType)(modifiers | GDK_MOD2_MASK | GDK_META_MASK);
+#endif
+  const GdkModifierType desired = dt_primary_accel_mask(desired_modifier_mask);
+  return ((state | dt_modifier_shortcuts) & modifiers) == desired;
 }
 
 // check whether the given modifier state includes AT LEAST the
@@ -744,12 +759,14 @@ static inline gboolean dt_modifier_is(const GdkModifierType state,
 static inline gboolean dt_modifiers_include(const GdkModifierType state,
                                             const GdkModifierType desired_modifier_mask)
 {
-//TODO: on Macs, remap the GDK_CONTROL_MASK bit in
-//desired_modifier_mask to be the bit for the Cmd key
-  const GdkModifierType modifiers = gtk_accelerator_get_default_mod_mask();
+  GdkModifierType modifiers = gtk_accelerator_get_default_mod_mask();
+#ifdef __APPLE__
+  modifiers = (GdkModifierType)(modifiers | GDK_MOD2_MASK | GDK_META_MASK);
+#endif
+  const GdkModifierType desired = dt_primary_accel_mask(desired_modifier_mask);
   // check whether all modifier bits of interest are turned on
   return ((state | dt_modifier_shortcuts)
-          & (modifiers & desired_modifier_mask)) == desired_modifier_mask;
+          & (modifiers & desired)) == desired;
 }
 
 

@@ -709,16 +709,12 @@ static dt_lighttable_layout_t _lib_lighttable_get_layout(dt_lib_module_t *self)
 static void _lib_lighttable_set_zoom(dt_lib_module_t *self, gint zoom)
 {
   dt_lib_tool_lighttable_t *d = self->data;
-  /* Setting the spin button emits "value-changed", which would echo the value
-   * back through _set_zoom()/dt_thumbtable_zoom_changed() and snap a
-   * continuous zoomable zoom to the rounded integer.  Suppress that echo
-   * while we push a programmatic value; the slider still displays the value,
-   * it just doesn't re-trigger the zoom. */
+  zoom = CLAMP(zoom, 1, DT_LIGHTTABLE_MAX_ZOOM);
   d->updating_zoom = TRUE;
   gtk_range_set_value(GTK_RANGE(d->zoom), zoom);
-  d->current_zoom = zoom;
   d->updating_zoom = FALSE;
   _set_zoom(self, zoom);
+  d->current_zoom = zoom;
 }
 
 static gint _lib_lighttable_get_zoom(dt_lib_module_t *self)

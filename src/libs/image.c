@@ -503,7 +503,7 @@ void gui_init(dt_lib_module_t *self)
     (self, N_("remove"), button_clicked,
      GINT_TO_POINTER(0),
      _("remove images from the image library, without deleting"),
-     GDK_KEY_Delete, 0);
+     0, 0);
   gtk_grid_attach(grid, d->remove_button, 0, line, 2, 1);
 
   // delete button label and tooltip will be updated based on trash pref
