@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include "common/film_stitch.h"
 #include "control/control.h"
 #include "imageio/imageio_module.h"
 #include <inttypes.h>
@@ -76,6 +77,7 @@ void dt_control_export(GList *imgid_list,
                        const int pq_peak_nits,
                        const gchar *metadata_export);
 void dt_control_merge_hdr(void);
+void dt_control_stitch_images(GList *imgs, const dt_film_stitch_params_t *p);
 void dt_control_import(GList *imgs, const char *datetime_override, const gboolean inplace);
 void dt_control_refresh_exif(void);
 

@@ -29,6 +29,7 @@
 #include "common/metadata.h"
 #include "common/mipmap_cache.h"
 #include "common/opencl.h"
+#include "common/selection.h"
 #include "common/undo.h"
 #ifdef HAVE_DT_GPU
 #include "common/gpu/gpu_ops.h"
@@ -43,6 +44,7 @@
 #include "gui/color_picker_proxy.h"
 #include "gui/gtk.h"
 #include "gui/guides.h"
+#include "gui/stitch_dialog.h"
 #include "gui/presets.h"
 #include "iop/iop_api.h"
 
@@ -213,7 +215,7 @@ const char *name()
 
 const char *aliases()
 {
-  return _("reframe|distortion|rotate|orientation|flip|mirror|perspective|keystone|straighten|split|strip|film");
+  return _("reframe|distortion|rotate|orientation|flip|mirror|perspective|keystone|straighten|split|strip|film|stitch");
 }
 
 const char **description(dt_iop_module_t *self)
@@ -4791,6 +4793,27 @@ static void _split_execute_clicked(GtkWidget *w, dt_iop_module_t *self)
   _split_apply_boxes(self, TRUE);
 }
 
+static gboolean _crop_stitch_idle_cb(gpointer user_data)
+{
+  GList *imgs = (GList *)user_data;
+  dt_gui_stitch_dialog_run(imgs);
+  return G_SOURCE_REMOVE;
+}
+
+static void _crop_stitch_clicked(GtkWidget *w, dt_iop_module_t *self)
+{
+  (void)w;
+  (void)self;
+  GList *imgs = dt_selection_get_list(darktable.selection, FALSE, TRUE);
+  if(g_list_length(imgs) < 2)
+  {
+    dt_control_log(_("select at least two scans in the filmstrip (Ctrl/Cmd+click), then click stitch"));
+    g_list_free(imgs);
+    return;
+  }
+  g_idle_add(_crop_stitch_idle_cb, imgs);
+}
+
 static void _crop_notebook_switched(GtkNotebook *nb, GtkWidget *page, guint page_num, dt_iop_module_t *self)
 {
   dt_iop_crop_gui_data_t *g = self ? self->gui_data : NULL;
@@ -5241,6 +5264,15 @@ void gui_init(dt_iop_module_t *self)
   gtk_widget_set_tooltip_text(g->split_exec_btn,
                               _("create grouped zero-disk-space virtual copies for each box,\n"
                                 "apply per-frame crop/rotation/Dmax, and stack in filmstrip (Enter)"));
+
+  GtkWidget *btn_stitch = dt_iop_button_new(self, N_("stitch large format film..."),
+                                            G_CALLBACK(_crop_stitch_clicked), FALSE, 0, 0,
+                                            NULL, 0, tab1_box);
+  gtk_widget_set_margin_bottom(btn_stitch, DT_PIXEL_APPLY_DPI(6));
+  gtk_widget_set_tooltip_text(btn_stitch,
+                              _("stitch overlapping scans of one large format sheet into a single image.\n"
+                                "select the scans in the filmstrip first (Ctrl/Cmd+click)"));
+  gtk_widget_set_can_focus(btn_stitch, FALSE);
 
   /* Prevent split-tab buttons/checkboxes from stealing Enter key focus after clicks */
   gtk_widget_set_can_focus(btn_auto_det, FALSE);

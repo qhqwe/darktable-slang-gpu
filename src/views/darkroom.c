@@ -5300,7 +5300,8 @@ gboolean gesture_pan(dt_view_t *self,
   }
 
   // Let active modules consume scroll for their own interactions (e.g. brush size).
-  const gboolean dustspot_pass = dt_iop_module_is(dev->gui_module, "dustspot")
+  const gboolean dustspot_pass = dev->gui_module
+                                 && dt_iop_module_is(dev->gui_module, "dustspot")
                                  && !dt_modifier_is(state, GDK_SHIFT_MASK);
   if(dev->gui_module && dev->gui_module->scrolled
      && !dustspot_pass

@@ -5181,13 +5181,14 @@ gboolean dt_shortcut_dispatcher(GtkWidget *w,
             && !dt_action_widget(darktable.control->mapping_widget)
             && (dt_view_get_current() & DT_VIEW_DARKROOM)
             && darktable.develop
-            && dt_iop_module_is(darktable.develop->gui_module, "dustspot")
+            && darktable.develop->gui_module
             && !_key_modifiers_clean(dt_gdk_event_get_state(event)))
     {
       GtkWidget *fw = GTK_IS_WINDOW(w) ? gtk_window_get_focus(GTK_WINDOW(w)) : NULL;
       const gboolean text_focused = fw && gtk_widget_get_realized(fw)
         && (GTK_IS_ENTRY(fw) || GTK_IS_TEXT_VIEW(fw) || GTK_IS_EDITABLE(fw));
-      if(!text_focused)
+      if(!text_focused
+         && dt_iop_module_is(darktable.develop->gui_module, "dustspot"))
       {
         if(!darktable.control->button_down && !_dustspot_space_held)
         {

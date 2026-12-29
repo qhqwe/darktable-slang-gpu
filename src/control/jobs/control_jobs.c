@@ -27,6 +27,7 @@
 #include "common/history.h"
 #include "common/history_snapshot.h"
 #include "common/dtdata.h"
+#include "common/film_stitch.h"
 #include "common/image.h"
 #include "common/image_cache.h"
 #include "common/mipmap_cache.h"
@@ -2254,6 +2255,26 @@ static dt_job_t *_control_gpx_apply_job_create(const gchar *filename,
   data->tz = g_strdup(tz);
 
   return job;
+}
+
+static int32_t _control_stitch_images_job_run(dt_job_t *job)
+{
+  dt_control_image_enumerator_t *params = dt_control_job_get_params(job);
+  dt_film_stitch_params_t *p = (dt_film_stitch_params_t *)params->data;
+  const int32_t res = dt_film_stitch_execute(job, params->index, p);
+  g_free(p);
+  params->data = NULL;
+  return res;
+}
+
+void dt_control_stitch_images(GList *imgs, const dt_film_stitch_params_t *p)
+{
+  dt_film_stitch_params_t *copy = g_malloc0(sizeof(dt_film_stitch_params_t));
+  if(p) *copy = *p;
+  dt_control_add_job(DT_JOB_QUEUE_USER_BG,
+     _control_generic_images_list_job_create(&_control_stitch_images_job_run,
+                                               N_("stitch film scans"), 0,
+                                               copy, PROGRESS_CANCELLABLE, imgs));
 }
 
 void dt_control_merge_hdr()

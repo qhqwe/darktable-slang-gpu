@@ -34,6 +34,7 @@
 #include "gui/accelerators.h"
 #include "gui/drag_and_drop.h"
 #include "gui/gtk.h"
+#include "gui/stitch_dialog.h"
 #include "views/view.h"
 #include "bauhaus/bauhaus.h"
 
@@ -2106,6 +2107,20 @@ static void _ctx_remove(GSimpleAction *action, GVariant *param, gpointer user_da
     dt_control_remove_images_list(g_list_copy(ctx->all_imgs));
 }
 
+static gboolean _ctx_stitch_idle_cb(gpointer user_data)
+{
+  GList *imgs = (GList *)user_data;
+  dt_gui_stitch_dialog_run(imgs);
+  return G_SOURCE_REMOVE;
+}
+
+static void _ctx_stitch(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  _thumb_ctx_t *ctx = (_thumb_ctx_t *)user_data;
+  if(ctx && ctx->all_imgs)
+    g_idle_add(_ctx_stitch_idle_cb, g_list_copy(ctx->all_imgs));
+}
+
 static void _ctx_delete(GSimpleAction *action, GVariant *param, gpointer user_data)
 {
   _thumb_ctx_t *ctx = (_thumb_ctx_t *)user_data;
@@ -2216,6 +2231,7 @@ static void _thumbtable_context_menu_popup(dt_thumbtable_t *table,
     { "reveal_in_fm",       _ctx_reveal_in_fm,       NULL, NULL, NULL },
     { "select_all",         _ctx_select_all,         NULL, NULL, NULL },
     { "select_none",        _ctx_select_none,        NULL, NULL, NULL },
+    { "stitch",             _ctx_stitch,             NULL, NULL, NULL },
     { "remove",             _ctx_remove,             NULL, NULL, NULL },
     { "delete",             _ctx_delete,             NULL, NULL, NULL },
   };
@@ -2272,6 +2288,14 @@ static void _thumbtable_context_menu_popup(dt_thumbtable_t *table,
     if(g_menu_model_get_n_items(G_MENU_MODEL(sec_seq)) > 0)
       g_menu_append_section(menu, NULL, G_MENU_MODEL(sec_seq));
     g_object_unref(sec_seq);
+
+    if((cv == DT_VIEW_LIGHTTABLE || cv == DT_VIEW_DARKROOM) && g_list_length(ctx->all_imgs) >= 2)
+    {
+      GMenu *sec_stitch = g_menu_new();
+      g_menu_append(sec_stitch, _("stitch large format film..."), "thumbctx.stitch");
+      g_menu_append_section(menu, NULL, G_MENU_MODEL(sec_stitch));
+      g_object_unref(sec_stitch);
+    }
 
     GMenu *sec_file = g_menu_new();
     g_menu_append(sec_file, _("show in local folder"), "thumbctx.reveal_in_fm");

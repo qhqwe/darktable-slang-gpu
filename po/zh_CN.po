@@ -45287,3 +45287,79 @@ msgstr "全部参数"
 msgctxt "hist_part"
 msgid "mask & blending settings"
 msgstr "蒙版与混合模式设置"
+
+msgid "stitch large format film"
+msgstr "拼接大画幅底片"
+
+msgid "stitch large format film..."
+msgstr "拼接大画幅底片…"
+
+msgid "stitch film..."
+msgstr "拼接底片…"
+
+msgid "stitch overlapping scans of one large format sheet into a single image"
+msgstr "将同一张大画幅底片分多次扫描的重叠图像拼接为一张"
+
+msgid "stitch film scans"
+msgstr "拼接底片扫描"
+
+msgid "start stitching"
+msgstr "开始拼接"
+
+#, c-format
+msgid "%d scans selected, stitched in file name order"
+msgstr "已选择 %d 张扫描件，按文件名顺序拼接"
+
+msgid "allow small rotation correction (±3°)"
+msgstr "允许微小旋转校正（±3°）"
+
+msgid "match exposure and color between scans"
+msgstr "曝光与色彩一致性校正"
+
+msgid "corrects lamp color and brightness drift between scan passes"
+msgstr "修正多次扫描之间灯管色温漂移与亮度差异"
+
+msgid "apply the reference scan's edits (without crop, rotation and dust removal)"
+msgstr "套用参考扫描件的调整（不含裁剪、旋转与去尘）"
+
+msgid "output size"
+msgstr "输出尺寸"
+
+msgid "not enough memory to stitch, choose a smaller output size"
+msgstr "内存不足，请选择更小的输出尺寸"
+
+#, c-format
+msgid "frame %d could not be aligned with the others, check the overlap"
+msgstr "第 %d 张无法与其他扫描件对齐，请检查重叠区域"
+
+#, c-format
+msgid "stitched %d scans into `%s'"
+msgstr "已将 %d 张扫描件拼接为 `%s'"
+
+msgid "select at least two scans to stitch"
+msgstr "请至少选择两张扫描件进行拼接"
+
+msgid "at most 12 scans can be stitched at once"
+msgstr "一次最多拼接 12 张扫描件"
+
+msgid "copies or split frames of the same file cannot be stitched"
+msgstr "不能拼接同一文件的副本或分割单格"
+
+msgid "all scans must come from the same scanner or camera and file type"
+msgstr "所有扫描件必须来自同一扫描仪/相机且文件类型一致"
+
+msgid "could not write stitched image"
+msgstr "无法写入拼接图像"
+
+msgid "reframe|distortion|rotate|orientation|flip|mirror|perspective|keystone|straighten|split|strip|film|stitch"
+msgstr "裁剪|构图|失真|旋转|方向|翻转|镜像|透视|梯形|拉直|分割|底片|胶片|拼接|大画幅|stitch"
+
+msgid ""
+"stitch overlapping scans of one large format sheet into a single image.\n"
+"select the scans in the filmstrip first (Ctrl/Cmd+click)"
+msgstr ""
+"将同一张大画幅底片分多次扫描的重叠图像拼接为一张。\n"
+"请先在底部胶片栏中按住 Ctrl/Cmd 选中需要拼接的扫描件"
+
+msgid "select at least two scans in the filmstrip (Ctrl/Cmd+click), then click stitch"
+msgstr "请先在底部胶片栏中按住 Ctrl/Cmd 选中至少两张扫描件，再点击拼接"

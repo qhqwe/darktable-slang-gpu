@@ -43,13 +43,14 @@
 #include "lua/image.h"
 #endif
 #include "libs/lib_api.h"
+#include "gui/stitch_dialog.h"
 
 DT_MODULE(1)
 
 typedef struct dt_lib_image_t
 {
   GtkWidget *rotate_cw_button, *rotate_ccw_button, *remove_button;
-  GtkWidget *delete_button, *create_hdr_button;
+  GtkWidget *delete_button, *create_hdr_button, *stitch_button;
   GtkWidget *duplicate_button, *reset_button, *move_button, *copy_button;
   GtkWidget *group_button, *ungroup_button, *cache_button, *uncache_button;
   GtkWidget *refresh_button, *set_monochrome_button, *set_color_button;
@@ -188,6 +189,8 @@ static void button_clicked(GtkWidget *widget, gpointer user_data)
     dt_control_reset_local_copy_images();
   else if(i == 14)
     dt_control_refresh_exif();
+  else if(i == 15)
+    dt_gui_stitch_dialog_run(dt_act_on_get_images(TRUE, TRUE, FALSE));
 }
 
 void gui_update(dt_lib_module_t *self)
@@ -211,6 +214,7 @@ void gui_update(dt_lib_module_t *self)
 
   gtk_widget_set_sensitive(GTK_WIDGET(d->create_hdr_button), act_on_any);
   gtk_widget_set_sensitive(GTK_WIDGET(d->duplicate_button), act_on_any);
+  gtk_widget_set_sensitive(GTK_WIDGET(d->stitch_button), act_on_mult);
 
   gtk_widget_set_sensitive(GTK_WIDGET(d->rotate_ccw_button), act_on_any);
   gtk_widget_set_sensitive(GTK_WIDGET(d->rotate_cw_button), act_on_any);
@@ -532,6 +536,11 @@ void gui_init(dt_lib_module_t *self)
      _("add a duplicate to the image library, including its history stack"),
      GDK_KEY_d, GDK_CONTROL_MASK);
   gtk_grid_attach(grid, d->duplicate_button, 2, line++, 2, 1);
+
+  d->stitch_button = dt_action_button_new
+    (self, N_("stitch film..."), button_clicked, GINT_TO_POINTER(15),
+     _("stitch overlapping scans of one large format sheet into a single image"), 0, 0);
+  gtk_grid_attach(grid, d->stitch_button, 0, line++, 4, 1);
 
   d->rotate_ccw_button = dtgtk_button_new_full(dtgtk_cairo_paint_refresh, CPF_NONE, NULL,
       &(dtgtk_button_config_t){
