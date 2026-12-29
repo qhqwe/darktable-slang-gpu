@@ -3563,11 +3563,43 @@ void dt_image_local_copy_synch(void)
                               -1, &stmt, NULL);
   DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, DT_IMAGE_LOCAL_COPY);
 
-  int count = 0;
-
+  GList *ids = NULL;
   while(sqlite3_step(stmt) == SQLITE_ROW)
   {
     const dt_imgid_t imgid = sqlite3_column_int(stmt, 0);
+    ids = g_list_prepend(ids, GINT_TO_POINTER(imgid));
+  }
+  sqlite3_finalize(stmt);
+
+  if(!ids)
+    return;
+
+  ids = g_list_reverse(ids);
+  int count = 0;
+
+  for(GList *l = ids; l; l = g_list_next(l))
+  {
+    const dt_imgid_t imgid = GPOINTER_TO_INT(l->data);
+    char lc_pathname[PATH_MAX] = { 0 };
+    _image_local_copy_full_path(imgid, lc_pathname, sizeof(lc_pathname));
+
+    if(lc_pathname[0] == '\0' || !g_file_test(lc_pathname, G_FILE_TEST_EXISTS))
+    {
+      // Self-heal orphan DT_IMAGE_LOCAL_COPY flag when no cached local-copy file exists
+      sqlite3_stmt *ustmt = NULL;
+      DT_DEBUG_SQLITE3_PREPARE_V2(
+        dt_database_get(darktable.db),
+        "UPDATE main.images SET flags = (flags & ~?2) | ?3 WHERE id = ?1",
+        -1, &ustmt, NULL);
+      DT_DEBUG_SQLITE3_BIND_INT(ustmt, 1, imgid);
+      DT_DEBUG_SQLITE3_BIND_INT(ustmt, 2, DT_IMAGE_LOCAL_COPY);
+      DT_DEBUG_SQLITE3_BIND_INT(ustmt, 3, DT_IMAGE_NO_LEGACY_PRESETS);
+      sqlite3_step(ustmt);
+      sqlite3_finalize(ustmt);
+      dt_image_cache_remove(imgid);
+      continue;
+    }
+
     char filename[PATH_MAX] = { 0 };
     dt_image_full_path(imgid, filename, sizeof(filename), NULL);
 
@@ -3577,7 +3609,7 @@ void dt_image_local_copy_synch(void)
       count++;
     }
   }
-  sqlite3_finalize(stmt);
+  g_list_free(ids);
 
   if(count > 0)
   {

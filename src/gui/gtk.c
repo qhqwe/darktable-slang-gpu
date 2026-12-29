@@ -141,7 +141,7 @@ typedef struct dt_ui_t
   dt_thumbtable_t *thumbtable;
 
   /* log msg and toast labels */
-  GtkWidget *log_msg, *toast_msg;
+  GtkWidget *log_msg, *toast_msg, *progress_box;
 
   /* flexi masks panel, the canvas position of masks_panel_position (see
      dt_ui_flexi_panel_*): an overlay on the canvas, put on either side by its
@@ -2699,6 +2699,13 @@ static void _init_main_table(GtkWidget *container)
   gtk_widget_set_halign(eb, GTK_ALIGN_CENTER);
   gtk_overlay_add_overlay(GTK_OVERLAY(ocda), eb);
 
+  darktable.gui->ui->progress_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, DT_PIXEL_APPLY_DPI(8));
+  gtk_widget_set_no_show_all(darktable.gui->ui->progress_box, TRUE);
+  gtk_widget_set_valign(darktable.gui->ui->progress_box, GTK_ALIGN_START);
+  gtk_widget_set_halign(darktable.gui->ui->progress_box, GTK_ALIGN_CENTER);
+  gtk_widget_set_margin_top(darktable.gui->ui->progress_box, DT_PIXEL_APPLY_DPI(14));
+  gtk_overlay_add_overlay(GTK_OVERLAY(ocda), darktable.gui->ui->progress_box);
+
   /* center should redraw when signal redraw center is raised*/
   DT_CONTROL_SIGNAL_CONNECT(DT_SIGNAL_CONTROL_REDRAW_CENTER, _ui_widget_redraw_callback,
                             darktable.gui->ui->center);
@@ -3267,6 +3274,10 @@ GtkWidget *dt_ui_log_msg(const struct dt_ui_t *ui)
 GtkWidget *dt_ui_toast_msg(const struct dt_ui_t *ui)
 {
   return ui->toast_msg;
+}
+GtkWidget *dt_ui_progress_box(const struct dt_ui_t *ui)
+{
+  return ui ? ui->progress_box : NULL;
 }
 
 GtkWidget *dt_ui_main_window(const dt_ui_t *ui)
@@ -5616,6 +5627,10 @@ static void _ui_toast_redraw_callback(gpointer instance,
       const int h = gtk_widget_get_allocated_height(dt_ui_center_base(darktable.gui->ui));
       gtk_widget_set_margin_bottom
         (gtk_widget_get_parent(widget), 0.15 * h - DT_PIXEL_APPLY_DPI(10));
+      const gboolean prog_vis = darktable.gui->ui->progress_box
+                                && gtk_widget_get_visible(darktable.gui->ui->progress_box);
+      gtk_widget_set_margin_top(gtk_widget_get_parent(widget),
+                                prog_vis ? DT_PIXEL_APPLY_DPI(86) : 0);
       gtk_widget_show(widget);
     }
   }
@@ -8348,7 +8363,10 @@ void dt_gui_cursor_set_busy()
     dt_gui_process_events();
     if(darktable.control->progress_system.proxy.module)
     {
-      GtkWidget *progress_widget = darktable.control->progress_system.proxy.module->widget;
+      GtkWidget *progress_widget =
+        (darktable.gui && darktable.gui->ui && darktable.gui->ui->progress_box)
+        ? darktable.gui->ui->progress_box
+        : darktable.control->progress_system.proxy.module->widget;
       gtk_widget_realize(progress_widget);
       gtk_grab_add(progress_widget);
     }
@@ -8368,7 +8386,13 @@ void dt_gui_cursor_clear_busy()
       dt_control_allow_change_cursor();
       dt_control_clear_temp_cursor();
       if(darktable.control->progress_system.proxy.module)
-        gtk_grab_remove(darktable.control->progress_system.proxy.module->widget);
+      {
+        GtkWidget *progress_widget =
+          (darktable.gui && darktable.gui->ui && darktable.gui->ui->progress_box)
+          ? darktable.gui->ui->progress_box
+          : darktable.control->progress_system.proxy.module->widget;
+        gtk_grab_remove(progress_widget);
+      }
     }
   }
 }

@@ -1823,7 +1823,7 @@ static gboolean _split_reset_undo_restore_idle(gpointer user_data)
 
     stmt = NULL;
     DT_DEBUG_SQLITE3_PREPARE_V2(db,
-      "UPDATE main.images SET history_end = ?2, flags = (?3 | 512 | 2048), aspect_ratio = 0.0 WHERE id = ?1",
+      "UPDATE main.images SET history_end = ?2, flags = (?3 | 512 | 1024), aspect_ratio = 0.0 WHERE id = ?1",
       -1, &stmt, NULL);
     DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, tid);
     DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, f->history_end);
@@ -4252,7 +4252,7 @@ static void _split_apply_boxes(dt_iop_module_t *self, const gboolean exit_ui)
 
   DT_DEBUG_SQLITE3_PREPARE_V2
     (db,
-     "UPDATE main.images SET flags = flags | 512 | 2048 WHERE id = ?1",
+     "UPDATE main.images SET flags = flags | 512 | 1024 WHERE id = ?1",
      -1, &stmt, NULL);
   DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, curr_id);
   sqlite3_step(stmt);
@@ -4508,7 +4508,7 @@ static void _split_apply_boxes(dt_iop_module_t *self, const gboolean exit_ui)
       DT_DEBUG_SQLITE3_PREPARE_V2(db,
         "UPDATE main.images SET "
         "history_end = IFNULL((SELECT history_end FROM temp.dt_split_img_bak WHERE id = ?2), history_end), "
-        "flags = IFNULL((SELECT flags | 512 | 2048 FROM temp.dt_split_img_bak WHERE id = ?2), flags | 512 | 2048), "
+        "flags = IFNULL((SELECT flags | 512 | 1024 FROM temp.dt_split_img_bak WHERE id = ?2), flags | 512 | 1024), "
         "aspect_ratio = 0.0 "
         "WHERE id = ?1", -1, &stmt, NULL);
       DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, tid);
@@ -4566,7 +4566,7 @@ static void _split_apply_boxes(dt_iop_module_t *self, const gboolean exit_ui)
 
     DT_DEBUG_SQLITE3_PREPARE_V2
       (db,
-       "UPDATE main.images SET aspect_ratio = 0.0, flags = flags | 512 | 2048 WHERE id = ?1",
+       "UPDATE main.images SET aspect_ratio = 0.0, flags = flags | 512 | 1024 WHERE id = ?1",
        -1, &stmt, NULL);
     DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, tid);
     sqlite3_step(stmt);
@@ -4639,7 +4639,7 @@ static void _split_apply_boxes(dt_iop_module_t *self, const gboolean exit_ui)
       DT_DEBUG_SQLITE3_PREPARE_V2(db,
         "UPDATE main.images SET "
         "history_end = IFNULL((SELECT history_end FROM temp.dt_split_img_bak WHERE id = ?2), history_end), "
-        "flags = IFNULL((SELECT flags | 512 | 2048 FROM temp.dt_split_img_bak WHERE id = ?2), flags | 512 | 2048), "
+        "flags = IFNULL((SELECT flags | 512 | 1024 FROM temp.dt_split_img_bak WHERE id = ?2), flags | 512 | 1024), "
         "aspect_ratio = 0.0 "
         "WHERE id = ?1", -1, &stmt, NULL);
       DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, overview_id);
@@ -4654,7 +4654,7 @@ static void _split_apply_boxes(dt_iop_module_t *self, const gboolean exit_ui)
 
     DT_DEBUG_SQLITE3_PREPARE_V2
       (db,
-       "UPDATE main.images SET aspect_ratio = 0.0, flags = flags | 512 | 2048 WHERE id = ?1",
+       "UPDATE main.images SET aspect_ratio = 0.0, flags = flags | 512 | 1024 WHERE id = ?1",
        -1, &stmt, NULL);
     DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, overview_id);
     sqlite3_step(stmt); sqlite3_finalize(stmt);

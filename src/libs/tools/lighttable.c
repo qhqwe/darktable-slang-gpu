@@ -42,6 +42,8 @@ typedef struct dt_lib_tool_lighttable_t
   GtkWidget *layout_preview;
   dt_lighttable_layout_t layout, base_layout;
   int current_zoom;
+  double zoom_pos;         // continuous visual position in [1.0, DT_LIGHTTABLE_MAX_ZOOM]
+  gboolean zoom_dragging;
   gboolean updating_zoom;  // true while we programmatically push a zoom value to the slider (avoid echo back)
   gboolean fullpreview_focus;
   dt_lighttable_culling_restriction_t culling_init_restriction;
@@ -54,9 +56,13 @@ static gint _lib_lighttable_get_zoom(dt_lib_module_t *self);
 /* get/set layout proxy function */
 static dt_lighttable_layout_t _lib_lighttable_get_layout(dt_lib_module_t *self);
 
-/* zoom slider change callback */
+/* zoom slider callbacks */
+static void _set_zoom(dt_lib_module_t *self, const int old_zoom, const int zoom);
+
 static gboolean _lib_lighttable_zoom_slider_draw(GtkWidget *widget, cairo_t *cr, gpointer user_data)
 {
+  dt_lib_module_t *self = (dt_lib_module_t *)user_data;
+  dt_lib_tool_lighttable_t *d = self ? self->data : NULL;
   GtkAllocation alloc;
   gtk_widget_get_allocation(widget, &alloc);
   const double w = alloc.width;
@@ -69,10 +75,12 @@ static gboolean _lib_lighttable_zoom_slider_draw(GtkWidget *widget, cairo_t *cr,
   const double track_h = DT_PIXEL_APPLY_DPI(3.5);
   const double r = track_h * 0.5;
 
-  const double val = gtk_range_get_value(GTK_RANGE(widget));
+  const double val = d ? CLAMP(d->zoom_pos, 1.0, (double)DT_LIGHTTABLE_MAX_ZOOM) : 1.0;
   /* Inverted: right = larger thumbnails (val = 1), left = smaller thumbnails (val = MAX_ZOOM) */
   const double t = CLAMP(((double)DT_LIGHTTABLE_MAX_ZOOM - val) / (double)(DT_LIGHTTABLE_MAX_ZOOM - 1), 0.0, 1.0);
   const double thumb_x = track_x0 + t * track_w;
+  const double alpha = gtk_widget_is_sensitive(widget) ? 1.0 : 0.45;
+  const double thumb_fill = (d && d->zoom_dragging) ? 0.95 : 0.82;
 
   cairo_save(cr);
 
@@ -85,7 +93,7 @@ static gboolean _lib_lighttable_zoom_slider_draw(GtkWidget *widget, cairo_t *cr,
   {
     const double tx = round(track_x0 + track_w * (double)i / (double)(n_ticks - 1)) + 0.5;
     const double top = (i == 0 || i == n_ticks - 1 || i == n_ticks / 2) ? (tick_top - 1.5) : tick_top;
-    cairo_set_source_rgba(cr, 0.78, 0.78, 0.78, 0.55);
+    cairo_set_source_rgba(cr, 0.78, 0.78, 0.78, 0.55 * alpha);
     cairo_move_to(cr, tx, top);
     cairo_line_to(cr, tx, tick_bot);
     cairo_stroke(cr);
@@ -96,10 +104,10 @@ static gboolean _lib_lighttable_zoom_slider_draw(GtkWidget *widget, cairo_t *cr,
   cairo_arc(cr, track_x1 - r, track_y, r, -M_PI * 0.5, M_PI * 0.5);
   cairo_arc(cr, track_x0 + r, track_y, r, M_PI * 0.5, M_PI * 1.5);
   cairo_close_path(cr);
-  cairo_set_source_rgba(cr, 0.12, 0.12, 0.12, 0.85);
+  cairo_set_source_rgba(cr, 0.12, 0.12, 0.12, 0.85 * alpha);
   cairo_fill_preserve(cr);
   cairo_set_line_width(cr, 1.0);
-  cairo_set_source_rgba(cr, 0.65, 0.65, 0.65, 0.35);
+  cairo_set_source_rgba(cr, 0.65, 0.65, 0.65, 0.35 * alpha);
   cairo_stroke(cr);
 
   /* Lightroom-style teardrop / pointer thumb */
@@ -116,19 +124,96 @@ static gboolean _lib_lighttable_zoom_slider_draw(GtkWidget *widget, cairo_t *cr,
                      thumb_x - tw * 0.9, tip_y + DT_PIXEL_APPLY_DPI(3.5),
                      thumb_x, tip_y);
   cairo_close_path(cr);
-  cairo_set_source_rgba(cr, 0.82, 0.82, 0.82, 0.96);
+  cairo_set_source_rgba(cr, thumb_fill, thumb_fill, thumb_fill, 0.96 * alpha);
   cairo_fill_preserve(cr);
   cairo_set_line_width(cr, 1.1);
-  cairo_set_source_rgba(cr, 0.08, 0.08, 0.08, 0.92);
+  cairo_set_source_rgba(cr, 0.08, 0.08, 0.08, 0.92 * alpha);
   cairo_stroke(cr);
 
   cairo_restore(cr);
-  return TRUE; // replace default flat GTK scale rendering
+  return TRUE;
 }
 
-static void _lib_lighttable_zoom_slider_changed(GtkWidget *widget, dt_lib_module_t *self);
+static double _zoom_slider_x_to_val(GtkWidget *widget, const double x)
+{
+  GtkAllocation alloc;
+  gtk_widget_get_allocation(widget, &alloc);
+  const double pad = DT_PIXEL_APPLY_DPI(9);
+  const double track_x0 = pad;
+  const double track_x1 = fmax(track_x0 + 10.0, (double)alloc.width - pad);
+  const double track_w = track_x1 - track_x0;
+  const double t = CLAMP((x - track_x0) / track_w, 0.0, 1.0);
+  return (double)DT_LIGHTTABLE_MAX_ZOOM - t * (double)(DT_LIGHTTABLE_MAX_ZOOM - 1);
+}
 
-static void _set_zoom(dt_lib_module_t *self, int zoom);
+static void _zoom_slider_apply_x(dt_lib_module_t *self, GtkWidget *widget, const double x)
+{
+  dt_lib_tool_lighttable_t *d = self->data;
+  d->zoom_pos = _zoom_slider_x_to_val(widget, x);
+  gtk_widget_queue_draw(widget);
+
+  const int i = CLAMP((int)round(d->zoom_pos), 1, DT_LIGHTTABLE_MAX_ZOOM);
+  if(!d->updating_zoom && i != d->current_zoom)
+  {
+    const int old_zoom = d->current_zoom;
+    d->current_zoom = i;
+    d->updating_zoom = TRUE;
+    _set_zoom(self, old_zoom, i);
+    d->updating_zoom = FALSE;
+  }
+}
+
+static gboolean _lib_lighttable_zoom_button_press(GtkWidget *widget, GdkEventButton *event, dt_lib_module_t *self)
+{
+  if(event->button != 1 || !gtk_widget_is_sensitive(widget))
+    return FALSE;
+  dt_lib_tool_lighttable_t *d = self->data;
+  d->zoom_dragging = TRUE;
+  _zoom_slider_apply_x(self, widget, event->x);
+  return TRUE;
+}
+
+static gboolean _lib_lighttable_zoom_motion(GtkWidget *widget, GdkEventMotion *event, dt_lib_module_t *self)
+{
+  dt_lib_tool_lighttable_t *d = self->data;
+  if(!d->zoom_dragging)
+    return FALSE;
+  if(!(event->state & GDK_BUTTON1_MASK))
+  {
+    d->zoom_dragging = FALSE;
+    d->zoom_pos = (double)d->current_zoom;
+    gtk_widget_queue_draw(widget);
+    return FALSE;
+  }
+  _zoom_slider_apply_x(self, widget, event->x);
+  return TRUE;
+}
+
+static gboolean _lib_lighttable_zoom_button_release(GtkWidget *widget, GdkEventButton *event, dt_lib_module_t *self)
+{
+  dt_lib_tool_lighttable_t *d = self->data;
+  if(event->button != 1 || !d->zoom_dragging)
+    return FALSE;
+  _zoom_slider_apply_x(self, widget, event->x);
+  d->zoom_dragging = FALSE;
+  d->zoom_pos = (double)d->current_zoom;
+  gtk_widget_queue_draw(widget);
+  return TRUE;
+}
+
+static gboolean _lib_lighttable_zoom_scroll(GtkWidget *widget, GdkEventScroll *event, dt_lib_module_t *self)
+{
+  if(!gtk_widget_is_sensitive(widget))
+    return FALSE;
+  dt_lib_tool_lighttable_t *d = self->data;
+  int delta_x = 0, delta_y = 0;
+  if(dt_gui_get_scroll_unit_deltas((const GdkEvent *)event, &delta_x, &delta_y) && delta_y != 0)
+  {
+    const int target = CLAMP(d->current_zoom + (delta_y > 0 ? 1 : -1), 1, DT_LIGHTTABLE_MAX_ZOOM);
+    _lib_lighttable_set_zoom(self, target);
+  }
+  return TRUE;
+}
 
 const char *name(dt_lib_module_t *self)
 {
@@ -197,9 +282,9 @@ static void _lib_lighttable_update_btn(dt_lib_module_t *self)
     gtk_widget_set_tooltip_text(d->layout_culling_dynamic, _("click to exit culling layout."));
 
   gtk_widget_set_sensitive(d->zoom, (d->layout != DT_LIGHTTABLE_LAYOUT_CULLING_DYNAMIC && !fullpreview));
-  d->updating_zoom = TRUE;
-  gtk_range_set_value(GTK_RANGE(d->zoom), d->current_zoom);
-  d->updating_zoom = FALSE;
+  if(!d->zoom_dragging)
+    d->zoom_pos = (double)d->current_zoom;
+  gtk_widget_queue_draw(d->zoom);
 
   // culling restricted button configuration
   if(d->layout == DT_LIGHTTABLE_LAYOUT_CULLING || fullpreview)
@@ -552,6 +637,10 @@ void gui_init(dt_lib_module_t *self)
   else
     d->current_zoom = dt_conf_get_int("plugins/lighttable/images_in_row");
 
+  d->current_zoom = CLAMP(d->current_zoom, 1, DT_LIGHTTABLE_MAX_ZOOM);
+  d->zoom_pos = (double)d->current_zoom;
+  d->zoom_dragging = FALSE;
+
   // create the layouts icon list
   dt_action_t *ltv = &darktable.view_manager->proxy.lighttable.view->actions;
   dt_action_t *ac = NULL;
@@ -625,14 +714,17 @@ void gui_init(dt_lib_module_t *self)
   gtk_widget_set_margin_end(zoom_label, 6);
   gtk_widget_set_valign(zoom_label, GTK_ALIGN_CENTER);
 
-  d->zoom = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 1, DT_LIGHTTABLE_MAX_ZOOM, 1);
-  gtk_scale_set_draw_value(GTK_SCALE(d->zoom), FALSE);
-  gtk_range_set_inverted(GTK_RANGE(d->zoom), TRUE);
-  gtk_range_set_round_digits(GTK_RANGE(d->zoom), 0);
+  d->zoom = gtk_drawing_area_new();
   gtk_widget_set_size_request(d->zoom, DT_PIXEL_APPLY_DPI(145), DT_PIXEL_APPLY_DPI(24));
   gtk_widget_set_valign(d->zoom, GTK_ALIGN_CENTER);
-  g_signal_connect(G_OBJECT(d->zoom), "draw", G_CALLBACK(_lib_lighttable_zoom_slider_draw), NULL);
-  gtk_range_set_value(GTK_RANGE(d->zoom), d->current_zoom);
+  gtk_widget_set_can_focus(d->zoom, FALSE);
+  gtk_widget_add_events(d->zoom, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK
+                                 | GDK_POINTER_MOTION_MASK | GDK_SCROLL_MASK | GDK_SMOOTH_SCROLL_MASK);
+  g_signal_connect(G_OBJECT(d->zoom), "draw", G_CALLBACK(_lib_lighttable_zoom_slider_draw), self);
+  g_signal_connect(G_OBJECT(d->zoom), "button-press-event", G_CALLBACK(_lib_lighttable_zoom_button_press), self);
+  g_signal_connect(G_OBJECT(d->zoom), "motion-notify-event", G_CALLBACK(_lib_lighttable_zoom_motion), self);
+  g_signal_connect(G_OBJECT(d->zoom), "button-release-event", G_CALLBACK(_lib_lighttable_zoom_button_release), self);
+  g_signal_connect(G_OBJECT(d->zoom), "scroll-event", G_CALLBACK(_lib_lighttable_zoom_scroll), self);
   gtk_widget_set_tooltip_text(d->zoom,
                               _("拖动滑块调整光台缩略图大小（往右变大，往左变小）"));
 
@@ -651,8 +743,6 @@ void gui_init(dt_lib_module_t *self)
   self->widget = dt_gui_hbox(d->layout_box, zoom_label, d->zoom, d->layout_culling_restricted);
 
   _lib_lighttable_update_btn(self);
-
-  g_signal_connect(G_OBJECT(d->zoom), "value-changed", G_CALLBACK(_lib_lighttable_zoom_slider_changed), self);
 
   darktable.view_manager->proxy.lighttable.module = self;
   darktable.view_manager->proxy.lighttable.set_zoom = _lib_lighttable_set_zoom;
@@ -674,7 +764,7 @@ void gui_cleanup(dt_lib_module_t *self)
   self->data = NULL;
 }
 
-static void _set_zoom(dt_lib_module_t *self, int zoom)
+static void _set_zoom(dt_lib_module_t *self, const int old_zoom, const int zoom)
 {
   dt_lib_tool_lighttable_t *d = self->data;
   if(d->layout == DT_LIGHTTABLE_LAYOUT_CULLING)
@@ -685,20 +775,9 @@ static void _set_zoom(dt_lib_module_t *self, int zoom)
   else if(d->layout == DT_LIGHTTABLE_LAYOUT_FILEMANAGER || d->layout == DT_LIGHTTABLE_LAYOUT_ZOOMABLE)
   {
     dt_conf_set_int("plugins/lighttable/images_in_row", zoom);
-    dt_thumbtable_zoom_changed(dt_ui_thumbtable(darktable.gui->ui), d->current_zoom, zoom);
+    dt_thumbtable_zoom_changed(dt_ui_thumbtable(darktable.gui->ui), old_zoom, zoom);
   }
 }
-
-static void _lib_lighttable_zoom_slider_changed(GtkWidget *widget, dt_lib_module_t *self)
-{
-  dt_lib_tool_lighttable_t *d = self->data;
-
-  const int i = (int)round(gtk_range_get_value(GTK_RANGE(widget)));
-  if(!d->updating_zoom && i != d->current_zoom)
-    _set_zoom(self, i);
-  d->current_zoom = i;
-}
-
 
 static dt_lighttable_layout_t _lib_lighttable_get_layout(dt_lib_module_t *self)
 {
@@ -710,11 +789,17 @@ static void _lib_lighttable_set_zoom(dt_lib_module_t *self, gint zoom)
 {
   dt_lib_tool_lighttable_t *d = self->data;
   zoom = CLAMP(zoom, 1, DT_LIGHTTABLE_MAX_ZOOM);
-  d->updating_zoom = TRUE;
-  gtk_range_set_value(GTK_RANGE(d->zoom), zoom);
-  d->updating_zoom = FALSE;
-  _set_zoom(self, zoom);
+  if(d->updating_zoom) return;
+
+  const int old_zoom = d->current_zoom;
   d->current_zoom = zoom;
+  if(!d->zoom_dragging)
+    d->zoom_pos = (double)zoom;
+  gtk_widget_queue_draw(d->zoom);
+  d->updating_zoom = TRUE;
+  if(zoom != old_zoom)
+    _set_zoom(self, old_zoom, zoom);
+  d->updating_zoom = FALSE;
 }
 
 static gint _lib_lighttable_get_zoom(dt_lib_module_t *self)

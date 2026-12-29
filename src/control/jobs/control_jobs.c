@@ -2077,9 +2077,7 @@ static int32_t _control_export_job_run(dt_job_t *job)
     h = sh < fh ? sh : fh;
 
   const guint total = g_list_length(params->index);
-  if(total > 0)
-    dt_control_log(ngettext("exporting %d image..", "exporting %d images..", total), total);
-  else
+  if(total == 0)
     dt_control_log(_("no image to export"));
 
   double fraction = 0;
@@ -2121,7 +2119,6 @@ static int32_t _control_export_job_run(dt_job_t *job)
   }
 
   GList *t = params->index;
-  double prev_time = 0;
 
   // the peak set when the export was queued, not the setting's current value
   dt_ioppr_set_thread_pq_peak_nits(settings->pq_peak_nits);
@@ -2136,6 +2133,7 @@ static int32_t _control_export_job_run(dt_job_t *job)
     // update the message. initialize_store() might have changed the number of images
     dt_control_job_set_progress_message(job, _("exporting %d / %d to %s"),
                                              num, total, mstorage->name(mstorage));
+    dt_control_job_set_progress(job, total > 1 ? (double)(num - 1) / (double)total : 0.05);
 
     // check if image still exists:
     const dt_image_t *image = dt_image_cache_get(imgid, 'r');
@@ -2175,8 +2173,8 @@ static int32_t _control_export_job_run(dt_job_t *job)
       }
     }
 
-    fraction += 1.0 / total;
-    _update_progress(job, fraction, &prev_time);
+    fraction = (double)num / (double)total;
+    dt_control_job_set_progress(job, CLAMP(fraction, 0.0, 1.0));
   }
   dt_ioppr_set_thread_pq_peak_nits(0);
   g_list_free_full(metadata.list, g_free);

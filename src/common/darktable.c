@@ -2640,6 +2640,7 @@ int dt_init(int argc,
 
     // Then load any shortcuts if available (wipe defaults first if requested)
     dt_shortcuts_load(NULL, !dt_conf_get_bool("accel/load_defaults"));
+    dt_conf_set_bool("accel/lr_shortcuts_v15_fix", TRUE);
 
     // Save the shortcuts including defaults
     dt_shortcuts_save(NULL, TRUE);

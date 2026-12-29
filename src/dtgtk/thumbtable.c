@@ -1301,12 +1301,20 @@ void dt_thumbtable_zoom_changed(dt_thumbtable_t *table,
                                 const float oldzoom,
                                 const float newzoom)
 {
-  if(oldzoom == newzoom)
+  if(oldzoom == newzoom || !table)
+    return;
+
+  static gboolean in_zoom_change = FALSE;
+  if(in_zoom_change)
     return;
 
   if(!table->list)
+  {
+    gtk_widget_queue_draw(table->widget);
     return;
+  }
 
+  in_zoom_change = TRUE;
   if(table->mode == DT_THUMBTABLE_MODE_FILEMANAGER)
   {
     _filemanager_zoom(table, (int)oldzoom, (int)newzoom);
@@ -1315,6 +1323,7 @@ void dt_thumbtable_zoom_changed(dt_thumbtable_t *table,
   {
     _zoomable_zoom(table, oldzoom, newzoom);
   }
+  in_zoom_change = FALSE;
 }
 
 static gboolean _event_scroll_compressed(gpointer user_data)
@@ -4030,27 +4039,37 @@ static void _accel_duplicate(dt_action_t *action)
 
 static void _accel_select_all(dt_action_t *action)
 {
+  (void)action;
   dt_selection_select_all(darktable.selection);
+  dt_control_queue_redraw_center();
 }
 
 static void _accel_select_none(dt_action_t *action)
 {
+  (void)action;
   dt_selection_clear(darktable.selection);
+  dt_control_queue_redraw_center();
 }
 
 static void _accel_select_invert(dt_action_t *action)
 {
+  (void)action;
   dt_selection_invert(darktable.selection);
+  dt_control_queue_redraw_center();
 }
 
 static void _accel_select_film(dt_action_t *action)
 {
+  (void)action;
   dt_selection_select_filmroll(darktable.selection);
+  dt_control_queue_redraw_center();
 }
 
 static void _accel_select_untouched(dt_action_t *action)
 {
+  (void)action;
   dt_selection_select_unaltered(darktable.selection);
+  dt_control_queue_redraw_center();
 }
 
 static void _accel_delete_or_remove(dt_action_t *action)

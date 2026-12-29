@@ -533,6 +533,8 @@ void dt_ui_flexi_panel_set_icon(struct dt_ui_t *ui, const gboolean active,
 GtkWidget *dt_ui_log_msg(const struct dt_ui_t *ui);
 /** \brief get the toast message widget */
 GtkWidget *dt_ui_toast_msg(const struct dt_ui_t *ui);
+/** \brief get the floating progress HUD overlay container */
+GtkWidget *dt_ui_progress_box(const struct dt_ui_t *ui);
 
 GtkBox *dt_ui_get_container(const struct dt_ui_t *ui,
                             const dt_ui_container_t c);

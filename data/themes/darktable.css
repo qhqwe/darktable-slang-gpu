@@ -1850,6 +1850,27 @@ border-bottom: 0.07em solid alpha(@selected_bg_color, 0.75);
   margin: 0.07em 0.28em;
 }
 
+#export-progress-card label.dt_export_prog_title
+{
+  font-size: 1.35em;
+  font-weight: bold;
+  color: @grey_95;
+}
+
+#export-progress-card label.dt_export_prog_pct
+{
+  font-size: 1.35em;
+  font-weight: bold;
+  color: #FFB84D;
+}
+
+#export-progress-card label.dt_task_prog_pct
+{
+  font-size: 1.35em;
+  font-weight: bold;
+  color: #61C8FF;
+}
+
 progressbar trough
 {
   background-color: @scroll_bar_inactive;
@@ -1877,11 +1898,14 @@ progressbar progress
 /* Set messages: first those on bottom middle of the UI, for example "loading image..." or "working on..." ; then deprecated and warning messages */
 .dt_messages
 {
-  color: @log_fg_color;
+  font-size: 1.55em;
+  color: @grey_95;
   font-weight: bold;
-  background-color: alpha(@plugin_bg_color,0.5);
-  padding: 0.35em 0.7em;
-  border-radius: 0.35em;
+  background-color: alpha(@grey_10, 0.86);
+  border: 1px solid alpha(@grey_65, 0.38);
+  padding: 0.55em 1.15em;
+  margin: 0.55em 1.2em;
+  border-radius: 0.48em;
 }
 
 .dt_warning

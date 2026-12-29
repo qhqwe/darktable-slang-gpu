@@ -43,6 +43,8 @@
 #include "osx/osx.h"
 #endif
 
+#include <glib/gstdio.h>
+#include <math.h>
 #include <strings.h>
 #include <tiffio.h>
 #include <librsvg/rsvg.h>
@@ -428,108 +430,642 @@ static void detach_lua_widgets(GtkWidget *extra_lua_widgets)
 }
 #endif
 
+static GMutex _import_thumb_mutex;
+
+static gboolean _tiff_seek64(FILE *fp, const uint64_t off)
+{
+#ifdef _WIN32
+  return _fseeki64(fp, (int64_t)off, SEEK_SET) == 0;
+#else
+  return fseeko(fp, (off_t)off, SEEK_SET) == 0;
+#endif
+}
+
+static uint16_t _tiff_u16(const uint8_t *p, const gboolean le)
+{
+  return le ? (uint16_t)(p[0] | ((uint16_t)p[1] << 8))
+            : (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
+}
+
+static uint32_t _tiff_u32(const uint8_t *p, const gboolean le)
+{
+  return le ? ((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24))
+            : (((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3]);
+}
+
+static uint64_t _tiff_u64(const uint8_t *p, const gboolean le)
+{
+  if(le)
+    return (uint64_t)p[0] | ((uint64_t)p[1] << 8) | ((uint64_t)p[2] << 16) | ((uint64_t)p[3] << 24)
+           | ((uint64_t)p[4] << 32) | ((uint64_t)p[5] << 40) | ((uint64_t)p[6] << 48) | ((uint64_t)p[7] << 56);
+  else
+    return ((uint64_t)p[0] << 56) | ((uint64_t)p[1] << 48) | ((uint64_t)p[2] << 40) | ((uint64_t)p[3] << 32)
+           | ((uint64_t)p[4] << 24) | ((uint64_t)p[5] << 16) | ((uint64_t)p[6] << 8) | (uint64_t)p[7];
+}
+
+static float _tiff_f32(const uint8_t *p, const gboolean le)
+{
+  const uint32_t u = _tiff_u32(p, le);
+  float f = 0.0f;
+  memcpy(&f, &u, sizeof(f));
+  return f;
+}
+
+static size_t _tiff_type_size(const uint16_t typ)
+{
+  switch(typ)
+  {
+    case 1: case 2: case 6: case 7: return 1;
+    case 3: case 8: return 2;
+    case 4: case 9: case 11: case 13: return 4;
+    case 5: case 10: case 12: case 16: case 17: case 18: return 8;
+    default: return 0;
+  }
+}
+
+typedef struct _tiff_ifd_cand_t
+{
+  uint32_t iw;
+  uint32_t ih;
+  uint32_t rows_per_strip;
+  uint16_t bps;
+  uint16_t spp;
+  uint16_t compression;
+  uint16_t planar;
+  uint16_t photometric;
+  uint16_t sample_format;
+  gboolean is_tiled;
+  gboolean has_strips;
+  uint16_t strip_off_type;
+  uint64_t strip_off_count;
+  uint64_t strip_off_val;
+  uint8_t strip_off_inline[8];
+  float black[4];
+  float white[4];
+  gboolean has_black;
+  gboolean has_white;
+} _tiff_ifd_cand_t;
+
+static gboolean _tiff_read_numeric_array(FILE *fp, const gboolean le, const gboolean bigtiff,
+                                         const uint16_t typ, const uint64_t cnt,
+                                         const uint64_t val_off, const uint8_t *inline_bytes,
+                                         double *out_vals, const size_t max_vals)
+{
+  const size_t tsz = _tiff_type_size(typ);
+  if(tsz == 0 || cnt == 0 || max_vals == 0) return FALSE;
+  const size_t n = (size_t)MIN(cnt, (uint64_t)max_vals);
+  const size_t inline_max = bigtiff ? 8 : 4;
+  uint8_t buf[64];
+  const size_t need = n * tsz;
+  if(need > sizeof(buf)) return FALSE;
+  const uint8_t *src = buf;
+  if(cnt * tsz <= inline_max)
+  {
+    src = inline_bytes;
+  }
+  else
+  {
+    if(!_tiff_seek64(fp, val_off)) return FALSE;
+    if(fread(buf, 1, need, fp) != need) return FALSE;
+  }
+  for(size_t i = 0; i < n; i++)
+  {
+    const uint8_t *p = src + i * tsz;
+    if(typ == 1 || typ == 6) out_vals[i] = (double)p[0];
+    else if(typ == 3) out_vals[i] = (double)_tiff_u16(p, le);
+    else if(typ == 4 || typ == 13) out_vals[i] = (double)_tiff_u32(p, le);
+    else if(typ == 16 || typ == 18) out_vals[i] = (double)_tiff_u64(p, le);
+    else if(typ == 5)
+    {
+      const uint32_t num = _tiff_u32(p, le);
+      const uint32_t den = _tiff_u32(p + 4, le);
+      out_vals[i] = den ? ((double)num / (double)den) : 0.0;
+    }
+    else if(typ == 10)
+    {
+      const int32_t num = (int32_t)_tiff_u32(p, le);
+      const int32_t den = (int32_t)_tiff_u32(p + 4, le);
+      out_vals[i] = den ? ((double)num / (double)den) : 0.0;
+    }
+    else if(typ == 11)
+    {
+      out_vals[i] = (double)_tiff_f32(p, le);
+    }
+    else
+      return FALSE;
+  }
+  return TRUE;
+}
+
+static void _tiff_scan_ifd(FILE *fp, const gboolean le, const gboolean bigtiff,
+                           const uint64_t ifd_off, const int depth, int *ifd_budget,
+                           const float parent_black[4], const gboolean parent_has_black,
+                           const float parent_white[4], const gboolean parent_has_white,
+                           _tiff_ifd_cand_t *best)
+{
+  if(!ifd_off || depth > 4 || *ifd_budget <= 0) return;
+  (*ifd_budget)--;
+  if(!_tiff_seek64(fp, ifd_off)) return;
+
+  uint64_t n_entries = 0;
+  if(bigtiff)
+  {
+    uint8_t cnt_buf[8];
+    if(fread(cnt_buf, 1, 8, fp) != 8) return;
+    n_entries = _tiff_u64(cnt_buf, le);
+  }
+  else
+  {
+    uint8_t cnt_buf[2];
+    if(fread(cnt_buf, 1, 2, fp) != 2) return;
+    n_entries = _tiff_u16(cnt_buf, le);
+  }
+  if(n_entries == 0 || n_entries > 4096) return;
+
+  const size_t entry_sz = bigtiff ? 20 : 12;
+  uint8_t *entries = g_malloc((size_t)n_entries * entry_sz);
+  if(!entries) return;
+  if(fread(entries, 1, (size_t)n_entries * entry_sz, fp) != (size_t)n_entries * entry_sz)
+  {
+    g_free(entries);
+    return;
+  }
+
+  uint64_t next_ifd = 0;
+  if(bigtiff)
+  {
+    uint8_t nb[8];
+    if(fread(nb, 1, 8, fp) == 8) next_ifd = _tiff_u64(nb, le);
+  }
+  else
+  {
+    uint8_t nb[4];
+    if(fread(nb, 1, 4, fp) == 4) next_ifd = _tiff_u32(nb, le);
+  }
+
+  _tiff_ifd_cand_t cur = { 0 };
+  cur.bps = 1;
+  cur.spp = 1;
+  cur.compression = 1;
+  cur.planar = 1;
+  cur.photometric = 2;
+  cur.sample_format = 1;
+  cur.has_black = parent_has_black;
+  cur.has_white = parent_has_white;
+  for(int c = 0; c < 4; c++)
+  {
+    cur.black[c] = parent_has_black ? parent_black[c] : 0.0f;
+    cur.white[c] = parent_has_white ? parent_white[c] : 0.0f;
+  }
+
+  uint64_t sub_offs[8] = { 0 };
+  int n_subs = 0;
+
+  for(uint64_t i = 0; i < n_entries; i++)
+  {
+    const uint8_t *e = entries + i * entry_sz;
+    const uint16_t tag = _tiff_u16(e, le);
+    const uint16_t typ = _tiff_u16(e + 2, le);
+    const uint64_t cnt = bigtiff ? _tiff_u64(e + 4, le) : (uint64_t)_tiff_u32(e + 4, le);
+    const uint8_t *inline_bytes = bigtiff ? (e + 12) : (e + 8);
+    const uint64_t val_off = bigtiff ? _tiff_u64(inline_bytes, le) : (uint64_t)_tiff_u32(inline_bytes, le);
+    double tmp[4];
+
+    switch(tag)
+    {
+      case 256: // ImageWidth
+        if(_tiff_read_numeric_array(fp, le, bigtiff, typ, cnt, val_off, inline_bytes, tmp, 1))
+          cur.iw = (uint32_t)tmp[0];
+        break;
+      case 257: // ImageLength
+        if(_tiff_read_numeric_array(fp, le, bigtiff, typ, cnt, val_off, inline_bytes, tmp, 1))
+          cur.ih = (uint32_t)tmp[0];
+        break;
+      case 258: // BitsPerSample
+        if(_tiff_read_numeric_array(fp, le, bigtiff, typ, cnt, val_off, inline_bytes, tmp, 1))
+          cur.bps = (uint16_t)tmp[0];
+        break;
+      case 259: // Compression
+        if(_tiff_read_numeric_array(fp, le, bigtiff, typ, cnt, val_off, inline_bytes, tmp, 1))
+          cur.compression = (uint16_t)tmp[0];
+        break;
+      case 262: // PhotometricInterpretation
+        if(_tiff_read_numeric_array(fp, le, bigtiff, typ, cnt, val_off, inline_bytes, tmp, 1))
+          cur.photometric = (uint16_t)tmp[0];
+        break;
+      case 273: // StripOffsets
+        cur.has_strips = (cnt > 0);
+        cur.strip_off_type = typ;
+        cur.strip_off_count = cnt;
+        cur.strip_off_val = val_off;
+        memcpy(cur.strip_off_inline, inline_bytes, bigtiff ? 8 : 4);
+        break;
+      case 277: // SamplesPerPixel
+        if(_tiff_read_numeric_array(fp, le, bigtiff, typ, cnt, val_off, inline_bytes, tmp, 1))
+          cur.spp = (uint16_t)tmp[0];
+        break;
+      case 278: // RowsPerStrip
+        if(_tiff_read_numeric_array(fp, le, bigtiff, typ, cnt, val_off, inline_bytes, tmp, 1))
+          cur.rows_per_strip = (uint32_t)tmp[0];
+        break;
+      case 284: // PlanarConfiguration
+        if(_tiff_read_numeric_array(fp, le, bigtiff, typ, cnt, val_off, inline_bytes, tmp, 1))
+          cur.planar = (uint16_t)tmp[0];
+        break;
+      case 322: // TileWidth
+        cur.is_tiled = TRUE;
+        break;
+      case 330: // SubIFDs
+      {
+        double sarr[8];
+        if(_tiff_read_numeric_array(fp, le, bigtiff, typ, cnt, val_off, inline_bytes, sarr, 8))
+        {
+          n_subs = (int)MIN(cnt, 8ULL);
+          for(int s = 0; s < n_subs; s++) sub_offs[s] = (uint64_t)sarr[s];
+        }
+        break;
+      }
+      case 339: // SampleFormat
+        if(_tiff_read_numeric_array(fp, le, bigtiff, typ, cnt, val_off, inline_bytes, tmp, 1))
+          cur.sample_format = (uint16_t)tmp[0];
+        break;
+      case 50714: // BlackLevel
+        if(_tiff_read_numeric_array(fp, le, bigtiff, typ, cnt, val_off, inline_bytes, tmp, 4))
+        {
+          cur.has_black = TRUE;
+          const int nc = (int)MIN(cnt, 4ULL);
+          for(int c = 0; c < 4; c++) cur.black[c] = (float)tmp[c < nc ? c : 0];
+        }
+        break;
+      case 50717: // WhiteLevel
+        if(_tiff_read_numeric_array(fp, le, bigtiff, typ, cnt, val_off, inline_bytes, tmp, 4))
+        {
+          cur.has_white = TRUE;
+          const int nc = (int)MIN(cnt, 4ULL);
+          for(int c = 0; c < 4; c++) cur.white[c] = (float)tmp[c < nc ? c : 0];
+        }
+        break;
+      default:
+        break;
+    }
+  }
+  g_free(entries);
+
+  const gboolean photo_ok = (cur.photometric == 0 || cur.photometric == 1
+                             || cur.photometric == 2 || cur.photometric == 34892);
+  const gboolean fmt_ok = (cur.sample_format == 1 || (cur.bps == 32 && cur.sample_format == 3));
+  const gboolean bps_ok = (cur.bps == 8 || cur.bps == 16 || cur.bps == 32);
+  if(cur.iw > 0 && cur.ih > 0 && cur.iw <= 131072 && !cur.is_tiled && cur.has_strips
+     && cur.compression == 1 && cur.planar == 1 && photo_ok && fmt_ok && bps_ok
+     && cur.spp >= 1 && cur.spp <= 4)
+  {
+    if((uint64_t)cur.iw * cur.ih > (uint64_t)best->iw * best->ih)
+      *best = cur;
+  }
+
+  for(int s = 0; s < n_subs; s++)
+    _tiff_scan_ifd(fp, le, bigtiff, sub_offs[s], depth + 1, ifd_budget,
+                   cur.black, cur.has_black, cur.white, cur.has_white, best);
+
+  if(next_ifd)
+    _tiff_scan_ifd(fp, le, bigtiff, next_ifd, depth, ifd_budget,
+                   parent_black, parent_has_black, parent_white, parent_has_white, best);
+}
+
+static inline float _tiff_sample_chan(const uint8_t *px_ptr, const int c, const uint16_t bps,
+                                      const uint16_t sample_format, const gboolean le)
+{
+  if(bps == 8)
+    return (float)px_ptr[c];
+  if(bps == 16)
+    return (float)_tiff_u16(px_ptr + (size_t)c * 2, le);
+  if(sample_format == 3)
+    return _tiff_f32(px_ptr + (size_t)c * 4, le);
+  return (float)_tiff_u32(px_ptr + (size_t)c * 4, le) / 4294967295.0f;
+}
+
+static GdkPixbuf *_import_decode_tiff_dng_fast(const char *filename, const int target_px)
+{
+  FILE *fp = g_fopen(filename, "rb");
+  if(!fp) return NULL;
+
+  uint8_t hdr[16];
+  if(fread(hdr, 1, 8, fp) != 8)
+  {
+    fclose(fp);
+    return NULL;
+  }
+  const gboolean le = (hdr[0] == 'I' && hdr[1] == 'I');
+  const gboolean be = (hdr[0] == 'M' && hdr[1] == 'M');
+  if(!le && !be)
+  {
+    fclose(fp);
+    return NULL;
+  }
+  const uint16_t magic = _tiff_u16(hdr + 2, le);
+  const gboolean bigtiff = (magic == 43);
+  if(magic != 42 && !bigtiff)
+  {
+    fclose(fp);
+    return NULL;
+  }
+  uint64_t ifd0_off = 0;
+  if(bigtiff)
+  {
+    if(fread(hdr + 8, 1, 8, fp) != 8)
+    {
+      fclose(fp);
+      return NULL;
+    }
+    ifd0_off = _tiff_u64(hdr + 8, le);
+  }
+  else
+  {
+    ifd0_off = (uint64_t)_tiff_u32(hdr + 4, le);
+  }
+
+  _tiff_ifd_cand_t best = { 0 };
+  const float def_zero[4] = { 0 };
+  int budget = 16;
+  _tiff_scan_ifd(fp, le, bigtiff, ifd0_off, 0, &budget, def_zero, FALSE, def_zero, FALSE, &best);
+
+  if(best.iw == 0 || best.ih == 0 || best.strip_off_count == 0)
+  {
+    fclose(fp);
+    return NULL;
+  }
+
+  const uint32_t rps = (best.rows_per_strip > 0) ? best.rows_per_strip : best.ih;
+  const uint64_t n_strips = ((uint64_t)best.ih + rps - 1) / rps;
+  const size_t tsz = _tiff_type_size(best.strip_off_type);
+  if(tsz == 0 || best.strip_off_count < n_strips || n_strips > 1000000ULL)
+  {
+    fclose(fp);
+    return NULL;
+  }
+
+  uint64_t *strip_offs = g_new(uint64_t, (size_t)n_strips);
+  const size_t inline_max = bigtiff ? 8 : 4;
+  if(best.strip_off_count * tsz <= inline_max)
+  {
+    for(uint64_t s = 0; s < n_strips; s++)
+    {
+      const uint8_t *p = best.strip_off_inline + s * tsz;
+      strip_offs[s] = (tsz == 2) ? (uint64_t)_tiff_u16(p, le)
+                                 : ((tsz == 4) ? (uint64_t)_tiff_u32(p, le) : _tiff_u64(p, le));
+    }
+  }
+  else
+  {
+    uint8_t *raw_offs = g_malloc((size_t)n_strips * tsz);
+    if(!raw_offs || !_tiff_seek64(fp, best.strip_off_val)
+       || fread(raw_offs, 1, (size_t)n_strips * tsz, fp) != (size_t)n_strips * tsz)
+    {
+      g_free(raw_offs);
+      g_free(strip_offs);
+      fclose(fp);
+      return NULL;
+    }
+    for(uint64_t s = 0; s < n_strips; s++)
+    {
+      const uint8_t *p = raw_offs + s * tsz;
+      strip_offs[s] = (tsz == 2) ? (uint64_t)_tiff_u16(p, le)
+                                 : ((tsz == 4) ? (uint64_t)_tiff_u32(p, le) : _tiff_u64(p, le));
+    }
+    g_free(raw_offs);
+  }
+
+  const int tw = (best.iw >= best.ih) ? target_px : MAX(1, (int)lround((double)target_px * best.iw / best.ih));
+  const int th = (best.ih >= best.iw) ? target_px : MAX(1, (int)lround((double)target_px * best.ih / best.iw));
+  const size_t px_bytes = (size_t)best.spp * (best.bps / 8);
+  const size_t row_bytes = (size_t)best.iw * px_bytes;
+  uint8_t *row_buf = g_malloc(row_bytes);
+  GdkPixbuf *pb = gdk_pixbuf_new(GDK_COLORSPACE_RGB, FALSE, 8, tw, th);
+  if(!row_buf || !pb)
+  {
+    g_free(row_buf);
+    if(pb) g_object_unref(pb);
+    g_free(strip_offs);
+    fclose(fp);
+    return NULL;
+  }
+
+  float denom[4];
+  const float def_white = (best.bps == 16) ? 65535.0f : ((best.bps == 8) ? 255.0f : 1.0f);
+  for(int c = 0; c < 4; c++)
+  {
+    const float blk = best.has_black ? best.black[c] : 0.0f;
+    const float wht = (best.has_white && best.white[c] > blk) ? best.white[c] : def_white;
+    denom[c] = (best.bps == 32 && best.sample_format == 3) ? 1.0f : fmaxf(1e-6f, wht - blk);
+  }
+
+  const gboolean linear_raw = (best.photometric == 34892);
+  const gboolean white_zero = (best.photometric == 0);
+  const gboolean two_tap = (best.iw >= (uint32_t)tw * 2);
+  uint8_t *dst_base = gdk_pixbuf_get_pixels(pb);
+  const int dst_stride = gdk_pixbuf_get_rowstride(pb);
+  gboolean ok = TRUE;
+
+  for(int y = 0; y < th; y++)
+  {
+    const uint32_t sy = (uint32_t)((uint64_t)y * best.ih / th);
+    const uint32_t sidx = sy / rps;
+    const uint32_t srow = sy % rps;
+    const uint64_t foff = strip_offs[sidx] + (uint64_t)srow * row_bytes;
+    if(!_tiff_seek64(fp, foff) || fread(row_buf, 1, row_bytes, fp) != row_bytes)
+    {
+      ok = FALSE;
+      break;
+    }
+
+    uint8_t *dp = dst_base + (size_t)y * dst_stride;
+    for(int x = 0; x < tw; x++)
+    {
+      const uint32_t sx = (uint32_t)((uint64_t)x * best.iw / tw);
+      const uint8_t *p0 = row_buf + (size_t)sx * px_bytes;
+      const uint8_t *p1 = (two_tap && sx + 1 < best.iw) ? (p0 + px_bytes) : NULL;
+      const int nchan = (best.spp >= 3) ? 3 : 1;
+      uint8_t out_rgb[3];
+      for(int c = 0; c < nchan; c++)
+      {
+        float val = _tiff_sample_chan(p0, c, best.bps, best.sample_format, le);
+        if(p1)
+          val = 0.5f * (val + _tiff_sample_chan(p1, c, best.bps, best.sample_format, le));
+        float v = (val - (best.has_black ? best.black[c] : 0.0f)) / denom[c];
+        v = CLAMP(v, 0.0f, 1.0f);
+        if(linear_raw)
+          v = (v <= 0.0031308f) ? (12.92f * v) : (1.055f * powf(v, 1.0f / 2.4f) - 0.055f);
+        else if(white_zero)
+          v = 1.0f - v;
+        v = CLAMP(v, 0.0f, 1.0f);
+        out_rgb[c] = (uint8_t)lroundf(v * 255.0f);
+      }
+      if(nchan == 1)
+        out_rgb[1] = out_rgb[2] = out_rgb[0];
+      dp[0] = out_rgb[0];
+      dp[1] = out_rgb[1];
+      dp[2] = out_rgb[2];
+      dp += 3;
+    }
+  }
+
+  g_free(row_buf);
+  g_free(strip_offs);
+  fclose(fp);
+  if(!ok)
+  {
+    g_object_unref(pb);
+    return NULL;
+  }
+  return pb;
+}
+
 // maybe this should be (partly) in imageio/imageio.[c|h]?
 static GdkPixbuf *_import_get_thumbnail(const gchar *filename)
 {
   GdkPixbuf *pixbuf = NULL;
   gboolean have_preview = FALSE, no_preview_fallback = FALSE;
+  const int target_px = 256;
 
   if(!filename || !g_file_test(filename, G_FILE_TEST_IS_REGULAR))
   {
     no_preview_fallback = TRUE;
   }
 
+  const char *ext = filename ? strrchr(filename, '.') : NULL;
+  const gboolean is_tiff_dng = ext && (!g_ascii_strcasecmp(ext, ".tif")
+                                       || !g_ascii_strcasecmp(ext, ".tiff")
+                                       || !g_ascii_strcasecmp(ext, ".dng"));
+
+  // Step 0: fast thread-safe direct SubIFD/IFD0 reader for uncompressed scanner DNG/TIFF files.
+  // Bypasses tiny/stale IFD0 thumbnails and handles single-strip 1.2GB+ files in < 10 ms.
+  if(!no_preview_fallback && is_tiff_dng)
+  {
+    pixbuf = _import_decode_tiff_dng_fast(filename, target_px);
+    if(pixbuf) have_preview = TRUE;
+  }
+
   // Step 1: try to check whether the image contains embedded thumbnail
   // In case it has, we'll use that thumbnail to show on the dialog
-  if(!no_preview_fallback)
+  if(!have_preview && !no_preview_fallback)
   {
     uint8_t *buffer = NULL;
     size_t size = 0;
     char *mime_type = NULL;
     if(!dt_exif_get_thumbnail(filename, &buffer, &size, &mime_type))
     {
-      // Scale the image to the correct size
-      GdkPixbuf *tmp;
+      const gboolean is_jpeg = (mime_type && !strcmp(mime_type, "image/jpeg"));
+      if(!is_jpeg) g_mutex_lock(&_import_thumb_mutex);
       GdkPixbufLoader *loader = gdk_pixbuf_loader_new();
-      if(!gdk_pixbuf_loader_write(loader, buffer, size, NULL)) goto cleanup;
-      // Calling gdk_pixbuf_loader_close forces the data to be parsed by the
-      // loader. We must do this before calling gdk_pixbuf_loader_get_pixbuf.
-      if(!gdk_pixbuf_loader_close(loader, NULL)) goto cleanup;
-      if(!(tmp = gdk_pixbuf_loader_get_pixbuf(loader))) goto cleanup;
-      const float ratio = 1.0 * gdk_pixbuf_get_height(tmp) / gdk_pixbuf_get_width(tmp);
-      const int width = 128;
-      const int height = 128 * ratio;
-      pixbuf = gdk_pixbuf_scale_simple(tmp, width, height, GDK_INTERP_BILINEAR);
-
-      have_preview = TRUE;
-
-    cleanup:
-      gdk_pixbuf_loader_close(loader, NULL);
+      gboolean closed = FALSE;
+      if(gdk_pixbuf_loader_write(loader, buffer, size, NULL))
+      {
+        closed = TRUE;
+        if(gdk_pixbuf_loader_close(loader, NULL))
+        {
+          GdkPixbuf *tmp = gdk_pixbuf_loader_get_pixbuf(loader);
+          if(tmp)
+          {
+            const int pw = gdk_pixbuf_get_width(tmp);
+            const int ph = gdk_pixbuf_get_height(tmp);
+            if(pw > 0 && ph > 0)
+            {
+              const int width = (pw >= ph) ? target_px : MAX(1, (int)lround((double)target_px * pw / ph));
+              const int height = (ph >= pw) ? target_px : MAX(1, (int)lround((double)target_px * ph / pw));
+              pixbuf = gdk_pixbuf_scale_simple(tmp, width, height, GDK_INTERP_BILINEAR);
+              have_preview = (pixbuf != NULL);
+            }
+          }
+        }
+      }
+      if(!closed) gdk_pixbuf_loader_close(loader, NULL);
+      g_object_unref(loader);
+      if(!is_jpeg) g_mutex_unlock(&_import_thumb_mutex);
       free(mime_type);
       free(buffer);
-      g_object_unref(loader); // This should clean up tmp as well
     }
   }
 
-  // Step 1b: if raw/large embedded JPEG exists via libraw/imageio, use it
+  // Step 1b: if raw/large embedded thumbnail exists via libraw/imageio, use it
+  // Note: dt_imageio_large_thumbnail returns 4-byte RGBX with alpha=0 pad, so copy 3 RGB channels directly.
   if(!have_preview && !no_preview_fallback)
   {
     uint8_t *buf = NULL;
     int32_t w = 0, h = 0;
     dt_colorspaces_color_profile_type_t cs = DT_COLORSPACE_NONE;
-    if(!dt_imageio_large_thumbnail(filename, &buf, &w, &h, &cs) && buf && w > 0 && h > 0)
+    g_mutex_lock(&_import_thumb_mutex);
+    const gboolean fail = dt_imageio_large_thumbnail(filename, &buf, &w, &h, &cs);
+    g_mutex_unlock(&_import_thumb_mutex);
+    if(!fail && buf && w > 0 && h > 0)
     {
-      GdkPixbuf *raw_pb = gdk_pixbuf_new_from_data(buf, GDK_COLORSPACE_RGB, TRUE, 8, w, h, w * 4, NULL, NULL);
-      if(raw_pb)
+      const int tw = (w >= h) ? target_px : MAX(1, (int)lround((double)target_px * w / h));
+      const int th = (h >= w) ? target_px : MAX(1, (int)lround((double)target_px * h / w));
+      GdkPixbuf *tpb = gdk_pixbuf_new(GDK_COLORSPACE_RGB, FALSE, 8, tw, th);
+      if(tpb)
       {
-        const int tw = (w >= h) ? 192 : MAX(1, (int)(192.0 * w / h));
-        const int th = (h >= w) ? 192 : MAX(1, (int)(192.0 * h / w));
-        pixbuf = gdk_pixbuf_scale_simple(raw_pb, tw, th, GDK_INTERP_BILINEAR);
-        g_object_unref(raw_pb);
-        have_preview = (pixbuf != NULL);
+        uint8_t *dst_base = gdk_pixbuf_get_pixels(tpb);
+        const int dst_stride = gdk_pixbuf_get_rowstride(tpb);
+        for(int y = 0; y < th; y++)
+        {
+          const int sy = (int)((int64_t)y * h / th);
+          const uint8_t *src_row = buf + (size_t)sy * w * 4;
+          uint8_t *dp = dst_base + (size_t)y * dst_stride;
+          for(int x = 0; x < tw; x++)
+          {
+            const int sx = (int)((int64_t)x * w / tw);
+            const uint8_t *sp = src_row + (size_t)sx * 4;
+            dp[0] = sp[0];
+            dp[1] = sp[1];
+            dp[2] = sp[2];
+            dp += 3;
+          }
+        }
+        pixbuf = tpb;
+        have_preview = TRUE;
       }
       dt_free_align(buf);
     }
   }
 
-  // Step 1c: fast subsampled scanline reader for large scanner TIFF/DNG files
-  if(!have_preview && !no_preview_fallback)
+  // Step 1c: sequential libtiff fallback for compressed/tiled TIFFs without embedded preview
+  if(!have_preview && !no_preview_fallback && is_tiff_dng)
   {
-    const char *ext = strrchr(filename, '.');
-    if(ext && (!g_ascii_strcasecmp(ext, ".tif") || !g_ascii_strcasecmp(ext, ".tiff") || !g_ascii_strcasecmp(ext, ".dng")))
+    g_mutex_lock(&_import_thumb_mutex);
+    TIFF *tif = TIFFOpen(filename, "r");
+    if(tif)
     {
-      TIFF *tif = TIFFOpen(filename, "r");
-      if(tif)
+      uint32_t iw = 0, ih = 0;
+      uint16_t bps = 0, spp = 0, planar = 0;
+      TIFFGetFieldDefaulted(tif, TIFFTAG_IMAGEWIDTH, &iw);
+      TIFFGetFieldDefaulted(tif, TIFFTAG_IMAGELENGTH, &ih);
+      TIFFGetFieldDefaulted(tif, TIFFTAG_BITSPERSAMPLE, &bps);
+      TIFFGetFieldDefaulted(tif, TIFFTAG_SAMPLESPERPIXEL, &spp);
+      TIFFGetFieldDefaulted(tif, TIFFTAG_PLANARCONFIG, &planar);
+      if(!TIFFIsTiled(tif) && iw > 0 && ih > 0 && (bps == 8 || bps == 16)
+         && spp >= 1 && planar == PLANARCONFIG_CONTIG)
       {
-        uint32_t iw = 0, ih = 0;
-        uint16_t bps = 0, spp = 0, planar = 0;
-        TIFFGetFieldDefaulted(tif, TIFFTAG_IMAGEWIDTH, &iw);
-        TIFFGetFieldDefaulted(tif, TIFFTAG_IMAGELENGTH, &ih);
-        TIFFGetFieldDefaulted(tif, TIFFTAG_BITSPERSAMPLE, &bps);
-        TIFFGetFieldDefaulted(tif, TIFFTAG_SAMPLESPERPIXEL, &spp);
-        TIFFGetFieldDefaulted(tif, TIFFTAG_PLANARCONFIG, &planar);
-        if(!TIFFIsTiled(tif) && iw > 0 && ih > 0 && (bps == 8 || bps == 16)
-           && spp >= 1 && planar == PLANARCONFIG_CONTIG)
+        const int tw = (iw >= ih) ? target_px : MAX(1, (int)lround((double)target_px * iw / ih));
+        const int th = (ih >= iw) ? target_px : MAX(1, (int)lround((double)target_px * ih / iw));
+        const tmsize_t sl_sz = TIFFScanlineSize(tif);
+        uint8_t *line = (sl_sz > 0) ? (uint8_t *)g_malloc((size_t)sl_sz) : NULL;
+        GdkPixbuf *tpb = line ? gdk_pixbuf_new(GDK_COLORSPACE_RGB, FALSE, 8, tw, th) : NULL;
+        if(line && tpb)
         {
-          const int tw = (iw >= ih) ? 192 : MAX(1, (int)(192.0 * iw / ih));
-          const int th = (ih >= iw) ? 192 : MAX(1, (int)(192.0 * ih / iw));
-          const tmsize_t sl_sz = TIFFScanlineSize(tif);
-          uint8_t *line = (sl_sz > 0) ? (uint8_t *)g_malloc((size_t)sl_sz) : NULL;
-          GdkPixbuf *tpb = line ? gdk_pixbuf_new(GDK_COLORSPACE_RGB, FALSE, 8, tw, th) : NULL;
-          if(line && tpb)
+          uint8_t *dst_base = gdk_pixbuf_get_pixels(tpb);
+          const int dst_stride = gdk_pixbuf_get_rowstride(tpb);
+          gboolean ok = TRUE;
+          int next_y = 0;
+          uint32_t next_sy = 0;
+          for(uint32_t row = 0; row < ih && next_y < th; row++)
           {
-            uint8_t *dst_base = gdk_pixbuf_get_pixels(tpb);
-            const int dst_stride = gdk_pixbuf_get_rowstride(tpb);
-            gboolean ok = TRUE;
-            for(int y = 0; y < th; y++)
+            if(TIFFReadScanline(tif, line, row, 0) < 0)
             {
-              const uint32_t sy = (uint32_t)((uint64_t)y * ih / th);
-              if(TIFFReadScanline(tif, line, sy, 0) < 0)
-              {
-                ok = FALSE;
-                break;
-              }
-              uint8_t *dp = dst_base + (size_t)y * dst_stride;
+              ok = FALSE;
+              break;
+            }
+            while(next_y < th && row == next_sy)
+            {
+              uint8_t *dp = dst_base + (size_t)next_y * dst_stride;
               for(int x = 0; x < tw; x++)
               {
                 const uint32_t sx = (uint32_t)((uint64_t)x * iw / tw);
@@ -564,27 +1100,30 @@ static GdkPixbuf *_import_get_thumbnail(const gchar *filename)
                 }
                 dp += 3;
               }
+              next_y++;
+              next_sy = (next_y < th) ? (uint32_t)((uint64_t)next_y * ih / th) : ih;
             }
-            if(ok)
-            {
-              pixbuf = tpb;
-              have_preview = TRUE;
-            }
-            else
-              g_object_unref(tpb);
           }
-          g_free(line);
+          if(ok)
+          {
+            pixbuf = tpb;
+            have_preview = TRUE;
+          }
+          else
+            g_object_unref(tpb);
         }
-        TIFFClose(tif);
+        g_free(line);
       }
+      TIFFClose(tif);
     }
+    g_mutex_unlock(&_import_thumb_mutex);
   }
 
   // Step 2: if we were not able to get a thumbnail at step 1,
-  // read the whole file to get a small size thumbnail
-  if(!have_preview && !no_preview_fallback)
+  // read the whole file to get a small size thumbnail (skip huge TIFF/DNG)
+  if(!have_preview && !no_preview_fallback && !is_tiff_dng)
   {
-    pixbuf = gdk_pixbuf_new_from_file_at_size(filename, 192, 192, NULL);
+    pixbuf = gdk_pixbuf_new_from_file_at_size(filename, target_px, target_px, NULL);
     if(pixbuf != NULL) have_preview = TRUE;
   }
 
@@ -598,21 +1137,37 @@ static GdkPixbuf *_import_get_thumbnail(const gchar *filename)
 
     // Rotate the image to the correct orientation
     GdkPixbuf *tmp = pixbuf;
-
-    if(img.orientation == ORIENTATION_ROTATE_CCW_90_DEG)
+    if(img.orientation & ORIENTATION_SWAP_XY)
     {
-      tmp = gdk_pixbuf_rotate_simple(pixbuf, GDK_PIXBUF_ROTATE_COUNTERCLOCKWISE);
-    }
-    else if(img.orientation == ORIENTATION_ROTATE_CW_90_DEG)
-    {
-      tmp = gdk_pixbuf_rotate_simple(pixbuf, GDK_PIXBUF_ROTATE_CLOCKWISE);
+      // Note: GDK_PIXBUF_ROTATE_COUNTERCLOCKWISE == 90° CCW, CLOCKWISE == 90° CW
+      if(img.orientation == ORIENTATION_ROTATE_CCW_90_DEG)
+        tmp = gdk_pixbuf_rotate_simple(pixbuf, GDK_PIXBUF_ROTATE_COUNTERCLOCKWISE);
+      else if(img.orientation == ORIENTATION_ROTATE_CW_90_DEG)
+        tmp = gdk_pixbuf_rotate_simple(pixbuf, GDK_PIXBUF_ROTATE_CLOCKWISE);
+      else
+      {
+        GdkPixbuf *rot = gdk_pixbuf_rotate_simple(pixbuf, GDK_PIXBUF_ROTATE_CLOCKWISE);
+        if(rot)
+        {
+          tmp = gdk_pixbuf_flip(rot, (img.orientation == ORIENTATION_TRANSPOSE));
+          g_object_unref(rot);
+        }
+      }
     }
     else if(img.orientation == ORIENTATION_ROTATE_180_DEG)
     {
       tmp = gdk_pixbuf_rotate_simple(pixbuf, GDK_PIXBUF_ROTATE_UPSIDEDOWN);
     }
+    else if(img.orientation == ORIENTATION_FLIP_HORIZONTALLY)
+    {
+      tmp = gdk_pixbuf_flip(pixbuf, TRUE);
+    }
+    else if(img.orientation == ORIENTATION_FLIP_VERTICALLY)
+    {
+      tmp = gdk_pixbuf_flip(pixbuf, FALSE);
+    }
 
-    if(pixbuf != tmp)
+    if(tmp && pixbuf != tmp)
     {
       g_object_unref(pixbuf);
       pixbuf = tmp;
@@ -692,7 +1247,6 @@ typedef struct _thumb_job_t
 {
   dt_lib_module_t *self;
   gint gen;
-  guint idx;
   char *filename;
 } _thumb_job_t;
 
@@ -700,7 +1254,7 @@ typedef struct _thumb_res_t
 {
   dt_lib_module_t *self;
   gint gen;
-  guint idx;
+  char *filename;
   GdkPixbuf *pixbuf;
 } _thumb_res_t;
 
@@ -709,15 +1263,23 @@ static gboolean _thumb_result_idle(gpointer user_data)
   _thumb_res_t *res = (_thumb_res_t *)user_data;
   dt_lib_import_t *d = res->self ? res->self->data : NULL;
   if(d && d->from.dialog && g_atomic_int_get(&d->from.thumb_gen) == res->gen
-     && d->from.grid_items && res->idx < d->from.grid_items->len)
+     && d->from.grid_items && res->filename)
   {
-    dt_import_grid_item_t *it = g_ptr_array_index(d->from.grid_items, res->idx);
-    if(it->pixbuf) g_object_unref(it->pixbuf);
-    it->pixbuf = res->pixbuf;
-    res->pixbuf = NULL;
-    if(d->from.grid_area) gtk_widget_queue_draw(d->from.grid_area);
+    for(guint i = 0; i < d->from.grid_items->len; i++)
+    {
+      dt_import_grid_item_t *it = g_ptr_array_index(d->from.grid_items, i);
+      if(g_strcmp0(it->fullname, res->filename) == 0)
+      {
+        if(it->pixbuf) g_object_unref(it->pixbuf);
+        it->pixbuf = res->pixbuf;
+        res->pixbuf = NULL;
+        if(d->from.grid_area) gtk_widget_queue_draw(d->from.grid_area);
+        break;
+      }
+    }
   }
   if(res->pixbuf) g_object_unref(res->pixbuf);
+  g_free(res->filename);
   g_free(res);
   return G_SOURCE_REMOVE;
 }
@@ -735,7 +1297,8 @@ static void _thumb_worker(gpointer data, gpointer user_data)
       _thumb_res_t *res = g_new0(_thumb_res_t, 1);
       res->self = job->self;
       res->gen = job->gen;
-      res->idx = job->idx;
+      res->filename = job->filename;
+      job->filename = NULL;
       res->pixbuf = pb;
       g_idle_add(_thumb_result_idle, res);
     }
@@ -754,7 +1317,6 @@ static void _queue_thumb_item(dt_lib_module_t *self, const guint idx)
   _thumb_job_t *job = g_new0(_thumb_job_t, 1);
   job->self = self;
   job->gen = g_atomic_int_get(&d->from.thumb_gen);
-  job->idx = idx;
   job->filename = g_strdup(it->fullname);
   g_thread_pool_push(d->from.thumb_pool, job, NULL);
 }
@@ -819,15 +1381,20 @@ static gboolean _grid_draw_cb(GtkWidget *widget, cairo_t *cr, dt_lib_module_t *s
 
   if(!d->from.grid_items || d->from.grid_items->len == 0)
   {
-    cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.55);
-    cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
-    cairo_set_font_size(cr, DT_PIXEL_APPLY_DPI(14));
     const char *msg = d->is_importing ? _("scanning folder...") : _("no supported photos in this folder");
-    cairo_text_extents_t ext;
-    cairo_text_extents(cr, msg, &ext);
-    cairo_move_to(cr, MAX(20.0, (alloc.width - ext.width) * 0.5),
+    PangoLayout *empty_layout = gtk_widget_create_pango_layout(widget, msg);
+    PangoFontDescription *efd = pango_font_description_copy(
+        pango_context_get_font_description(gtk_widget_get_pango_context(widget)));
+    pango_font_description_set_absolute_size(efd, DT_PIXEL_APPLY_DPI(14) * PANGO_SCALE);
+    pango_layout_set_font_description(empty_layout, efd);
+    pango_font_description_free(efd);
+    int mw = 0, mh = 0;
+    pango_layout_get_pixel_size(empty_layout, &mw, &mh);
+    cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.55);
+    cairo_move_to(cr, MAX(20.0, (alloc.width - mw) * 0.5),
                   MAX(40.0, alloc.height * 0.35));
-    cairo_show_text(cr, msg);
+    pango_cairo_show_layout(cr, empty_layout);
+    g_object_unref(empty_layout);
     return TRUE;
   }
 
@@ -851,6 +1418,16 @@ static gboolean _grid_draw_cb(GtkWidget *widget, cairo_t *cr, dt_lib_module_t *s
   pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_MIDDLE);
   pango_layout_set_width(layout, (card_w - DT_PIXEL_APPLY_DPI(12)) * PANGO_SCALE);
   pango_layout_set_alignment(layout, PANGO_ALIGN_CENTER);
+
+  PangoLayout *badge_layout = gtk_widget_create_pango_layout(widget, _("imported"));
+  PangoFontDescription *bfd = pango_font_description_copy(
+      pango_context_get_font_description(gtk_widget_get_pango_context(widget)));
+  pango_font_description_set_weight(bfd, PANGO_WEIGHT_BOLD);
+  pango_font_description_set_absolute_size(bfd, DT_PIXEL_APPLY_DPI(10.5) * PANGO_SCALE);
+  pango_layout_set_font_description(badge_layout, bfd);
+  pango_font_description_free(bfd);
+  int badge_tw = 0, badge_th = 0;
+  pango_layout_get_pixel_size(badge_layout, &badge_tw, &badge_th);
 
   for(guint i = i0; i < i1; i++)
   {
@@ -935,24 +1512,32 @@ static gboolean _grid_draw_cb(GtkWidget *widget, cairo_t *cr, dt_lib_module_t *s
 
     if(exists)
     {
-      const double bx = x + card_w - DT_PIXEL_APPLY_DPI(52);
+      const double bw_pill = badge_tw + DT_PIXEL_APPLY_DPI(12);
+      const double bh_pill = MAX(DT_PIXEL_APPLY_DPI(18), badge_th + DT_PIXEL_APPLY_DPI(4));
+      const double bx = x + card_w - bw_pill - DT_PIXEL_APPLY_DPI(8);
       const double by = y + DT_PIXEL_APPLY_DPI(8);
-      cairo_rectangle(cr, bx, by, DT_PIXEL_APPLY_DPI(44), DT_PIXEL_APPLY_DPI(18));
-      cairo_set_source_rgba(cr, 0.12, 0.55, 0.28, 0.90);
+      const double rad = DT_PIXEL_APPLY_DPI(3.0);
+      cairo_new_sub_path(cr);
+      cairo_arc(cr, bx + bw_pill - rad, by + rad, rad, -M_PI_2, 0);
+      cairo_arc(cr, bx + bw_pill - rad, by + bh_pill - rad, rad, 0, M_PI_2);
+      cairo_arc(cr, bx + rad, by + bh_pill - rad, rad, M_PI_2, M_PI);
+      cairo_arc(cr, bx + rad, by + rad, rad, M_PI, 1.5 * M_PI);
+      cairo_close_path(cr);
+      cairo_set_source_rgba(cr, 0.12, 0.55, 0.28, 0.92);
       cairo_fill(cr);
       cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
-      cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
-      cairo_set_font_size(cr, DT_PIXEL_APPLY_DPI(10));
-      cairo_move_to(cr, bx + DT_PIXEL_APPLY_DPI(6), by + DT_PIXEL_APPLY_DPI(13));
-      cairo_show_text(cr, _("imported"));
+      cairo_move_to(cr, bx + (bw_pill - badge_tw) * 0.5, by + (bh_pill - badge_th) * 0.5);
+      pango_cairo_show_layout(cr, badge_layout);
     }
 
-    const char *lbl = g_path_get_basename(it->fullname);
+    char *lbl = g_path_get_basename(it->fullname);
     pango_layout_set_text(layout, lbl, -1);
+    g_free(lbl);
     cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, it->checked ? 0.92 : 0.55);
     cairo_move_to(cr, x + DT_PIXEL_APPLY_DPI(6), y + card_h - DT_PIXEL_APPLY_DPI(22));
     pango_cairo_show_layout(cr, layout);
   }
+  g_object_unref(badge_layout);
   g_object_unref(layout);
   return TRUE;
 }
@@ -1500,6 +2085,7 @@ static void _import_add_file_callback(GObject *direnum,
   }
   if(d->from.grid_items && d->from.grid_items->len > 0)
   {
+    g_ptr_array_sort(d->from.grid_items, _grid_item_cmp);
     _grid_recompute_layout(self);
     _kick_thumb_loader(self);
     gtk_widget_queue_draw(d->from.grid_area);

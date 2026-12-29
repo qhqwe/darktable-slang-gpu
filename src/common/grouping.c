@@ -729,7 +729,7 @@ void dt_grouping_migrate_legacy_split_groups(void)
       DT_DEBUG_SQLITE3_PREPARE_V2(db,
         "UPDATE main.images SET "
         "history_end = IFNULL((SELECT history_end FROM temp.dt_mig_img WHERE id = ?2), history_end), "
-        "flags = IFNULL((SELECT flags | 512 | 2048 FROM temp.dt_mig_img WHERE id = ?2), flags | 512 | 2048), "
+        "flags = IFNULL((SELECT flags | 512 | 1024 FROM temp.dt_mig_img WHERE id = ?2), flags | 512 | 1024), "
         "aspect_ratio = 0.0 "
         "WHERE id = ?1", -1, &stmt, NULL);
       DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, dst);
@@ -755,7 +755,7 @@ void dt_grouping_migrate_legacy_split_groups(void)
     sqlite3_step(stmt); sqlite3_finalize(stmt);
 
     DT_DEBUG_SQLITE3_PREPARE_V2(db,
-      "UPDATE main.images SET aspect_ratio = 0.0, flags = flags | 512 | 2048 WHERE id = ?1", -1, &stmt, NULL);
+      "UPDATE main.images SET aspect_ratio = 0.0, flags = flags | 512 | 1024 WHERE id = ?1", -1, &stmt, NULL);
     DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, ov_id);
     sqlite3_step(stmt); sqlite3_finalize(stmt);
 

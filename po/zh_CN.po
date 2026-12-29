@@ -45011,3 +45011,6 @@ msgstr "其他文件夹..."
 
 msgid "browse and jump to any folder on disk"
 msgstr "浏览并跳转到磁盘上的任意文件夹"
+
+msgid "not active"
+msgstr "未启用"

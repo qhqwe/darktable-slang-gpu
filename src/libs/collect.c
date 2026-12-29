@@ -4799,6 +4799,7 @@ void gui_init(dt_lib_module_t *self)
   }
 
   GtkTreeView *view = GTK_TREE_VIEW(gtk_tree_view_new());
+  gtk_widget_set_can_focus(GTK_WIDGET(view), FALSE);
   d->view_rule = -1;
   d->view = view;
   gtk_widget_set_name(GTK_WIDGET(view), "collect-view");

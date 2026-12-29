@@ -3797,6 +3797,26 @@ static void _shortcuts_load(const gchar *shortcuts_file,
 
         gboolean disable = !g_ascii_strcasecmp(token, "disabled");
         if(disable) token = strtok(NULL, ";");
+        if(!token) continue;
+
+        if(g_str_has_prefix(token, "lib/select/")
+           || g_str_has_prefix(token, "lib/image/"))
+          continue;
+
+        if(!dt_conf_get_bool("accel/lr_shortcuts_v15_fix"))
+        {
+          if(disable
+             && (g_str_has_prefix(token, "views/thumbtable/")
+                 || !g_ascii_strcasecmp(token, "views/darkroom/delete or remove images")
+                 || !g_ascii_strcasecmp(token, "views/lighttable/zoom in")
+                 || !g_ascii_strcasecmp(token, "views/lighttable/zoom out")
+                 || !g_ascii_strcasecmp(token, "views/darkroom/zoom in")
+                 || !g_ascii_strcasecmp(token, "views/darkroom/zoom out")))
+            continue;
+          if((s.key == GDK_KEY_BackSpace || s.key == GDK_KEY_Delete || s.key == GDK_KEY_KP_Delete)
+             && !g_ascii_strcasecmp(token, "views/darkroom/image back"))
+            continue;
+        }
 
         s.action = _action_find(token);
 
@@ -4343,7 +4363,7 @@ lua_end:
     }
 #endif
     else if(DT_PERFORM_ACTION(move_size))
-      dt_action_widget_toast(action, action_target, "not active");
+      dt_action_widget_toast(action, action_target, _("not active"));
   }
 
   return return_value;
@@ -4417,7 +4437,10 @@ static float _process_shortcut(float move_size)
   // no proxy means nothing holds the grab.
   if(DT_PERFORM_ACTION(move_size)
      && darktable.control->progress_system.proxy.module
-     && gtk_widget_has_grab(darktable.control->progress_system.proxy.module->widget))
+     && (gtk_widget_has_grab(darktable.control->progress_system.proxy.module->widget)
+         || (darktable.gui && darktable.gui->ui
+             && dt_ui_progress_box(darktable.gui->ui)
+             && gtk_widget_has_grab(dt_ui_progress_box(darktable.gui->ui)))))
   {
     if(_sc.key_device == DT_SHORTCUT_DEVICE_KEYBOARD_MOUSE && _sc.key == GDK_KEY_Escape)
       dt_print(DT_DEBUG_ALWAYS, "this should cancel the running blocking job"); // TODO
