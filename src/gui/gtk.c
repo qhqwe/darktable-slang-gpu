@@ -2491,6 +2491,16 @@ static void _window_active_changed(GtkWindow *window,
                                    gpointer user_data)
 {
   gtk_window_set_urgency_hint(window, FALSE);
+  if(gtk_window_is_active(window) && darktable.gui && darktable.db)
+  {
+    static gint64 last_chk = 0;
+    const gint64 now = g_get_monotonic_time();
+    if(now - last_chk > 1500000)
+    {
+      last_chk = now;
+      dt_image_check_open_files_changed();
+    }
+  }
 }
 
 

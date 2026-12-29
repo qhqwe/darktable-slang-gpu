@@ -22,6 +22,7 @@
 #include "common/exif.h"
 #include "common/file_location.h"
 #include "common/grealpath.h"
+#include "common/image.h"
 #include "common/image_cache.h"
 #include "control/conf.h"
 #include "control/jobs.h"
@@ -1025,6 +1026,7 @@ void dt_mipmap_cache_get_with_caller(dt_mipmap_buffer_t *buf,
           // imgid, data[0], data[1], img->width, img->height, data);
           // don't write xmp for this (we only changed db stuff):
           dt_image_cache_write_release(img, DT_IMAGE_CACHE_RELAXED);
+          dt_image_record_file_signature(imgid, FALSE);
         }
         else
         {
@@ -1062,6 +1064,7 @@ void dt_mipmap_cache_get_with_caller(dt_mipmap_buffer_t *buf,
         ASAN_UNPOISON_MEMORY_REGION(dsc + 1, dsc->size - sizeof(dt_mipmap_buffer_dsc_t));
         _init_8((uint8_t *)(dsc + 1),
                 &dsc->width, &dsc->height, &dsc->iscale, &buf->color_space, imgid, mip);
+        dt_image_record_file_signature(imgid, FALSE);
       }
       dsc->color_space = buf->color_space;
       dsc->flags &= ~DT_MIPMAP_BUFFER_DSC_FLAG_GENERATE;
@@ -1328,6 +1331,32 @@ void dt_mipmap_cache_remove(const dt_imgid_t imgid)
   {
     dt_mipmap_cache_remove_at_size(imgid, k);
   }
+}
+
+void dt_mipmap_cache_remove_full(const dt_imgid_t imgid)
+{
+  dt_mipmap_cache_remove(imgid);
+  dt_mipmap_cache_evict_at_size(imgid, DT_MIPMAP_F);
+  dt_mipmap_cache_evict_at_size(imgid, DT_MIPMAP_FULL);
+}
+
+gboolean dt_mipmap_cache_has_stale_ondisk_thumb(const dt_imgid_t imgid,
+                                                const int64_t source_mtime)
+{
+  dt_mipmap_cache_t *cache = darktable.mipmap_cache;
+  if(!cache || !cache->cachedir[0] || !dt_is_valid_imgid(imgid) || source_mtime <= 0)
+    return FALSE;
+
+  for(dt_mipmap_size_t k = DT_MIPMAP_0; k <= DT_MIPMAP_LDR_MAX; k++)
+  {
+    char thumb_path[PATH_MAX] = { 0 };
+    snprintf(thumb_path, sizeof(thumb_path),
+             "%s.d/%d/%"PRIu32".jpg", cache->cachedir, (int)k, imgid);
+    GStatBuf tst;
+    if(g_stat(thumb_path, &tst) == 0 && (int64_t)tst.st_mtime < source_mtime)
+      return TRUE;
+  }
+  return FALSE;
 }
 
 

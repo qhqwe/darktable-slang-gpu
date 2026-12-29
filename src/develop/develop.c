@@ -1217,7 +1217,18 @@ restart:
     pipe, NULL, DT_DEVICE_NONE, &proi, NULL, "took %dms, average=%dms\n",
     (int)elapsed / 1000, (int)pipe->average_delay / 1000);
 
-  pipe->status = DT_DEV_PIXELPIPE_VALID;
+  if(!dev->gui_leaving
+     && (pipe->changed != DT_DEV_PIPE_UNCHANGED
+         || (port == &dev->full && pipe->input_timestamp < dev->timestamp)))
+  {
+    if(port && restarts < 16)
+      goto restart;
+    pipe->status = DT_DEV_PIXELPIPE_DIRTY;
+  }
+  else
+  {
+    pipe->status = DT_DEV_PIXELPIPE_VALID;
+  }
   pipe->loading = FALSE;
   dev->image_invalid_cnt = 0;
   dt_mipmap_cache_release(&buf);
@@ -1272,6 +1283,13 @@ static inline void _dt_dev_load_pipeline_defaults(dt_develop_t *dev)
 static inline void _dt_dev_load_raw(dt_develop_t *dev,
                                     const dt_imgid_t imgid)
 {
+  if(dt_image_check_and_reload_if_changed(imgid))
+  {
+    dev->proxy_edit.buf_imgid = NO_IMGID;
+    if(dev->full.pipe) dt_dev_pixelpipe_cache_flush(dev->full.pipe);
+    if(dev->preview_pipe) dt_dev_pixelpipe_cache_flush(dev->preview_pipe);
+    if(dev->preview2.pipe) dt_dev_pixelpipe_cache_flush(dev->preview2.pipe);
+  }
   // first load the raw, to make sure dt_image_t will contain all and correct data.
   dt_mipmap_buffer_t buf;
   dt_times_t start;
@@ -1393,6 +1411,7 @@ void dt_dev_load_image(dt_develop_t *dev,
     dev->full.pipe->status = dev->preview_pipe->status = dev->preview2.pipe->status = DT_DEV_PIXELPIPE_DIRTY;
   }
   dev->first_load = TRUE;
+  dev->history_postpone_invalidate = FALSE;
 
   // we need a global lock as the dev->iop set must not be changed
   // until read history is terminated
@@ -1424,6 +1443,7 @@ void dt_dev_load_image_proxy(dt_develop_t *dev,
     dev->full.pipe->status = dev->preview_pipe->status = dev->preview2.pipe->status = DT_DEV_PIXELPIPE_DIRTY;
   }
   dev->first_load = TRUE;
+  dev->history_postpone_invalidate = FALSE;
 
   dt_pthread_mutex_lock(&darktable.dev_threadsafe);
   dev->iop = dt_iop_load_modules(dev);
@@ -1897,8 +1917,11 @@ static void _dev_add_history_item(dt_develop_t *dev,
   dt_image_cache_set_change_timestamp(imgid);
 
   // invalidate buffers and force redraw of darkroom
-  if(!dev->history_postpone_invalidate
-     || module != dev->gui_module)
+  const gboolean postpone_inval =
+    dev->history_postpone_invalidate
+    && module == dev->gui_module
+    && (dt_iop_module_is(module, "crop") || dt_iop_module_is(module, "ashift"));
+  if(!postpone_inval)
     dt_dev_invalidate_all(dev);
 
   dt_pthread_mutex_unlock(&dev->history_mutex);

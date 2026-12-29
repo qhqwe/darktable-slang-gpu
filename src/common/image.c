@@ -39,7 +39,9 @@
 #include "control/control.h"
 #include "control/jobs.h"
 #include "control/jobs/sidecar_jobs.h"
+#include "develop/develop.h"
 #include "develop/lightroom.h"
+#include "develop/pixelpipe_hb.h"
 #include "imageio/imageio_common.h"
 #include "imageio/imageio_rawspeed.h"
 #include "imageio/imageio_libraw.h"
@@ -2472,6 +2474,7 @@ static dt_imgid_t _image_import_internal(const dt_filmid_t film_id,
       _image_read_duplicates(id, normalized_filename, raise_signals);
       dt_image_synch_all_xmp(normalized_filename);
     }
+    dt_image_check_and_reload_if_changed(id);
     g_free(ext);
     g_free(normalized_filename);
     if(raise_signals)
@@ -2670,6 +2673,7 @@ static dt_imgid_t _image_import_internal(const dt_filmid_t film_id,
 
   // make sure that there are no stale thumbnails left
   dt_mipmap_cache_remove(id);
+  dt_image_record_file_signature(id, TRUE);
 
   // Always keep write timestamp in database and possibly write xmp
   dt_image_synch_all_xmp(normalized_filename);
@@ -4099,6 +4103,259 @@ static int32_t _image_get_set_name_id(const char *table,
   sqlite3_finalize(stmt);
 
   return id;
+}
+
+typedef struct _dt_file_sig_t
+{
+  int64_t mtime_sec;
+  int64_t mtime_nsec;
+  int64_t size;
+} _dt_file_sig_t;
+
+static GMutex _g_file_sig_mutex;
+static GHashTable *_g_file_sig_table = NULL;
+
+static void _extract_stat_sig(const GStatBuf *st,
+                              int64_t *mtime_sec,
+                              int64_t *mtime_nsec,
+                              int64_t *file_size)
+{
+  *mtime_sec = (int64_t)st->st_mtime;
+  *file_size = (int64_t)st->st_size;
+#if defined(__APPLE__)
+  *mtime_nsec = (int64_t)st->st_mtimespec.tv_nsec;
+#elif defined(__linux__)
+  *mtime_nsec = (int64_t)st->st_mtim.tv_nsec;
+#else
+  *mtime_nsec = 0;
+#endif
+}
+
+void dt_image_record_file_signature(const dt_imgid_t imgid,
+                                    const gboolean overwrite)
+{
+  if(!dt_is_valid_imgid(imgid)) return;
+  char filename[PATH_MAX] = { 0 };
+  gboolean from_cache = TRUE;
+  dt_image_full_path(imgid, filename, sizeof(filename), &from_cache);
+  if(!filename[0]) return;
+
+  GStatBuf st;
+  if(g_stat(filename, &st) != 0) return;
+
+  int64_t sec = 0, nsec = 0, sz = 0;
+  _extract_stat_sig(&st, &sec, &nsec, &sz);
+
+  g_mutex_lock(&_g_file_sig_mutex);
+  if(!_g_file_sig_table)
+    _g_file_sig_table = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+  _dt_file_sig_t *existing = (_dt_file_sig_t *)g_hash_table_lookup(_g_file_sig_table, filename);
+  if(!existing)
+  {
+    _dt_file_sig_t *sig = g_new(_dt_file_sig_t, 1);
+    sig->mtime_sec = sec;
+    sig->mtime_nsec = nsec;
+    sig->size = sz;
+    g_hash_table_insert(_g_file_sig_table, g_strdup(filename), sig);
+  }
+  else if(overwrite)
+  {
+    existing->mtime_sec = sec;
+    existing->mtime_nsec = nsec;
+    existing->size = sz;
+  }
+  g_mutex_unlock(&_g_file_sig_mutex);
+}
+
+gboolean dt_image_check_and_reload_if_changed(const dt_imgid_t imgid)
+{
+  if(!dt_is_valid_imgid(imgid)) return FALSE;
+
+  char filename[PATH_MAX] = { 0 };
+  gboolean from_cache = TRUE;
+  dt_image_full_path(imgid, filename, sizeof(filename), &from_cache);
+  if(!filename[0]) return FALSE;
+
+  GStatBuf st;
+  if(g_stat(filename, &st) != 0) return FALSE;
+
+  int64_t cur_sec = 0, cur_nsec = 0, cur_sz = 0;
+  _extract_stat_sig(&st, &cur_sec, &cur_nsec, &cur_sz);
+
+  gboolean changed = FALSE;
+  gboolean need_disk_thumb_check = FALSE;
+
+  g_mutex_lock(&_g_file_sig_mutex);
+  if(!_g_file_sig_table)
+    _g_file_sig_table = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+  _dt_file_sig_t *existing = (_dt_file_sig_t *)g_hash_table_lookup(_g_file_sig_table, filename);
+  if(existing)
+  {
+    if(existing->mtime_sec != cur_sec
+       || existing->mtime_nsec != cur_nsec
+       || existing->size != cur_sz)
+    {
+      existing->mtime_sec = cur_sec;
+      existing->mtime_nsec = cur_nsec;
+      existing->size = cur_sz;
+      changed = TRUE;
+    }
+  }
+  else
+  {
+    _dt_file_sig_t *sig = g_new(_dt_file_sig_t, 1);
+    sig->mtime_sec = cur_sec;
+    sig->mtime_nsec = cur_nsec;
+    sig->size = cur_sz;
+    g_hash_table_insert(_g_file_sig_table, g_strdup(filename), sig);
+    need_disk_thumb_check = TRUE;
+  }
+  g_mutex_unlock(&_g_file_sig_mutex);
+
+  if(need_disk_thumb_check)
+    changed = dt_mipmap_cache_has_stale_ondisk_thumb(imgid, cur_sec);
+
+  if(!changed) return FALSE;
+
+  /* Find all sibling image IDs sharing (film_id, filename) (virtual copies / split frames) */
+  dt_filmid_t film_id = NO_FILMID;
+  char img_fname[PATH_MAX] = { 0 };
+  const dt_image_t *rimg = dt_image_cache_get(imgid, 'r');
+  if(rimg)
+  {
+    film_id = rimg->film_id;
+    g_strlcpy(img_fname, rimg->filename, sizeof(img_fname));
+    dt_image_cache_read_release(rimg);
+  }
+
+  GArray *siblings = g_array_new(FALSE, FALSE, sizeof(dt_imgid_t));
+  if(dt_is_valid_filmid(film_id) && img_fname[0])
+  {
+    sqlite3_stmt *stmt = NULL;
+    DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+                                "SELECT id FROM main.images WHERE film_id = ?1 AND filename = ?2",
+                                -1, &stmt, NULL);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, film_id);
+    DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 2, img_fname, -1, SQLITE_TRANSIENT);
+    while(sqlite3_step(stmt) == SQLITE_ROW)
+    {
+      const dt_imgid_t sid = sqlite3_column_int(stmt, 0);
+      if(dt_is_valid_imgid(sid))
+        g_array_append_val(siblings, sid);
+    }
+    sqlite3_finalize(stmt);
+  }
+  if(siblings->len == 0)
+    g_array_append_val(siblings, imgid);
+
+  const int32_t dynamic_flags_mask =
+    DT_IMAGE_HDR | DT_IMAGE_LDR | DT_IMAGE_RAW | DT_IMAGE_S_RAW
+    | DT_IMAGE_MONOCHROME | DT_IMAGE_MONOCHROME_PREVIEW
+    | DT_IMAGE_MONOCHROME_BAYER | DT_IMAGE_HAS_IR;
+
+  for(guint i = 0; i < siblings->len; i++)
+  {
+    const dt_imgid_t sid = g_array_index(siblings, dt_imgid_t, i);
+    dt_mipmap_cache_remove_full(sid);
+    dt_dev_pixelpipe_screen_cache_clear(sid);
+
+    dt_image_t *cimg = dt_image_cache_get(sid, 'w');
+    if(cimg)
+    {
+      const dt_imgid_t keep_id = cimg->id;
+      const dt_filmid_t keep_film = cimg->film_id;
+      const dt_imgid_t keep_group = cimg->group_id;
+      const int32_t keep_ver = cimg->version;
+      const int32_t keep_flags = cimg->flags & ~dynamic_flags_mask;
+
+      cimg->flags &= ~dynamic_flags_mask;
+      cimg->width = cimg->height = 0;
+      cimg->p_width = cimg->p_height = 0;
+      cimg->final_width = cimg->final_height = 0;
+      cimg->crop_x = cimg->crop_y = cimg->crop_right = cimg->crop_bottom = 0;
+      cimg->aspect_ratio = 0.0f;
+      cimg->loader = LOADER_UNKNOWN;
+      cimg->load_status = DT_IMAGEIO_OK;
+      memset(&cimg->buf_dsc, 0, sizeof(cimg->buf_dsc));
+      g_free(cimg->profile);
+      cimg->profile = NULL;
+      cimg->profile_size = 0;
+      g_free(cimg->profile_hsm_data);
+      cimg->profile_hsm_data = NULL;
+      cimg->profile_hsm_data_size = 0;
+
+      dt_exif_read(cimg, filename);
+      cimg->id = keep_id;
+      cimg->film_id = keep_film;
+      cimg->group_id = keep_group;
+      cimg->version = keep_ver;
+      cimg->flags |= keep_flags;
+      dt_image_cache_write_release(cimg, DT_IMAGE_CACHE_RELAXED);
+    }
+
+    if(darktable.develop)
+    {
+      if(darktable.develop->proxy_edit.buf_imgid == sid)
+        darktable.develop->proxy_edit.buf_imgid = NO_IMGID;
+      if(darktable.develop->full.pipe && darktable.develop->full.pipe->image.id == sid)
+        dt_dev_pixelpipe_cache_flush(darktable.develop->full.pipe);
+      if(darktable.develop->preview_pipe && darktable.develop->preview_pipe->image.id == sid)
+        dt_dev_pixelpipe_cache_flush(darktable.develop->preview_pipe);
+      if(darktable.develop->preview2.pipe && darktable.develop->preview2.pipe->image.id == sid)
+        dt_dev_pixelpipe_cache_flush(darktable.develop->preview2.pipe);
+    }
+
+    DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_DEVELOP_MIPMAP_UPDATED, sid);
+  }
+
+  g_array_free(siblings, TRUE);
+  return TRUE;
+}
+
+gboolean dt_image_check_open_files_changed(void)
+{
+  gboolean any_changed = FALSE;
+
+  if(darktable.develop && dt_is_valid_imgid(darktable.develop->image_storage.id))
+  {
+    const dt_imgid_t dev_id = darktable.develop->image_storage.id;
+    if(dt_image_check_and_reload_if_changed(dev_id))
+    {
+      any_changed = TRUE;
+      if(darktable.develop->gui_attached)
+      {
+        dt_dev_pixelpipe_rebuild(darktable.develop);
+        dt_dev_reload_image(darktable.develop, dev_id);
+        dt_control_queue_redraw_center();
+      }
+    }
+  }
+
+  GArray *col_ids = g_array_new(FALSE, FALSE, sizeof(dt_imgid_t));
+  sqlite3_stmt *stmt = NULL;
+  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+                              "SELECT imgid FROM memory.collected_images LIMIT 128",
+                              -1, &stmt, NULL);
+  while(sqlite3_step(stmt) == SQLITE_ROW)
+  {
+    const dt_imgid_t cid = sqlite3_column_int(stmt, 0);
+    if(dt_is_valid_imgid(cid))
+      g_array_append_val(col_ids, cid);
+  }
+  sqlite3_finalize(stmt);
+
+  for(guint i = 0; i < col_ids->len; i++)
+  {
+    const dt_imgid_t cid = g_array_index(col_ids, dt_imgid_t, i);
+    if(dt_image_check_and_reload_if_changed(cid))
+      any_changed = TRUE;
+  }
+  g_array_free(col_ids, TRUE);
+
+  if(any_changed)
+    dt_control_queue_redraw();
+
+  return any_changed;
 }
 
 int32_t dt_image_get_camera_maker_id(const char *name)

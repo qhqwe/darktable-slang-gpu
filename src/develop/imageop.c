@@ -2895,6 +2895,7 @@ void dt_iop_request_focus(dt_iop_module_t *module)
     return;
 
   dev->gui_module = module;
+  dev->history_postpone_invalidate = FALSE;
   dev->focus_hash = TRUE;
 
   dt_free_align(dev->full.pipe->bcache_data);

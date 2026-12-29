@@ -596,6 +596,9 @@ static inline gboolean _full_request(dt_develop_t *dev)
         dev->full.pipe->status == DT_DEV_PIXELPIPE_DIRTY
      || dev->full.pipe->status == DT_DEV_PIXELPIPE_INVALID
      || dev->full.pipe->input_timestamp < dev->preview_pipe->input_timestamp
+     || (dev->full.pipe->status != DT_DEV_PIXELPIPE_RUNNING
+         && (dev->full.pipe->changed != DT_DEV_PIPE_UNCHANGED
+             || dev->full.pipe->input_timestamp < dev->timestamp))
      || _pipe_outdated(dev->full.pipe);
 }
 
@@ -605,6 +608,8 @@ static inline gboolean _preview_request(dt_develop_t *dev)
         dev->preview_pipe->status == DT_DEV_PIXELPIPE_DIRTY
      || dev->preview_pipe->status == DT_DEV_PIXELPIPE_INVALID
      || dev->full.pipe->input_timestamp > dev->preview_pipe->input_timestamp
+     || (dev->preview_pipe->status != DT_DEV_PIXELPIPE_RUNNING
+         && dev->preview_pipe->changed != DT_DEV_PIPE_UNCHANGED)
      || _pipe_outdated(dev->preview_pipe);
 }
 
@@ -4435,6 +4440,7 @@ void enter(dt_view_t *self)
   dev->form_gui->formid = NO_MASKID;
   dev->gui_leaving = FALSE;
   dev->gui_module = NULL;
+  dev->history_postpone_invalidate = FALSE;
 
   // change active image
   dt_view_active_images_reset(FALSE);
@@ -4658,6 +4664,8 @@ void leave(dt_view_t *self)
   else
     dt_conf_set_string("plugins/darkroom/active", "");
   dt_conf_set_bool("plugins/darkroom/crop/expanded", FALSE);
+  dt_iop_request_focus(NULL);
+  darktable.develop->history_postpone_invalidate = FALSE;
 
   dt_develop_t *dev = self->data;
 

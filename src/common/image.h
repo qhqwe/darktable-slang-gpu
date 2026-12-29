@@ -642,6 +642,11 @@ gboolean dt_image_set_history_end(const dt_imgid_t imgid,
 /** get the ratio of cropped raw sensor data */
 float dt_image_get_sensor_ratio(const dt_image_t *img);
 
+/** record/check on-disk file (mtime, size) and invalidate stale caches if overwritten */
+void dt_image_record_file_signature(const dt_imgid_t imgid, const gboolean overwrite);
+gboolean dt_image_check_and_reload_if_changed(const dt_imgid_t imgid);
+gboolean dt_image_check_open_files_changed(void);
+
 /** returns the orientation bits of the image from exif. */
 static inline dt_image_orientation_t dt_image_orientation(const dt_image_t *img)
 {

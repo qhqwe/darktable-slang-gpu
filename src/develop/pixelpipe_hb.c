@@ -4101,6 +4101,7 @@ gboolean dt_dev_pixelpipe_process(dt_dev_pixelpipe_t *pipe,
      && dev
      && dev->full.pipe == pipe)
   {
+    _resolve_output_encoding(pipe, dev);
     const dt_iop_roi_t dummy_roi = { 0, 0, 1, 1, 1.0f };
     content_hash = dt_dev_pixelpipe_cache_hash(&dummy_roi, pipe, pos);
     const dt_hash_t req_hash = dt_dev_pixelpipe_cache_hash(&roi, pipe, pos);

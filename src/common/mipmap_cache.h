@@ -141,6 +141,9 @@ void dt_mipmap_cache_release_with_caller(dt_mipmap_buffer_t *buf, const char *fi
 // remove thumbnails, so they will be regenerated:
 void dt_mipmap_cache_remove(const dt_imgid_t imgid);
 void dt_mipmap_cache_remove_at_size(const dt_imgid_t imgid, const dt_mipmap_size_t mip);
+// remove thumbnails AND evict in-memory full/float mipmaps so overwritten files reload cleanly
+void dt_mipmap_cache_remove_full(const dt_imgid_t imgid);
+gboolean dt_mipmap_cache_has_stale_ondisk_thumb(const dt_imgid_t imgid, const int64_t source_mtime);
 
 // evict thumbnails from cache. They will be written to disc if not existing
 void dt_mipmap_cache_evict(const dt_imgid_t imgid);

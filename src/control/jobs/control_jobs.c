@@ -2142,6 +2142,8 @@ static int32_t _control_export_job_run(dt_job_t *job)
                                              num, total, mstorage->name(mstorage));
     dt_control_job_set_progress(job, total > 1 ? (double)(num - 1) / (double)total : 0.05);
 
+    dt_image_check_and_reload_if_changed(imgid);
+
     // check if image still exists:
     const dt_image_t *image = dt_image_cache_get(imgid, 'r');
     if(image)
