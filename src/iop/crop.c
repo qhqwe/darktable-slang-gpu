@@ -4296,6 +4296,8 @@ static void _split_apply_boxes(dt_iop_module_t *self, const gboolean exit_ui)
     pool[K++] = sqlite3_column_int(stmt, 0);
   sqlite3_finalize(stmt);
 
+  const gboolean ov_existed = (K >= 2 && dt_grouping_is_strip_overview(pool[0]));
+
   DT_DEBUG_SQLITE3_EXEC(db, "DROP TABLE IF EXISTS temp.dt_split_hist_bak", NULL, NULL, NULL);
   DT_DEBUG_SQLITE3_EXEC(db, "DROP TABLE IF EXISTS temp.dt_split_masks_bak", NULL, NULL, NULL);
   DT_DEBUG_SQLITE3_EXEC(db, "DROP TABLE IF EXISTS temp.dt_split_modord_bak", NULL, NULL, NULL);
@@ -4596,61 +4598,69 @@ static void _split_apply_boxes(dt_iop_module_t *self, const gboolean exit_ui)
   /* Configure pool[0] as uncropped whole-strip overview master */
   if(dt_is_valid_imgid(overview_id))
   {
-    if(overview_id != curr_id)
+    if(ov_existed && overview_id != curr_id)
     {
-      dt_database_start_transaction(darktable.db);
-      DT_DEBUG_SQLITE3_PREPARE_V2(db, "DELETE FROM main.history WHERE imgid = ?1", -1, &stmt, NULL);
-      DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, overview_id);
-      sqlite3_step(stmt); sqlite3_finalize(stmt);
-
-      DT_DEBUG_SQLITE3_PREPARE_V2(db, "DELETE FROM main.masks_history WHERE imgid = ?1", -1, &stmt, NULL);
-      DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, overview_id);
-      sqlite3_step(stmt); sqlite3_finalize(stmt);
-
-      DT_DEBUG_SQLITE3_PREPARE_V2(db,
-        "INSERT INTO main.history (imgid, num, module, operation, op_params, enabled, "
-        "blendop_params, blendop_version, multi_priority, multi_name, multi_name_hand_edited) "
-        "SELECT ?1, num, module, operation, op_params, enabled, "
-        "blendop_params, blendop_version, multi_priority, multi_name, multi_name_hand_edited "
-        "FROM temp.dt_split_hist_bak WHERE imgid = ?2", -1, &stmt, NULL);
-      DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, overview_id);
-      DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, curr_id);
-      sqlite3_step(stmt); sqlite3_finalize(stmt);
-
-      DT_DEBUG_SQLITE3_PREPARE_V2(db,
-        "INSERT INTO main.masks_history (imgid, num, formid, form, name, version, points, points_count, source) "
-        "SELECT ?1, num, formid, form, name, version, points, points_count, source "
-        "FROM temp.dt_split_masks_bak WHERE imgid = ?2", -1, &stmt, NULL);
-      DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, overview_id);
-      DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, curr_id);
-      sqlite3_step(stmt); sqlite3_finalize(stmt);
-
-      DT_DEBUG_SQLITE3_PREPARE_V2(db, "DELETE FROM main.module_order WHERE imgid = ?1", -1, &stmt, NULL);
-      DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, overview_id);
-      sqlite3_step(stmt); sqlite3_finalize(stmt);
-
-      DT_DEBUG_SQLITE3_PREPARE_V2(db,
-        "INSERT INTO main.module_order (imgid, version, iop_list) "
-        "SELECT ?1, version, iop_list FROM temp.dt_split_modord_bak WHERE imgid = ?2", -1, &stmt, NULL);
-      DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, overview_id);
-      DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, curr_id);
-      sqlite3_step(stmt); sqlite3_finalize(stmt);
-
-      DT_DEBUG_SQLITE3_PREPARE_V2(db,
-        "UPDATE main.images SET "
-        "history_end = IFNULL((SELECT history_end FROM temp.dt_split_img_bak WHERE id = ?2), history_end), "
-        "flags = IFNULL((SELECT flags | 512 | 1024 FROM temp.dt_split_img_bak WHERE id = ?2), flags | 512 | 1024), "
-        "aspect_ratio = 0.0 "
-        "WHERE id = ?1", -1, &stmt, NULL);
-      DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, overview_id);
-      DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, curr_id);
-      sqlite3_step(stmt); sqlite3_finalize(stmt);
-      dt_database_release_transaction(darktable.db);
+      const dt_iop_crop_params_t uncrop = { 0.0f, 0.0f, 1.0f, 1.0f, 0, 0 };
+      _upsert_image_history_op(overview_id, "crop", 3, &uncrop, (int)sizeof(uncrop), 0);
     }
+    else
+    {
+      if(overview_id != curr_id)
+      {
+        dt_database_start_transaction(darktable.db);
+        DT_DEBUG_SQLITE3_PREPARE_V2(db, "DELETE FROM main.history WHERE imgid = ?1", -1, &stmt, NULL);
+        DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, overview_id);
+        sqlite3_step(stmt); sqlite3_finalize(stmt);
 
-    _upsert_image_history_op(overview_id, "flip", 2, &base_orient, (int)sizeof(base_orient), 1);
-    const dt_iop_crop_params_t uncrop = { 0.0f, 0.0f, 1.0f, 1.0f, 0, 0 };
-    _upsert_image_history_op(overview_id, "crop", 3, &uncrop, (int)sizeof(uncrop), 0);
+        DT_DEBUG_SQLITE3_PREPARE_V2(db, "DELETE FROM main.masks_history WHERE imgid = ?1", -1, &stmt, NULL);
+        DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, overview_id);
+        sqlite3_step(stmt); sqlite3_finalize(stmt);
+
+        DT_DEBUG_SQLITE3_PREPARE_V2(db,
+          "INSERT INTO main.history (imgid, num, module, operation, op_params, enabled, "
+          "blendop_params, blendop_version, multi_priority, multi_name, multi_name_hand_edited) "
+          "SELECT ?1, num, module, operation, op_params, enabled, "
+          "blendop_params, blendop_version, multi_priority, multi_name, multi_name_hand_edited "
+          "FROM temp.dt_split_hist_bak WHERE imgid = ?2", -1, &stmt, NULL);
+        DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, overview_id);
+        DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, curr_id);
+        sqlite3_step(stmt); sqlite3_finalize(stmt);
+
+        DT_DEBUG_SQLITE3_PREPARE_V2(db,
+          "INSERT INTO main.masks_history (imgid, num, formid, form, name, version, points, points_count, source) "
+          "SELECT ?1, num, formid, form, name, version, points, points_count, source "
+          "FROM temp.dt_split_masks_bak WHERE imgid = ?2", -1, &stmt, NULL);
+        DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, overview_id);
+        DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, curr_id);
+        sqlite3_step(stmt); sqlite3_finalize(stmt);
+
+        DT_DEBUG_SQLITE3_PREPARE_V2(db, "DELETE FROM main.module_order WHERE imgid = ?1", -1, &stmt, NULL);
+        DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, overview_id);
+        sqlite3_step(stmt); sqlite3_finalize(stmt);
+
+        DT_DEBUG_SQLITE3_PREPARE_V2(db,
+          "INSERT INTO main.module_order (imgid, version, iop_list) "
+          "SELECT ?1, version, iop_list FROM temp.dt_split_modord_bak WHERE imgid = ?2", -1, &stmt, NULL);
+        DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, overview_id);
+        DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, curr_id);
+        sqlite3_step(stmt); sqlite3_finalize(stmt);
+
+        DT_DEBUG_SQLITE3_PREPARE_V2(db,
+          "UPDATE main.images SET "
+          "history_end = IFNULL((SELECT history_end FROM temp.dt_split_img_bak WHERE id = ?2), history_end), "
+          "flags = IFNULL((SELECT flags | 512 | 1024 FROM temp.dt_split_img_bak WHERE id = ?2), flags | 512 | 1024), "
+          "aspect_ratio = 0.0 "
+          "WHERE id = ?1", -1, &stmt, NULL);
+        DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, overview_id);
+        DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, curr_id);
+        sqlite3_step(stmt); sqlite3_finalize(stmt);
+        dt_database_release_transaction(darktable.db);
+      }
+
+      _upsert_image_history_op(overview_id, "flip", 2, &base_orient, (int)sizeof(base_orient), 1);
+      const dt_iop_crop_params_t uncrop = { 0.0f, 0.0f, 1.0f, 1.0f, 0, 0 };
+      _upsert_image_history_op(overview_id, "crop", 3, &uncrop, (int)sizeof(uncrop), 0);
+    }
 
     DT_DEBUG_SQLITE3_PREPARE_V2
       (db,

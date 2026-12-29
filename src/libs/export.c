@@ -835,7 +835,7 @@ void gui_reset(dt_lib_module_t *self)
   dt_bauhaus_combobox_set(d->style_mode,
                           dt_confgen_get_bool(CONFIG_PREFIX "style_append", DT_DEFAULT));
 
-  gtk_widget_set_visible(GTK_WIDGET(d->style_mode), _is_style_set(d->style_name));
+  gtk_widget_set_visible(GTK_WIDGET(d->style_mode), FALSE);
 
   // export metadata presets
   g_free(d->metadata_export);
@@ -1276,7 +1276,7 @@ static void _intent_changed(GtkWidget *widget, dt_lib_export_t *d)
 
 static void _update_style_label(dt_lib_export_t *d, const char *name)
 {
-  gtk_widget_set_visible(GTK_WIDGET(d->style_mode), _is_style_set(name));
+  gtk_widget_set_visible(GTK_WIDGET(d->style_mode), FALSE);
 
   // We use the string "none" to indicate that we don't apply any style to the export
   char *localized_style = name[0]
@@ -1601,6 +1601,12 @@ void gui_init(dt_lib_module_t *self)
     }
   }
 
+  if(!dt_conf_get_bool(CONFIG_PREFIX "default_scale_v16"))
+  {
+    dt_conf_set_int(CONFIG_PREFIX "dimensions_type", DT_DIMENSIONS_SCALE);
+    dt_conf_set_bool(CONFIG_PREFIX "default_scale_v16", TRUE);
+  }
+
   DT_BAUHAUS_COMBOBOX_NEW_FULL(d->dimensions_type, self, NULL, N_("set size"),
                                _("choose a method for setting the output size"),
                                dt_conf_get_int(CONFIG_PREFIX "dimensions_type"),
@@ -1880,6 +1886,24 @@ void gui_init(dt_lib_module_t *self)
   dt_gui_connect_click_all(d->print_width, _widht_mdlclick_cb, NULL, d);
   dt_gui_connect_click_all(d->print_height, _height_mdlclick_cb, NULL, d);
 
+  // Hide advanced/redundant options to keep the export panel clean and streamlined
+  gtk_widget_set_no_show_all(d->storage, TRUE);
+  gtk_widget_hide(d->storage);
+  gtk_widget_set_no_show_all(d->upscale, TRUE);
+  gtk_widget_hide(d->upscale);
+  gtk_widget_set_no_show_all(d->high_quality, TRUE);
+  gtk_widget_hide(d->high_quality);
+  gtk_widget_set_no_show_all(d->export_masks, TRUE);
+  gtk_widget_hide(d->export_masks);
+  gtk_widget_set_no_show_all(d->profile, TRUE);
+  gtk_widget_hide(d->profile);
+  gtk_widget_set_no_show_all(d->intent, TRUE);
+  gtk_widget_hide(d->intent);
+  gtk_widget_set_no_show_all(GTK_WIDGET(style_box), TRUE);
+  gtk_widget_hide(GTK_WIDGET(style_box));
+  gtk_widget_set_no_show_all(d->style_mode, TRUE);
+  gtk_widget_hide(d->style_mode);
+
   // this takes care of keeping hidden widgets hidden
   gtk_widget_show_all(self->widget);
   gtk_widget_set_no_show_all(self->widget, TRUE);
@@ -1891,11 +1915,10 @@ void gui_init(dt_lib_module_t *self)
 
   _size_update_display(d);
 
-  // Set storage
-  setting = dt_conf_get_string_const(CONFIG_PREFIX "storage_name");
+  // Always default target storage to "file on disk"
   const int storage_index =
-    dt_imageio_get_index_of_storage(dt_imageio_get_storage_by_name(setting));
-  dt_bauhaus_combobox_set(d->storage, storage_index);
+    dt_imageio_get_index_of_storage(dt_imageio_get_storage_by_name("disk"));
+  dt_bauhaus_combobox_set(d->storage, storage_index >= 0 ? storage_index : 0);
 
   dt_bauhaus_combobox_set(d->intent, dt_conf_get_int(CONFIG_PREFIX "iccintent") + 1);
 
@@ -1931,9 +1954,9 @@ void gui_init(dt_lib_module_t *self)
   g_free(d->style_name);
   d->style_name = g_strdup(is_style_set ? setting : "");
 
-  // style mode to overwrite as it was the initial behavior
+  // style mode stays hidden along with style picker
   gtk_widget_set_no_show_all(d->style_mode, TRUE);
-  gtk_widget_set_visible(d->style_mode, is_style_set);
+  gtk_widget_set_visible(d->style_mode, FALSE);
 
   // export metadata presets
   d->metadata_export = dt_lib_export_metadata_get_conf();

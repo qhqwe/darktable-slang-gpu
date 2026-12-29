@@ -27,6 +27,7 @@
 #include "common/grouping.h"
 #include "common/history.h"
 #include "common/history_snapshot.h"
+#include "common/iop_order.h"
 #include "common/image_cache.h"
 #include "common/mipmap_cache.h"
 #include "common/ratings.h"
@@ -1351,13 +1352,199 @@ gboolean dt_image_get_final_size(const dt_imgid_t imgid, int *width, int *height
   return res;
 }
 
+static inline void _map_orient_point(const dt_image_orientation_t old_eff,
+                                     const dt_image_orientation_t new_eff,
+                                     const float x,
+                                     const float y,
+                                     float *out_x,
+                                     float *out_y)
+{
+  const float x1 = (old_eff & ORIENTATION_SWAP_XY) ? y : x;
+  const float y1 = (old_eff & ORIENTATION_SWAP_XY) ? x : y;
+  const float u = (old_eff & ORIENTATION_FLIP_X) ? (1.0f - x1) : x1;
+  const float v = (old_eff & ORIENTATION_FLIP_Y) ? (1.0f - y1) : y1;
+
+  const float x2 = (new_eff & ORIENTATION_FLIP_X) ? (1.0f - u) : u;
+  const float y2 = (new_eff & ORIENTATION_FLIP_Y) ? (1.0f - v) : v;
+  *out_x = (new_eff & ORIENTATION_SWAP_XY) ? y2 : x2;
+  *out_y = (new_eff & ORIENTATION_SWAP_XY) ? x2 : y2;
+}
+
+static void _append_transformed_crop_op(sqlite3 *db,
+                                        const dt_imgid_t imgid,
+                                        const char *op_name,
+                                        const dt_image_orientation_t old_eff,
+                                        const dt_image_orientation_t new_eff,
+                                        int *io_num)
+{
+  sqlite3_stmt *sel = NULL;
+  DT_DEBUG_SQLITE3_PREPARE_V2
+    (db,
+     "SELECT module, op_params, enabled, blendop_params, blendop_version,"
+     "       multi_priority, multi_name, multi_name_hand_edited"
+     " FROM main.history"
+     " WHERE imgid = ?1 AND operation = ?2"
+     " ORDER BY num DESC LIMIT 1",
+     -1, &sel, NULL);
+  DT_DEBUG_SQLITE3_BIND_INT(sel, 1, imgid);
+  DT_DEBUG_SQLITE3_BIND_TEXT(sel, 2, op_name, -1, SQLITE_STATIC);
+
+  if(sqlite3_step(sel) != SQLITE_ROW)
+  {
+    sqlite3_finalize(sel);
+    return;
+  }
+
+  const int module_ver = sqlite3_column_int(sel, 0);
+  const void *op_blob = sqlite3_column_blob(sel, 1);
+  const int op_bytes = sqlite3_column_bytes(sel, 1);
+  const int enabled = sqlite3_column_int(sel, 2);
+  const void *blend_blob = sqlite3_column_blob(sel, 3);
+  const int blend_bytes = sqlite3_column_bytes(sel, 3);
+  const int blend_ver = sqlite3_column_int(sel, 4);
+  const int multi_prio = sqlite3_column_int(sel, 5);
+  const char *mname_raw = (const char *)sqlite3_column_text(sel, 6);
+  const int mname_edited = sqlite3_column_int(sel, 7);
+
+  if(!enabled || !op_blob || op_bytes <= 0)
+  {
+    sqlite3_finalize(sel);
+    return;
+  }
+
+  void *buf = malloc((size_t)op_bytes);
+  void *blend_copy = NULL;
+  char *mname = g_strdup(mname_raw ? mname_raw : "");
+  if(buf) memcpy(buf, op_blob, (size_t)op_bytes);
+  if(blend_blob && blend_bytes > 0)
+  {
+    blend_copy = malloc((size_t)blend_bytes);
+    if(blend_copy) memcpy(blend_copy, blend_blob, (size_t)blend_bytes);
+  }
+  sqlite3_finalize(sel);
+
+  if(!buf)
+  {
+    free(blend_copy);
+    g_free(mname);
+    return;
+  }
+
+  const dt_iop_module_so_t *so = dt_iop_get_module_so(op_name);
+  const dt_introspection_t *intro =
+    (so && so->have_introspection && so->get_introspection) ? so->get_introspection() : NULL;
+
+  float *cx_p = NULL, *cy_p = NULL, *cw_p = NULL, *ch_p = NULL;
+  if(intro && so->get_p && module_ver == intro->params_version && op_bytes == (int)intro->size)
+  {
+    cx_p = (float *)so->get_p(buf, "cx");
+    cy_p = (float *)so->get_p(buf, "cy");
+    cw_p = (float *)so->get_p(buf, "cw");
+    ch_p = (float *)so->get_p(buf, "ch");
+  }
+  else if(g_strcmp0(op_name, "crop") == 0 && op_bytes >= (int)(4 * sizeof(float)))
+  {
+    float *fp = (float *)buf;
+    cx_p = &fp[0];
+    cy_p = &fp[1];
+    cw_p = &fp[2];
+    ch_p = &fp[3];
+  }
+
+  if(cx_p && cy_p && cw_p && ch_p
+     && (*cx_p > 0.0f || *cy_p > 0.0f || *cw_p < 1.0f || *ch_p < 1.0f))
+  {
+    float ax = 0.0f, ay = 0.0f, bx = 1.0f, by = 1.0f;
+    _map_orient_point(old_eff, new_eff, *cx_p, *cy_p, &ax, &ay);
+    _map_orient_point(old_eff, new_eff, *cw_p, *ch_p, &bx, &by);
+
+    *cx_p = CLAMP(fminf(ax, bx), 0.0f, 1.0f);
+    *cy_p = CLAMP(fminf(ay, by), 0.0f, 1.0f);
+    *cw_p = CLAMP(fmaxf(ax, bx), 0.0f, 1.0f);
+    *ch_p = CLAMP(fmaxf(ay, by), 0.0f, 1.0f);
+
+    sqlite3_stmt *ins = NULL;
+    DT_DEBUG_SQLITE3_PREPARE_V2
+      (db,
+       "INSERT INTO main.history"
+       "  (imgid, num, module, operation, op_params, enabled,"
+       "   blendop_params, blendop_version, multi_priority, multi_name, multi_name_hand_edited)"
+       " VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+       -1, &ins, NULL);
+    DT_DEBUG_SQLITE3_BIND_INT(ins, 1, imgid);
+    DT_DEBUG_SQLITE3_BIND_INT(ins, 2, (*io_num)++);
+    DT_DEBUG_SQLITE3_BIND_INT(ins, 3, module_ver);
+    DT_DEBUG_SQLITE3_BIND_TEXT(ins, 4, op_name, -1, SQLITE_STATIC);
+    DT_DEBUG_SQLITE3_BIND_BLOB(ins, 5, buf, op_bytes, SQLITE_TRANSIENT);
+    DT_DEBUG_SQLITE3_BIND_INT(ins, 6, enabled);
+    if(blend_copy)
+    {
+      DT_DEBUG_SQLITE3_BIND_BLOB(ins, 7, blend_copy, blend_bytes, SQLITE_TRANSIENT);
+    }
+    else
+      sqlite3_bind_null(ins, 7);
+    DT_DEBUG_SQLITE3_BIND_INT(ins, 8, blend_ver);
+    DT_DEBUG_SQLITE3_BIND_INT(ins, 9, multi_prio);
+    DT_DEBUG_SQLITE3_BIND_TEXT(ins, 10, mname, -1, SQLITE_TRANSIENT);
+    DT_DEBUG_SQLITE3_BIND_INT(ins, 11, mname_edited);
+    sqlite3_step(ins);
+    sqlite3_finalize(ins);
+  }
+
+  free(buf);
+  free(blend_copy);
+  g_free(mname);
+}
+
 void dt_image_set_flip(const dt_imgid_t imgid,
                        const dt_image_orientation_t orientation)
 {
-  sqlite3_stmt *stmt;
+  const dt_image_orientation_t old_eff = dt_image_get_orientation(imgid);
+  dt_image_orientation_t base_orient = ORIENTATION_NONE;
+  const dt_image_t *cimg = dt_image_cache_get(imgid, 'r');
+  if(cimg)
+    base_orient = dt_image_orientation(cimg);
+  dt_image_cache_read_release(cimg);
+  const dt_image_orientation_t new_eff =
+    (orientation == ORIENTATION_NULL) ? base_orient : orientation;
+
+  GList *iop_list = dt_ioppr_get_iop_order_list(imgid, FALSE);
+  const int ord_flip = iop_list ? dt_ioppr_get_iop_order(iop_list, "flip", 0) : 16;
+  const int ord_crop = iop_list ? dt_ioppr_get_iop_order(iop_list, "crop", 0) : 24;
+  const int ord_clip = iop_list ? dt_ioppr_get_iop_order(iop_list, "clipping", 0) : 17;
+  if(iop_list) dt_ioppr_iop_order_list_free(iop_list);
+  const gboolean flip_before_crop = (ord_flip <= 0 || ord_crop <= 0 || ord_flip < ord_crop);
+  const gboolean flip_before_clip = (ord_flip <= 0 || ord_clip <= 0 || ord_flip < ord_clip);
+
+  sqlite3 *db = dt_database_get(darktable.db);
+  sqlite3_stmt *stmt = NULL;
+
+  dt_database_start_transaction(darktable.db);
+
+  // Purge undone tail items above history_end before appending
+  DT_DEBUG_SQLITE3_PREPARE_V2
+    (db,
+     "DELETE FROM main.history"
+     " WHERE imgid = ?1"
+     "   AND num >= IFNULL((SELECT history_end FROM main.images WHERE id = ?1), 0)",
+     -1, &stmt, NULL);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
+  sqlite3_step(stmt);
+  sqlite3_finalize(stmt);
+
+  DT_DEBUG_SQLITE3_PREPARE_V2
+    (db,
+     "DELETE FROM main.masks_history"
+     " WHERE imgid = ?1"
+     "   AND num >= IFNULL((SELECT history_end FROM main.images WHERE id = ?1), 0)",
+     -1, &stmt, NULL);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
+  sqlite3_step(stmt);
+  sqlite3_finalize(stmt);
+
   // push new orientation to sql via additional history entry:
   // clang-format off
-  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+  DT_DEBUG_SQLITE3_PREPARE_V2(db,
                               "SELECT IFNULL(MAX(num)+1, 0) FROM main.history"
                               " WHERE imgid = ?1", -1, &stmt, NULL);
   // clang-format on
@@ -1376,7 +1563,7 @@ void dt_image_set_flip(const dt_imgid_t imgid,
 
   // clang-format off
   DT_DEBUG_SQLITE3_PREPARE_V2
-    (dt_database_get(darktable.db),
+    (db,
      "INSERT INTO main.history"
      "  (imgid, num, module, operation, op_params, enabled, "
      "   blendop_params, blendop_version, multi_priority, multi_name)"
@@ -1384,7 +1571,7 @@ void dt_image_set_flip(const dt_imgid_t imgid,
      -1, &stmt, NULL);
   // clang-format on
   DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
-  DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, num);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, num++);
   DT_DEBUG_SQLITE3_BIND_INT(stmt, 3, flip_i->params_version);
   DT_DEBUG_SQLITE3_BIND_BLOB(stmt, 4, params, flip_i->size, SQLITE_TRANSIENT);
   sqlite3_step(stmt);
@@ -1392,19 +1579,28 @@ void dt_image_set_flip(const dt_imgid_t imgid,
 
   free(params);
 
+  if(old_eff != new_eff)
+  {
+    if(flip_before_crop)
+      _append_transformed_crop_op(db, imgid, "crop", old_eff, new_eff, &num);
+    if(flip_before_clip)
+      _append_transformed_crop_op(db, imgid, "clipping", old_eff, new_eff, &num);
+  }
+
   // clang-format off
   DT_DEBUG_SQLITE3_PREPARE_V2
-    (dt_database_get(darktable.db),
+    (db,
      "UPDATE main.images"
-     " SET history_end = (SELECT MAX(num) + 1"
-     "                    FROM main.history "
-     "                    WHERE imgid = ?1)"
+     " SET history_end = ?2"
      " WHERE id = ?1",
      -1, &stmt, NULL);
   // clang-format on
   DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, num);
   sqlite3_step(stmt);
   sqlite3_finalize(stmt);
+
+  dt_database_release_transaction(darktable.db);
 
   dt_image_cache_set_change_timestamp(imgid);
 
@@ -1429,10 +1625,12 @@ dt_image_orientation_t dt_image_get_orientation(const dt_imgid_t imgid)
     // clang-format off
     DT_DEBUG_SQLITE3_PREPARE_V2(
       dt_database_get(darktable.db),
-      "SELECT op_params, enabled"
-      " FROM main.history"
-      " WHERE imgid=?1 AND operation='flip'"
-      " ORDER BY num DESC LIMIT 1", -1,
+      "SELECT h.op_params, h.enabled"
+      " FROM main.history AS h"
+      " JOIN main.images AS i ON i.id = h.imgid"
+      " WHERE h.imgid = ?1 AND h.operation = 'flip'"
+      "   AND h.num < IFNULL(i.history_end, 0)"
+      " ORDER BY h.num DESC LIMIT 1", -1,
       &stmt, NULL);
     // clang-format on
     DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);

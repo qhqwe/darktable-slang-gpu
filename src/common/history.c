@@ -22,8 +22,10 @@
 #include "common/darktable.h"
 #include "common/debug.h"
 #include "common/exif.h"
+#include "common/grouping.h"
 #include "common/history_snapshot.h"
 #include "common/image_cache.h"
+#include "common/metadata.h"
 #include "common/mipmap_cache.h"
 #include "common/overlay.h"
 #include "common/tags.h"
@@ -35,6 +37,17 @@
 #include "develop/masks.h"
 #include "gui/hist_dialog.h"
 #include "imageio/imageio_common.h"
+#include <glib/gstdio.h>
+
+void dt_history_sel_part_free(gpointer data)
+{
+  dt_history_sel_part_t *part = (dt_history_sel_part_t *)data;
+  if(!part) return;
+  g_free(part->spans);
+  g_strfreev(part->selected_keys);
+  g_strfreev(part->reset_keys);
+  g_free(part);
+}
 
 void dt_history_item_free(gpointer data)
 {
@@ -1060,6 +1073,7 @@ static gboolean _skip_copy(const int flags,
 static gboolean _history_copy_and_paste_on_image_merge(const dt_imgid_t imgid,
                                                        const dt_imgid_t dest_imgid,
                                                        GList *ops,
+                                                       const GList *selparts,
                                                        const gboolean copy_iop_order,
                                                        const gboolean copy_full,
                                                        dt_develop_t *dev_locked,
@@ -1108,8 +1122,59 @@ static gboolean _history_copy_and_paste_on_image_merge(const dt_imgid_t imgid,
 
   GList *mod_list = NULL;
   GList *autoinit_list = NULL;
+  GList *selpart_list = NULL;
+  gboolean has_selparts = FALSE;
 
-  if(ops)
+  for(const GList *sp = selparts; sp; sp = g_list_next(sp))
+  {
+    const dt_history_sel_part_t *part = (const dt_history_sel_part_t *)sp->data;
+    if(part && part->special == DT_HIST_SPECIAL_NONE)
+    {
+      has_selparts = TRUE;
+      break;
+    }
+  }
+
+  if(has_selparts)
+  {
+    for(const GList *sp = selparts; sp; sp = g_list_next(sp))
+    {
+      const dt_history_sel_part_t *part = (const dt_history_sel_part_t *)sp->data;
+      if(!part || part->special != DT_HIST_SPECIAL_NONE)
+        continue;
+
+      const dt_dev_history_item_t *hist = NULL;
+      if(part->num >= 0)
+      {
+        const dt_dev_history_item_t *cand = g_list_nth_data(dev_src->history, part->num);
+        if(cand && cand->module && g_strcmp0(cand->module->op, part->op) == 0)
+          hist = cand;
+      }
+      if(!hist)
+      {
+        const int end = MIN(dev_src->history_end, (int)g_list_length(dev_src->history));
+        for(int idx = end - 1; idx >= 0; idx--)
+        {
+          const dt_dev_history_item_t *cand = g_list_nth_data(dev_src->history, idx);
+          if(cand && cand->module
+             && g_strcmp0(cand->module->op, part->op) == 0
+             && cand->module->multi_priority == part->multi_priority)
+          {
+            hist = cand;
+            break;
+          }
+        }
+      }
+
+      if(hist && hist->module && !dt_iop_is_hidden(hist->module))
+      {
+        mod_list = g_list_append(mod_list, hist->module);
+        autoinit_list = g_list_append(autoinit_list, (gpointer)hist);
+        selpart_list = g_list_append(selpart_list, (gpointer)part);
+      }
+    }
+  }
+  else if(ops)
   {
     dt_print(DT_DEBUG_IOPORDER,
              "[history_copy_and_paste_on_image_merge] selected modules");
@@ -1191,20 +1256,104 @@ static gboolean _history_copy_and_paste_on_image_merge(const dt_imgid_t imgid,
     }
   }
 
-  // list were built in reverse order, so un-reverse it
-  mod_list = g_list_reverse(mod_list);
-  autoinit_list = g_list_reverse(autoinit_list);
+  // list were built in reverse order when using ops/full-copy, so un-reverse them
+  if(!has_selparts)
+  {
+    mod_list = g_list_reverse(mod_list);
+    autoinit_list = g_list_reverse(autoinit_list);
+  }
 
   // update iop-order list to have entries for the new modules
   if(!copy_iop_order)
     dt_ioppr_update_for_modules(dev_dest, mod_list, FALSE);
 
   GList *ai = autoinit_list;
+  GList *spl = selpart_list;
   gboolean touched_geom[GEOM_SLOT_COUNT] = { FALSE, FALSE, FALSE, FALSE };
 
   for(GList *l = mod_list; l; l = g_list_next(l))
   {
     dt_iop_module_t *mod = l->data;
+
+    if(has_selparts)
+    {
+      const dt_dev_history_item_t *hist = (const dt_dev_history_item_t *)ai->data;
+      const dt_history_sel_part_t *part = (const dt_history_sel_part_t *)spl->data;
+      const int slot = _geom_slot_index(mod->op);
+      if(slot >= 0) touched_geom[slot] = TRUE;
+
+      dt_iop_module_t *dest_mod = dt_history_merge_target(dev_dest, mod, modules_used, FALSE);
+      if(!dest_mod)
+        dest_mod = dt_iop_get_module_by_op_priority(dev_dest->iop, mod->op, -1);
+
+      const size_t psize = (size_t)mod->params_size;
+      uint8_t *default_buf = psize > 0 ? g_malloc0(psize) : NULL;
+      uint8_t *merged_buf  = psize > 0 ? g_malloc0(psize) : NULL;
+
+      if(psize > 0)
+      {
+        if(_is_geometry_reset_on_copy(mod->op))
+          _reset_geometry_params_to_default(mod, default_buf, NULL);
+        else if(mod->default_params)
+          memcpy(default_buf, mod->default_params, psize);
+
+        if(dest_mod && dest_mod->params && (size_t)dest_mod->params_size == psize)
+          memcpy(merged_buf, dest_mod->params, psize);
+        else
+          memcpy(merged_buf, default_buf, psize);
+
+        if(part->full_params && part->n_spans == 0)
+        {
+          memcpy(merged_buf, part->full_autoinit ? default_buf : hist->params, psize);
+          mod->enabled = part->full_autoinit ? TRUE : hist->enabled;
+        }
+        else
+        {
+          gboolean any_copy_span = FALSE;
+          for(guint s = 0; s < part->n_spans; s++)
+          {
+            const dt_history_byte_span_t sp = part->spans[s];
+            if((size_t)sp.offset >= psize || sp.size == 0) continue;
+            const size_t copy_len = MIN((size_t)sp.size, psize - (size_t)sp.offset);
+            const uint8_t *src_ptr = (const uint8_t *)(sp.autoinit ? default_buf : hist->params);
+            memcpy(merged_buf + sp.offset, src_ptr + sp.offset, copy_len);
+            if(!sp.autoinit) any_copy_span = TRUE;
+          }
+          if(any_copy_span)
+            mod->enabled = hist->enabled || (dest_mod && dest_mod->enabled) || !part->full_params;
+          else
+            mod->enabled = dest_mod ? dest_mod->enabled : TRUE;
+        }
+        memcpy(mod->params, merged_buf, psize);
+      }
+      g_free(default_buf);
+      g_free(merged_buf);
+
+      if(part->include_mask)
+      {
+        if(mod->blend_params && hist->blend_params)
+          memcpy(mod->blend_params, hist->blend_params, sizeof(dt_develop_blend_params_t));
+        dt_history_merge_module_into_history
+          (dev_dest, dev_src, mod, &modules_used, FALSE, FALSE);
+      }
+      else
+      {
+        if(mod->blend_params)
+        {
+          if(dest_mod && dest_mod->blend_params)
+            memcpy(mod->blend_params, dest_mod->blend_params, sizeof(dt_develop_blend_params_t));
+          else if(mod->default_blendop_params)
+            memcpy(mod->blend_params, mod->default_blendop_params, sizeof(dt_develop_blend_params_t));
+        }
+        dt_history_merge_module_into_history
+          (dev_dest, NULL, mod, &modules_used, FALSE, FALSE);
+      }
+
+      ai = g_list_next(ai);
+      spl = g_list_next(spl);
+      continue;
+    }
+
     const gboolean autoinit = GPOINTER_TO_INT(ai->data);
 
     /* Preserve destination image's custom framing/rotation/perspective (e.g. film-strip split frames)
@@ -1267,6 +1416,7 @@ static gboolean _history_copy_and_paste_on_image_merge(const dt_imgid_t imgid,
   g_list_free(mod_list);
   g_list_free(modules_used);
   g_list_free(autoinit_list);
+  g_list_free(selpart_list);
 
   return FALSE;
 }
@@ -1274,6 +1424,7 @@ static gboolean _history_copy_and_paste_on_image_merge(const dt_imgid_t imgid,
 static gboolean _history_copy_and_paste_on_image_overwrite(const dt_imgid_t imgid,
                                                            const dt_imgid_t dest_imgid,
                                                            GList *ops,
+                                                           const GList *selparts,
                                                            const gboolean copy_iop_order,
                                                            const gboolean copy_full)
 {
@@ -1311,7 +1462,7 @@ static gboolean _history_copy_and_paste_on_image_overwrite(const dt_imgid_t imgi
   sqlite3_finalize(stmt);
 
   // the user wants an exact duplicate of the history, so just copy the db
-  if(!ops)
+  if(!ops && !selparts)
   {
     // let's build the list of IOP to not copy
     gchar *skip_modules = NULL;
@@ -1508,7 +1659,7 @@ static gboolean _history_copy_and_paste_on_image_overwrite(const dt_imgid_t imgi
   {
     // since the history and masks where deleted we can do a merge
     const gboolean ret = _history_copy_and_paste_on_image_merge
-      (imgid, dest_imgid, ops, copy_iop_order, copy_full, dev_locked, &geom_snap);
+      (imgid, dest_imgid, ops, selparts, copy_iop_order, copy_full, dev_locked, &geom_snap);
     _free_geom_snapshot(&geom_snap);
     if(dev_locked)
     {
@@ -1519,13 +1670,476 @@ static gboolean _history_copy_and_paste_on_image_overwrite(const dt_imgid_t imgi
   }
 }
 
-gboolean dt_history_copy_and_paste_on_image(const dt_imgid_t imgid,
-                                            const dt_imgid_t dest_imgid,
-                                            const gboolean merge,
-                                            GList *ops,
-                                            const gboolean copy_iop_order,
-                                            const gboolean copy_full,
-                                            const gboolean sync)
+typedef struct _hist_split_box_t
+{
+  float x, y, w, h;
+  int rot_steps;
+} _hist_split_box_t;
+
+static dt_image_orientation_t _hist_rotate_orient_cw(dt_image_orientation_t orient, const int steps_cw)
+{
+  for(int s = 0; s < (steps_cw & 3); s++)
+  {
+    if(orient & ORIENTATION_SWAP_XY) orient ^= ORIENTATION_FLIP_X;
+    else                             orient ^= ORIENTATION_FLIP_Y;
+    orient ^= ORIENTATION_SWAP_XY;
+  }
+  return orient;
+}
+
+static int _hist_orient_steps_cw(const dt_image_orientation_t base_orient,
+                                 const dt_image_orientation_t target_orient)
+{
+  for(int s = 0; s < 4; s++)
+    if(_hist_rotate_orient_cw(base_orient, s) == target_orient)
+      return s;
+  return 0;
+}
+
+static int _cmp_hist_box_horiz(const void *a, const void *b)
+{
+  const _hist_split_box_t *ba = (const _hist_split_box_t *)a;
+  const _hist_split_box_t *bb = (const _hist_split_box_t *)b;
+  const float ca = ba->x + 0.5f * ba->w, cb = bb->x + 0.5f * bb->w;
+  return (ca < cb) ? -1 : (ca > cb ? 1 : 0);
+}
+
+static int _cmp_hist_box_vert(const void *a, const void *b)
+{
+  const _hist_split_box_t *ba = (const _hist_split_box_t *)a;
+  const _hist_split_box_t *bb = (const _hist_split_box_t *)b;
+  const float ca = ba->y + 0.5f * ba->h, cb = bb->y + 0.5f * bb->h;
+  return (ca < cb) ? -1 : (ca > cb ? 1 : 0);
+}
+
+static int _read_film_strip_split_boxes(const dt_imgid_t src_imgid,
+                                        _hist_split_box_t *out_boxes,
+                                        const int max_boxes)
+{
+  if(!dt_is_valid_imgid(src_imgid) || max_boxes <= 0)
+    return 0;
+
+  sqlite3 *db = dt_database_get(darktable.db);
+  sqlite3_stmt *stmt = NULL;
+  dt_imgid_t film_id = -1;
+  char fname[PATH_MAX] = { 0 };
+
+  DT_DEBUG_SQLITE3_PREPARE_V2
+    (db, "SELECT film_id, filename FROM main.images WHERE id = ?1", -1, &stmt, NULL);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, src_imgid);
+  if(sqlite3_step(stmt) == SQLITE_ROW)
+  {
+    film_id = sqlite3_column_int(stmt, 0);
+    const char *fn = (const char *)sqlite3_column_text(stmt, 1);
+    if(fn) g_strlcpy(fname, fn, sizeof(fname));
+  }
+  sqlite3_finalize(stmt);
+
+  if(film_id < 0 || !fname[0])
+    return 0;
+
+  dt_imgid_t pool[64];
+  int total_same_file = 0;
+  DT_DEBUG_SQLITE3_PREPARE_V2
+    (db,
+     "SELECT id FROM main.images WHERE film_id = ?1 AND filename = ?2 ORDER BY version ASC, id ASC",
+     -1, &stmt, NULL);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, film_id);
+  DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 2, fname, -1, SQLITE_TRANSIENT);
+  while(sqlite3_step(stmt) == SQLITE_ROW && total_same_file < 64)
+    pool[total_same_file++] = sqlite3_column_int(stmt, 0);
+  sqlite3_finalize(stmt);
+
+  if(total_same_file < 2)
+    return 0;
+
+  const dt_imgid_t ov_id = pool[0];
+  const dt_image_t *ov_img = dt_image_cache_get(ov_id, 'r');
+  dt_image_orientation_t base_orient = ov_img ? dt_image_orientation(ov_img) : ORIENTATION_NONE;
+  int raw_w = ov_img ? ov_img->width : 1000;
+  int raw_h = ov_img ? ov_img->height : 300;
+  dt_image_cache_read_release(ov_img);
+
+  DT_DEBUG_SQLITE3_PREPARE_V2
+    (db,
+     "SELECT h.op_params FROM main.history h JOIN main.images i ON i.id = h.imgid "
+     "WHERE h.imgid = ?1 AND h.num < IFNULL(i.history_end, 0) AND h.enabled = 1 AND h.operation = 'flip' "
+     "ORDER BY h.num DESC LIMIT 1",
+     -1, &stmt, NULL);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, ov_id);
+  if(sqlite3_step(stmt) == SQLITE_ROW)
+  {
+    const void *blob = sqlite3_column_blob(stmt, 0);
+    const int bytes = sqlite3_column_bytes(stmt, 0);
+    if(blob && bytes >= (int)sizeof(dt_image_orientation_t))
+    {
+      const dt_image_orientation_t fo = *(const dt_image_orientation_t *)blob;
+      if(fo != ORIENTATION_NULL) base_orient = fo;
+    }
+  }
+  sqlite3_finalize(stmt);
+
+  int cnt = 0;
+  for(int p = 0; p < total_same_file && cnt < max_boxes; p++)
+  {
+    const dt_imgid_t id = pool[p];
+    float cp[4] = { 0.0f, 0.0f, 1.0f, 1.0f };
+    gboolean has_crop = FALSE;
+    dt_image_orientation_t fo = base_orient;
+
+    sqlite3_stmt *hs = NULL;
+    DT_DEBUG_SQLITE3_PREPARE_V2
+      (db,
+       "SELECT h.operation, h.op_params, h.enabled FROM main.history h "
+       "JOIN main.images i ON i.id = h.imgid "
+       "WHERE h.imgid = ?1 AND h.num < IFNULL(i.history_end, 0) ORDER BY h.num ASC",
+       -1, &hs, NULL);
+    DT_DEBUG_SQLITE3_BIND_INT(hs, 1, id);
+    while(sqlite3_step(hs) == SQLITE_ROW)
+    {
+      const char *op = (const char *)sqlite3_column_text(hs, 0);
+      const void *blob = sqlite3_column_blob(hs, 1);
+      const int bytes = sqlite3_column_bytes(hs, 1);
+      const int en = sqlite3_column_int(hs, 2);
+      if(en && g_strcmp0(op, "crop") == 0 && blob && bytes >= (int)(4 * sizeof(float)))
+      {
+        memcpy(cp, blob, sizeof(cp));
+        has_crop = (cp[0] > 0.001f || cp[1] > 0.001f || cp[2] < 0.999f || cp[3] < 0.999f);
+      }
+      else if(en && g_strcmp0(op, "flip") == 0 && blob && bytes >= (int)sizeof(dt_image_orientation_t))
+      {
+        const dt_image_orientation_t o = *(const dt_image_orientation_t *)blob;
+        if(o != ORIENTATION_NULL) fo = o;
+      }
+    }
+    sqlite3_finalize(hs);
+
+    if(has_crop)
+    {
+      const int steps = _hist_orient_steps_cw(base_orient, fo);
+      float x0 = cp[0], y0 = cp[1], x1 = cp[2], y1 = cp[3];
+      for(int s = 0; s < ((4 - steps) & 3); s++)
+      {
+        const float nx0 = 1.0f - y1, ny0 = x0, nx1 = 1.0f - y0, ny1 = x1;
+        x0 = nx0; y0 = ny0; x1 = nx1; y1 = ny1;
+      }
+      out_boxes[cnt].x = CLAMP(x0, 0.0f, 0.99f);
+      out_boxes[cnt].y = CLAMP(y0, 0.0f, 0.99f);
+      out_boxes[cnt].w = CLAMP(x1 - x0, 0.01f, 1.0f - out_boxes[cnt].x);
+      out_boxes[cnt].h = CLAMP(y1 - y0, 0.01f, 1.0f - out_boxes[cnt].y);
+      out_boxes[cnt].rot_steps = steps;
+      cnt++;
+    }
+  }
+
+  if(cnt > 1)
+  {
+    const float wd = (base_orient & ORIENTATION_SWAP_XY) ? (float)raw_h : (float)raw_w;
+    const float ht = (base_orient & ORIENTATION_SWAP_XY) ? (float)raw_w : (float)raw_h;
+    qsort(out_boxes, (size_t)cnt, sizeof(_hist_split_box_t),
+          (wd >= ht) ? _cmp_hist_box_horiz : _cmp_hist_box_vert);
+  }
+  return cnt;
+}
+
+int dt_history_count_film_strip_frames(const dt_imgid_t imgid)
+{
+  _hist_split_box_t boxes[64];
+  return _read_film_strip_split_boxes(imgid, boxes, 64);
+}
+
+static void _hist_upsert_op(const dt_imgid_t imgid,
+                            const char *op,
+                            const int modversion,
+                            const void *params,
+                            const int params_size,
+                            const int enabled)
+{
+  sqlite3 *db = dt_database_get(darktable.db);
+  sqlite3_stmt *stmt = NULL;
+  int existing_num = -1;
+
+  DT_DEBUG_SQLITE3_PREPARE_V2
+    (db,
+     "DELETE FROM main.history WHERE imgid = ?1 "
+     "AND num >= (SELECT IFNULL(history_end, 0) FROM main.images WHERE id = ?1)",
+     -1, &stmt, NULL);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
+  sqlite3_step(stmt);
+  sqlite3_finalize(stmt);
+
+  DT_DEBUG_SQLITE3_PREPARE_V2
+    (db,
+     "SELECT num FROM main.history WHERE imgid = ?1 AND operation = ?2 "
+     "AND num < (SELECT IFNULL(history_end, 0) FROM main.images WHERE id = ?1) "
+     "ORDER BY num DESC LIMIT 1",
+     -1, &stmt, NULL);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
+  DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 2, op, -1, SQLITE_TRANSIENT);
+  if(sqlite3_step(stmt) == SQLITE_ROW)
+    existing_num = sqlite3_column_int(stmt, 0);
+  sqlite3_finalize(stmt);
+
+  if(existing_num >= 0)
+  {
+    DT_DEBUG_SQLITE3_PREPARE_V2
+      (db, "UPDATE main.history SET module = ?1, op_params = ?2, enabled = ?3 WHERE imgid = ?4 AND num = ?5",
+       -1, &stmt, NULL);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, modversion);
+    DT_DEBUG_SQLITE3_BIND_BLOB(stmt, 2, params, params_size, SQLITE_TRANSIENT);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 3, enabled);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 4, imgid);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 5, existing_num);
+    sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+  }
+  else
+  {
+    int max_num = -1;
+    DT_DEBUG_SQLITE3_PREPARE_V2
+      (db, "SELECT IFNULL(MAX(num), -1) FROM main.history WHERE imgid = ?1", -1, &stmt, NULL);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
+    if(sqlite3_step(stmt) == SQLITE_ROW)
+      max_num = sqlite3_column_int(stmt, 0);
+    sqlite3_finalize(stmt);
+
+    const int new_num = max_num + 1;
+    DT_DEBUG_SQLITE3_PREPARE_V2
+      (db,
+       "INSERT INTO main.history (imgid, num, module, operation, op_params, enabled, "
+       "blendop_params, blendop_version, multi_priority, multi_name, multi_name_hand_edited) "
+       "VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, 13, 0, '0', 0)",
+       -1, &stmt, NULL);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, new_num);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 3, modversion);
+    DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 4, op, -1, SQLITE_TRANSIENT);
+    DT_DEBUG_SQLITE3_BIND_BLOB(stmt, 5, params, params_size, SQLITE_TRANSIENT);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 6, enabled);
+    sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+
+    DT_DEBUG_SQLITE3_PREPARE_V2
+      (db, "UPDATE main.images SET history_end = MAX(IFNULL(history_end, 0), ?1) WHERE id = ?2",
+       -1, &stmt, NULL);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, new_num + 1);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, imgid);
+    sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+  }
+}
+
+static gboolean _hist_split_ui_refresh_idle(gpointer user_data)
+{
+  const dt_imgid_t overview_id = GPOINTER_TO_INT(user_data);
+  if(dt_is_valid_imgid(overview_id))
+    dt_grouping_set_group_expanded(overview_id, TRUE);
+  if(darktable.collection)
+    dt_collection_update_query(darktable.collection, DT_COLLECTION_CHANGE_RELOAD,
+                               DT_COLLECTION_PROP_UNDEF, NULL);
+  dt_control_queue_redraw_center();
+  return G_SOURCE_REMOVE;
+}
+
+static void _apply_copied_film_strip_split(const dt_imgid_t src_imgid,
+                                           const dt_imgid_t dest_imgid)
+{
+  sqlite3 *db = dt_database_get(darktable.db);
+  sqlite3_stmt *stmt = NULL;
+
+  gboolean same_source_file = FALSE;
+  DT_DEBUG_SQLITE3_PREPARE_V2
+    (db,
+     "SELECT 1 FROM main.images AS s JOIN main.images AS d ON s.film_id = d.film_id AND s.filename = d.filename "
+     "WHERE s.id = ?1 AND d.id = ?2 LIMIT 1",
+     -1, &stmt, NULL);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, src_imgid);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, dest_imgid);
+  same_source_file = (sqlite3_step(stmt) == SQLITE_ROW);
+  sqlite3_finalize(stmt);
+  if(same_source_file) return;
+
+  _hist_split_box_t boxes[64];
+  const int N = _read_film_strip_split_boxes(src_imgid, boxes, 64);
+  if(N < 1) return;
+
+  dt_imgid_t dest_film_id = -1;
+  char dest_fname[PATH_MAX] = { 0 };
+  DT_DEBUG_SQLITE3_PREPARE_V2
+    (db, "SELECT film_id, filename FROM main.images WHERE id = ?1", -1, &stmt, NULL);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, dest_imgid);
+  if(sqlite3_step(stmt) == SQLITE_ROW)
+  {
+    dest_film_id = sqlite3_column_int(stmt, 0);
+    const char *fn = (const char *)sqlite3_column_text(stmt, 1);
+    if(fn) g_strlcpy(dest_fname, fn, sizeof(dest_fname));
+  }
+  sqlite3_finalize(stmt);
+  if(dest_film_id < 0 || !dest_fname[0]) return;
+
+  dt_imgid_t pool[64];
+  int K = 0;
+  DT_DEBUG_SQLITE3_PREPARE_V2
+    (db, "SELECT id FROM main.images WHERE film_id = ?1 AND filename = ?2 ORDER BY version ASC, id ASC",
+     -1, &stmt, NULL);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, dest_film_id);
+  DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 2, dest_fname, -1, SQLITE_TRANSIENT);
+  while(sqlite3_step(stmt) == SQLITE_ROW && K < 64)
+    pool[K++] = sqlite3_column_int(stmt, 0);
+  sqlite3_finalize(stmt);
+  if(K == 0) return;
+
+  const dt_imgid_t overview_id = pool[0];
+  if(dest_imgid != overview_id)
+    dt_history_copy_and_paste_on_image(dest_imgid, overview_id, FALSE, NULL, TRUE, TRUE, FALSE);
+
+  const dt_image_t *ov_img = dt_image_cache_get(overview_id, 'r');
+  dt_image_orientation_t dest_base_orient = ov_img ? dt_image_orientation(ov_img) : ORIENTATION_NONE;
+  dt_image_cache_read_release(ov_img);
+
+  DT_DEBUG_SQLITE3_PREPARE_V2
+    (db,
+     "SELECT h.op_params FROM main.history h JOIN main.images i ON i.id = h.imgid "
+     "WHERE h.imgid = ?1 AND h.num < IFNULL(i.history_end, 0) AND h.enabled = 1 AND h.operation = 'flip' "
+     "ORDER BY h.num DESC LIMIT 1",
+     -1, &stmt, NULL);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, overview_id);
+  if(sqlite3_step(stmt) == SQLITE_ROW)
+  {
+    const void *blob = sqlite3_column_blob(stmt, 0);
+    const int bytes = sqlite3_column_bytes(stmt, 0);
+    if(blob && bytes >= (int)sizeof(dt_image_orientation_t))
+    {
+      const dt_image_orientation_t fo = *(const dt_image_orientation_t *)blob;
+      if(fo != ORIENTATION_NULL) dest_base_orient = fo;
+    }
+  }
+  sqlite3_finalize(stmt);
+
+  int M = K;
+  for(int i = K; i < N + 1 && M < 64; i++)
+  {
+    const dt_imgid_t nid = dt_image_duplicate(overview_id);
+    if(!dt_is_valid_imgid(nid)) break;
+    pool[M++] = nid;
+  }
+
+  for(int i = 0; i < N && (i + 1) < M; i++)
+  {
+    const dt_imgid_t tid = pool[i + 1];
+    if(i + 1 < K)
+      dt_history_copy_and_paste_on_image(overview_id, tid, FALSE, NULL, TRUE, TRUE, FALSE);
+
+    float cx0 = boxes[i].x, cy0 = boxes[i].y, cx1 = boxes[i].x + boxes[i].w, cy1 = boxes[i].y + boxes[i].h;
+    const int rot_steps = boxes[i].rot_steps & 3;
+    if(rot_steps != 0)
+    {
+      const dt_image_orientation_t fo = _hist_rotate_orient_cw(dest_base_orient, rot_steps);
+      _hist_upsert_op(tid, "flip", 2, &fo, (int)sizeof(fo), 1);
+      for(int s = 0; s < rot_steps; s++)
+      {
+        const float nx0 = 1.0f - cy1, ny0 = cx0, nx1 = 1.0f - cy0, ny1 = cx1;
+        cx0 = nx0; cy0 = ny0; cx1 = nx1; cy1 = ny1;
+      }
+    }
+    else
+    {
+      _hist_upsert_op(tid, "flip", 2, &dest_base_orient, (int)sizeof(dest_base_orient), 1);
+    }
+
+    struct { float cx, cy, cw, ch; int ratio_n, ratio_d; } cp = {
+      CLAMP(cx0, 0.0f, 0.99f),
+      CLAMP(cy0, 0.0f, 0.99f),
+      CLAMP(cx1, 0.01f, 1.0f),
+      CLAMP(cy1, 0.01f, 1.0f),
+      0, 0
+    };
+    _hist_upsert_op(tid, "crop", 3, &cp, (int)sizeof(cp), 1);
+
+    DT_DEBUG_SQLITE3_PREPARE_V2
+      (db, "UPDATE main.images SET aspect_ratio = 0.0, flags = flags | 512 | 1024 WHERE id = ?1",
+       -1, &stmt, NULL);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, tid);
+    sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+
+    dt_image_t *timg = dt_image_cache_get(tid, 'w');
+    if(timg)
+    {
+      timg->aspect_ratio = 0.0f;
+      timg->flags |= DT_IMAGE_AUTO_PRESETS_APPLIED | DT_IMAGE_NO_LEGACY_PRESETS;
+      dt_image_cache_write_release(timg, DT_IMAGE_CACHE_RELAXED);
+    }
+
+    char vname[64];
+    snprintf(vname, sizeof(vname), _("frame %d"), i + 1);
+    dt_metadata_set(tid, "Xmp.darktable.version_name", vname, FALSE);
+    dt_history_hash_write_from_history(tid, DT_HISTORY_HASH_CURRENT);
+    dt_mipmap_cache_remove(tid);
+    dt_image_update_final_size(tid);
+    dt_image_cache_unset_change_timestamp(tid);
+    dt_image_synch_xmp(tid);
+  }
+
+  for(int j = N + 1; j < K; j++)
+  {
+    const dt_imgid_t rem_id = pool[j];
+    if(rem_id == overview_id) continue;
+    char ver_path[PATH_MAX] = { 0 }, datafile[PATH_MAX] = { 0 };
+    dt_image_full_path(rem_id, ver_path, sizeof(ver_path), NULL);
+    if(ver_path[0])
+    {
+      dt_image_path_append_version(rem_id, ver_path, sizeof(ver_path));
+      dt_dtdata_path_for_image(ver_path, datafile, sizeof(datafile));
+      g_strlcat(ver_path, ".xmp", sizeof(ver_path));
+    }
+    dt_image_remove(rem_id);
+    if(ver_path[0] && g_file_test(ver_path, G_FILE_TEST_EXISTS)) g_unlink(ver_path);
+    if(datafile[0] && g_file_test(datafile, G_FILE_TEST_EXISTS)) g_unlink(datafile);
+  }
+
+  _hist_upsert_op(overview_id, "flip", 2, &dest_base_orient, (int)sizeof(dest_base_orient), 1);
+  struct { float cx, cy, cw, ch; int ratio_n, ratio_d; } uncrop = { 0.0f, 0.0f, 1.0f, 1.0f, 0, 0 };
+  _hist_upsert_op(overview_id, "crop", 3, &uncrop, (int)sizeof(uncrop), 0);
+
+  DT_DEBUG_SQLITE3_PREPARE_V2
+    (db, "UPDATE main.images SET aspect_ratio = 0.0, flags = flags | 512 | 1024 WHERE id = ?1",
+     -1, &stmt, NULL);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, overview_id);
+  sqlite3_step(stmt);
+  sqlite3_finalize(stmt);
+
+  dt_image_t *ov_w = dt_image_cache_get(overview_id, 'w');
+  if(ov_w)
+  {
+    ov_w->aspect_ratio = 0.0f;
+    ov_w->flags |= DT_IMAGE_AUTO_PRESETS_APPLIED | DT_IMAGE_NO_LEGACY_PRESETS;
+    dt_image_cache_write_release(ov_w, DT_IMAGE_CACHE_RELAXED);
+  }
+
+  dt_metadata_set(overview_id, "Xmp.darktable.version_name", _("strip overview"), FALSE);
+  dt_history_hash_write_from_history(overview_id, DT_HISTORY_HASH_CURRENT);
+  dt_mipmap_cache_remove(overview_id);
+  dt_image_update_final_size(overview_id);
+  dt_image_cache_unset_change_timestamp(overview_id);
+  dt_image_synch_xmp(overview_id);
+
+  dt_grouping_add_to_group(overview_id, overview_id);
+  for(int i = 0; i < N && (i + 1) < M; i++)
+    dt_grouping_add_to_group(overview_id, pool[i + 1]);
+  dt_grouping_change_representative(overview_id);
+
+  g_idle_add(_hist_split_ui_refresh_idle, GINT_TO_POINTER(overview_id));
+}
+
+gboolean dt_history_copy_and_paste_on_image_ext(const dt_imgid_t imgid,
+                                                const dt_imgid_t dest_imgid,
+                                                const gboolean merge,
+                                                GList *ops,
+                                                const GList *selparts,
+                                                const gboolean copy_iop_order,
+                                                const gboolean copy_full,
+                                                const gboolean sync)
 {
   if(imgid == dest_imgid) return FALSE; // not pasted
 
@@ -1568,9 +2182,9 @@ gboolean dt_history_copy_and_paste_on_image(const dt_imgid_t imgid,
   }
 
   const gboolean ret_val = merge
-    ? _history_copy_and_paste_on_image_merge(imgid, dest_imgid, ops, copy_iop_order,
+    ? _history_copy_and_paste_on_image_merge(imgid, dest_imgid, ops, selparts, copy_iop_order,
                                              copy_full, NULL, NULL)
-    : _history_copy_and_paste_on_image_overwrite(imgid, dest_imgid, ops, copy_iop_order, copy_full);
+    : _history_copy_and_paste_on_image_overwrite(imgid, dest_imgid, ops, selparts, copy_iop_order, copy_full);
 
   // params travel verbatim, so raster entries they reference must too;
   // a failure is reported, not unwound: the masks just render empty
@@ -1630,7 +2244,29 @@ gboolean dt_history_copy_and_paste_on_image(const dt_imgid_t imgid,
 
   dt_unlock_image_pair(imgid, dest_imgid);
 
+  for(const GList *sp = selparts; sp; sp = g_list_next(sp))
+  {
+    const dt_history_sel_part_t *part = (const dt_history_sel_part_t *)sp->data;
+    if(part && part->special == DT_HIST_SPECIAL_FILM_SPLIT)
+    {
+      _apply_copied_film_strip_split(imgid, dest_imgid);
+      break;
+    }
+  }
+
   return !ret_val;
+}
+
+gboolean dt_history_copy_and_paste_on_image(const dt_imgid_t imgid,
+                                            const dt_imgid_t dest_imgid,
+                                            const gboolean merge,
+                                            GList *ops,
+                                            const gboolean copy_iop_order,
+                                            const gboolean copy_full,
+                                            const gboolean sync)
+{
+  return dt_history_copy_and_paste_on_image_ext(imgid, dest_imgid, merge, ops, NULL,
+                                                copy_iop_order, copy_full, sync);
 }
 
 static char *_history_item_as_string(const char *name, const gboolean enabled)
@@ -1680,11 +2316,13 @@ GList *dt_history_get_items(const dt_imgid_t imgid,
 
   gchar *query = g_strdup_printf
     ("SELECT num, operation, enabled, multi_name, blendop_params,"
-     "       multi_name_hand_edited"
+     "       multi_name_hand_edited, multi_priority"
      " FROM main.history"
      " WHERE imgid=?1"
+     "   AND num < (SELECT IFNULL(history_end, 0) FROM main.images WHERE id=?1)"
      "   AND enabled in (1, ?2)"
-     " GROUP BY operation || multi_name, multi_priority"
+     " GROUP BY operation, multi_priority"
+     " HAVING num = MAX(num)"
      " ORDER BY %s DESC, %s DESC",
      multi_priority_order ? "multi_priority" : "num",
      multi_priority_order ? "num" : "multi_priority");
@@ -1711,6 +2349,7 @@ GList *dt_history_get_items(const dt_imgid_t imgid,
     item->num = sqlite3_column_int(stmt, 0);
     item->enabled = sqlite3_column_int(stmt, 2);
     item->mask_mode = blend_params_len > 0 ? blend_params[0] : DEVELOP_MASK_DISABLED;
+    item->multi_priority = sqlite3_column_int(stmt, 6);
 
     const char *mname = (char *)sqlite3_column_text(stmt, 3);
 
@@ -2588,6 +3227,12 @@ gboolean dt_history_copy(const dt_imgid_t imgid)
     darktable.view_manager->copy_paste.selops = NULL;
   }
 
+  if(darktable.view_manager->copy_paste.selparts)
+  {
+    g_list_free_full(darktable.view_manager->copy_paste.selparts, dt_history_sel_part_free);
+    darktable.view_manager->copy_paste.selparts = NULL;
+  }
+
   // check if images is currently loaded in darkroom
   if(dt_dev_is_current_image(darktable.develop, imgid))
     dt_dev_write_history(darktable.develop);
@@ -2597,21 +3242,19 @@ gboolean dt_history_copy(const dt_imgid_t imgid)
 
 gboolean dt_history_copy_parts(const dt_imgid_t imgid)
 {
-  if(dt_history_copy(imgid))
-  {
-    // the user picks the modules in the dialog, so let anything they
-    // tick through.
-    darktable.view_manager->copy_paste.full_copy = TRUE;
-
-    // run dialog, it will insert into selops the selected module
-
-    if(dt_gui_hist_dialog_new(&(darktable.view_manager->copy_paste), imgid, TRUE) ==
-       GTK_RESPONSE_CANCEL)
-      return FALSE;
-    return TRUE;
-  }
-  else
+  if(!dt_is_valid_imgid(imgid))
     return FALSE;
+
+  if(dt_dev_is_current_image(darktable.develop, imgid))
+    dt_dev_write_history(darktable.develop);
+
+  const int res = dt_gui_hist_dialog_new(&(darktable.view_manager->copy_paste), imgid, TRUE);
+  if(res != GTK_RESPONSE_OK && res != GTK_RESPONSE_APPLY)
+    return FALSE;
+
+  darktable.view_manager->copy_paste.copied_imageid = imgid;
+  darktable.view_manager->copy_paste.full_copy = TRUE;
+  return TRUE;
 }
 
 gboolean dt_history_paste(const dt_imgid_t imgid,
@@ -2619,12 +3262,13 @@ gboolean dt_history_paste(const dt_imgid_t imgid,
                           const gboolean sync)
 {
   gboolean res =
-    dt_history_copy_and_paste_on_image(darktable.view_manager->copy_paste.copied_imageid,
-                                       imgid, merge,
-                                       darktable.view_manager->copy_paste.selops,
-                                       darktable.view_manager->copy_paste.copy_iop_order,
-                                       darktable.view_manager->copy_paste.full_copy,
-                                       sync);
+    dt_history_copy_and_paste_on_image_ext(darktable.view_manager->copy_paste.copied_imageid,
+                                           imgid, merge,
+                                           darktable.view_manager->copy_paste.selops,
+                                           darktable.view_manager->copy_paste.selparts,
+                                           darktable.view_manager->copy_paste.copy_iop_order,
+                                           darktable.view_manager->copy_paste.full_copy,
+                                           sync);
   // indicate whether caller needs to ensure that the sidecar is synched
   return !sync && res;
 }

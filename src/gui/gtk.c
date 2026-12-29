@@ -2699,12 +2699,14 @@ static void _init_main_table(GtkWidget *container)
   gtk_widget_set_halign(eb, GTK_ALIGN_CENTER);
   gtk_overlay_add_overlay(GTK_OVERLAY(ocda), eb);
 
+  eb = gtk_event_box_new();
   darktable.gui->ui->progress_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, DT_PIXEL_APPLY_DPI(8));
+  gtk_container_add(GTK_CONTAINER(eb), darktable.gui->ui->progress_box);
   gtk_widget_set_no_show_all(darktable.gui->ui->progress_box, TRUE);
-  gtk_widget_set_valign(darktable.gui->ui->progress_box, GTK_ALIGN_START);
-  gtk_widget_set_halign(darktable.gui->ui->progress_box, GTK_ALIGN_CENTER);
-  gtk_widget_set_margin_top(darktable.gui->ui->progress_box, DT_PIXEL_APPLY_DPI(14));
-  gtk_overlay_add_overlay(GTK_OVERLAY(ocda), darktable.gui->ui->progress_box);
+  gtk_widget_set_valign(eb, GTK_ALIGN_START);
+  gtk_widget_set_halign(eb, GTK_ALIGN_CENTER);
+  gtk_widget_set_margin_top(eb, DT_PIXEL_APPLY_DPI(14));
+  gtk_overlay_add_overlay(GTK_OVERLAY(ocda), eb);
 
   /* center should redraw when signal redraw center is raised*/
   DT_CONTROL_SIGNAL_CONNECT(DT_SIGNAL_CONTROL_REDRAW_CENTER, _ui_widget_redraw_callback,

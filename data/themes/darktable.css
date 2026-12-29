@@ -1347,6 +1347,34 @@ treeview header label
   min-width: 1px;
 }
 
+/* Native export destination folder selector */
+#export-custom-dir-btn
+{
+  background-color: @field_bg;
+  color: @field_fg;
+  border-radius: 2px;
+  padding: 0.2em 0.5em;
+}
+
+#export-custom-dir-btn:hover
+{
+  background-color: @field_hover_bg;
+}
+
+#export-custom-browse-btn
+{
+  background-color: @button_bg;
+  color: @button_fg;
+  border-radius: 2px;
+  padding: 0.2em 0.6em;
+}
+
+#export-custom-browse-btn:hover
+{
+  background-color: @button_hover_bg;
+  color: @button_hover_fg;
+}
+
 /* Set main title in top of accel window reminder */
 .dt_accels_cat_title
 {
@@ -2136,6 +2164,17 @@ menuitem check:hover,
 treeview check:hover
 {
   color: @bauhaus_fg_hover;
+}
+
+treeview check:indeterminate
+{
+  background-color: alpha(@field_selected_bg, 0.78);
+  color: @field_selected_fg;
+}
+
+#hist-copy-tree
+{
+  padding: 0.12em 0.25em;
 }
 
 /* workspace menu: action row without button chrome; hover shares radiobutton rule */

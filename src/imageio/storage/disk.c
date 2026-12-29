@@ -60,11 +60,26 @@ typedef enum dt_disk_onconflict_actions_t
   DT_EXPORT_ONCONFLICT_SKIP = 3
 } dt_disk_onconflict_actions_t;
 
+typedef enum dt_disk_dest_mode_t
+{
+  DT_DISK_DEST_CUSTOM_FOLDER = 0, // 指定文件夹
+  DT_DISK_DEST_SAME_FOLDER   = 1, // 相同文件夹
+  DT_DISK_DEST_SUBFOLDER     = 2  // 下一级文件夹
+} dt_disk_dest_mode_t;
+
 // gui data
 typedef struct disk_t
 {
-  GtkEntry *entry;
+  GtkEntry *entry;              // hidden backing entry for full template compatibility
+  GtkWidget *dest_mode;         // Bauhaus combobox: 指定文件夹 / 相同文件夹 / 下一级文件夹
+  GtkWidget *custom_row;        // single-line custom folder picker row (mode 0)
+  GtkWidget *custom_path_label; // single-line path label (PANGO_ELLIPSIZE_START)
+  GtkWidget *subfolder_row;     // single-line subfolder name row (mode 2)
+  GtkEntry *subfolder_entry;    // subfolder name entry (default "darktable_exported")
   GtkWidget *onsave_action;
+  char custom_dir[DT_MAX_PATH_FOR_PARAMS];
+  char filename_template[256];
+  gboolean updating_ui;
 } disk_t;
 
 // saved params
@@ -193,6 +208,175 @@ void *legacy_params(dt_imageio_module_storage_t *self,
   return NULL;
 }
 
+static void _disk_default_custom_dir(char *buf, const size_t buf_len)
+{
+  const char *saved = dt_conf_get_string_const("plugins/imageio/storage/disk/custom_directory");
+  const char *src = (saved && saved[0]) ? saved : g_get_user_special_dir(G_USER_DIRECTORY_DESKTOP);
+  if(!src || !src[0])
+    src = g_get_home_dir();
+  if(!src)
+    src = "";
+#ifdef _WIN32
+  gchar *escaped = dt_util_str_replace(src, "\\", "/");
+  g_strlcpy(buf, escaped, buf_len);
+  g_free(escaped);
+#else
+  g_strlcpy(buf, src, buf_len);
+#endif
+}
+
+static void _disk_update_custom_label(disk_t *d)
+{
+  if(!d || !d->custom_path_label)
+    return;
+  if(!d->custom_dir[0])
+    _disk_default_custom_dir(d->custom_dir, sizeof(d->custom_dir));
+  gtk_label_set_text(GTK_LABEL(d->custom_path_label), d->custom_dir);
+  if(d->custom_row)
+    gtk_widget_set_tooltip_text(d->custom_row, d->custom_dir);
+}
+
+static void _disk_compose_to_entry(disk_t *d)
+{
+  if(!d || !d->entry || !d->dest_mode)
+    return;
+
+  const int mode = dt_bauhaus_combobox_get(d->dest_mode);
+  if(d->custom_row)
+    gtk_widget_set_visible(d->custom_row, mode == DT_DISK_DEST_CUSTOM_FOLDER);
+  if(d->subfolder_row)
+    gtk_widget_set_visible(d->subfolder_row, mode == DT_DISK_DEST_SUBFOLDER);
+
+  const char *ftmpl = d->filename_template[0] ? d->filename_template : "$(FILE_NAME)";
+  char composed[DT_MAX_PATH_FOR_PARAMS] = { 0 };
+
+  if(mode == DT_DISK_DEST_SAME_FOLDER)
+  {
+    snprintf(composed, sizeof(composed), "$(FILE_FOLDER)/%s", ftmpl);
+  }
+  else if(mode == DT_DISK_DEST_SUBFOLDER)
+  {
+    gchar *sub = d->subfolder_entry ? g_strdup(gtk_entry_get_text(d->subfolder_entry)) : g_strdup("darktable_exported");
+    g_strstrip(sub);
+    // strip leading/trailing slashes
+    char *s = sub;
+    while(*s == '/' || *s == '\\') s++;
+    size_t len = strlen(s);
+    while(len > 0 && (s[len - 1] == '/' || s[len - 1] == '\\'))
+      s[--len] = '\0';
+    if(!s[0])
+    {
+      g_free(sub);
+      sub = g_strdup("darktable_exported");
+      s = sub;
+    }
+    dt_conf_set_string("plugins/imageio/storage/disk/subfolder_name", s);
+    snprintf(composed, sizeof(composed), "$(FILE_FOLDER)/%s/%s", s, ftmpl);
+    g_free(sub);
+  }
+  else
+  {
+    if(!d->custom_dir[0])
+      _disk_default_custom_dir(d->custom_dir, sizeof(d->custom_dir));
+    _disk_update_custom_label(d);
+
+    char dir_clean[DT_MAX_PATH_FOR_PARAMS] = { 0 };
+    g_strlcpy(dir_clean, d->custom_dir, sizeof(dir_clean));
+    size_t len = strlen(dir_clean);
+    while(len > 1 && (dir_clean[len - 1] == '/' || dir_clean[len - 1] == '\\'))
+      dir_clean[--len] = '\0';
+    snprintf(composed, sizeof(composed), "%s/%s", dir_clean, ftmpl);
+  }
+
+  d->updating_ui = TRUE;
+  gtk_entry_set_text(d->entry, composed);
+  gtk_editable_set_position(GTK_EDITABLE(d->entry), -1);
+  dt_conf_set_string("plugins/imageio/storage/disk/file_directory", composed);
+  d->updating_ui = FALSE;
+}
+
+static void _disk_sync_ui_from_entry(disk_t *d)
+{
+  if(!d || d->updating_ui || !d->entry)
+    return;
+
+  const char *raw = gtk_entry_get_text(d->entry);
+  gchar *dir_part = NULL;
+  gchar *file_part = NULL;
+
+  if(!raw || !raw[0])
+  {
+    dir_part = g_strdup("$(FILE_FOLDER)/darktable_exported");
+    file_part = g_strdup("$(FILE_NAME)");
+  }
+  else if(g_file_test(raw, G_FILE_TEST_IS_DIR))
+  {
+    dir_part = g_strdup(raw);
+    file_part = g_strdup("$(FILE_NAME)");
+  }
+  else
+  {
+    const char *sep = strrchr(raw, '/');
+    const char *bsep = strrchr(raw, '\\');
+    if(bsep && (!sep || bsep > sep)) sep = bsep;
+    if(sep)
+    {
+      dir_part = (sep == raw) ? g_strdup("/") : g_strndup(raw, (gsize)(sep - raw));
+      file_part = g_strdup(*(sep + 1) ? (sep + 1) : "$(FILE_NAME)");
+    }
+    else
+    {
+      dir_part = g_strdup("$(FILE_FOLDER)");
+      file_part = g_strdup(raw);
+    }
+  }
+
+  g_strlcpy(d->filename_template, file_part, sizeof(d->filename_template));
+
+  dt_disk_dest_mode_t mode = DT_DISK_DEST_CUSTOM_FOLDER;
+  gchar *sub_name = NULL;
+
+  if(!g_strcmp0(dir_part, "$(FILE_FOLDER)") || !g_strcmp0(dir_part, "$(FILE.FOLDER)"))
+  {
+    mode = DT_DISK_DEST_SAME_FOLDER;
+  }
+  else if(g_str_has_prefix(dir_part, "$(FILE_FOLDER)/")
+          || g_str_has_prefix(dir_part, "$(FILE_FOLDER)\\")
+          || g_str_has_prefix(dir_part, "$(FILE.FOLDER)/")
+          || g_str_has_prefix(dir_part, "$(FILE.FOLDER)\\"))
+  {
+    mode = DT_DISK_DEST_SUBFOLDER;
+    const char *rest = strchr(dir_part, ')') + 1;
+    while(*rest == '/' || *rest == '\\') rest++;
+    sub_name = g_strdup(*rest ? rest : "darktable_exported");
+  }
+  else
+  {
+    mode = DT_DISK_DEST_CUSTOM_FOLDER;
+    g_strlcpy(d->custom_dir, dir_part, sizeof(d->custom_dir));
+    dt_conf_set_string("plugins/imageio/storage/disk/custom_directory", d->custom_dir);
+  }
+
+  d->updating_ui = TRUE;
+  if(d->dest_mode)
+    dt_bauhaus_combobox_set(d->dest_mode, mode);
+  if(sub_name && d->subfolder_entry)
+  {
+    gtk_entry_set_text(d->subfolder_entry, sub_name);
+    dt_conf_set_string("plugins/imageio/storage/disk/subfolder_name", sub_name);
+  }
+  _disk_update_custom_label(d);
+  if(d->custom_row)
+    gtk_widget_set_visible(d->custom_row, mode == DT_DISK_DEST_CUSTOM_FOLDER);
+  if(d->subfolder_row)
+    gtk_widget_set_visible(d->subfolder_row, mode == DT_DISK_DEST_SUBFOLDER);
+  d->updating_ui = FALSE;
+
+  g_free(sub_name);
+  g_free(dir_part);
+  g_free(file_part);
+}
+
 static void button_clicked(GtkWidget *widget,
                            dt_imageio_module_storage_t *self)
 {
@@ -202,63 +386,65 @@ static void button_clicked(GtkWidget *widget,
         _("select directory"), GTK_WINDOW(win), GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER,
         _("_select as output destination"), _("_cancel"));
 
-  gchar *old = g_strdup(gtk_entry_get_text(d->entry));
-  gchar *dirname;
-  gchar *filename;
-  if(g_file_test(old, G_FILE_TEST_IS_DIR))
-  {
-    // only a directory was specified, no filename
-    // so we use the default $(FILE.NAME) for filename.
-    dirname = g_strdup(old);
-    filename = g_strdup("$(FILE.NAME)");
-  }
+  char start_dir[DT_MAX_PATH_FOR_PARAMS] = { 0 };
+  if(d->custom_dir[0])
+    g_strlcpy(start_dir, d->custom_dir, sizeof(start_dir));
   else
-  {
-    dirname = g_path_get_dirname(old);
-    filename = g_path_get_basename(old);
-  }
+    _disk_default_custom_dir(start_dir, sizeof(start_dir));
 
-  gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(filechooser), dirname);
-  g_free(old);
-  g_free(dirname);
+  gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(filechooser), start_dir);
 
   if(gtk_native_dialog_run(GTK_NATIVE_DIALOG(filechooser)) == GTK_RESPONSE_ACCEPT)
   {
     gchar *dir = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(filechooser));
-    char *composed = g_build_filename(dir, filename, NULL);
 
 #ifdef _WIN32
-    // Windows does not support forward slashes in filename,
-    // but they can also be used as path separators.
-    // To keep it consistent with Unix, we can just replace backslashes
-    // with forward slashes.
-    // This also means that we do not have problems with variable substitution.
-    // TODO: Of course it would be better if we supported "natural"
-    // Windows style path names.
-    gchar *escaped = dt_util_str_replace(composed, "\\", "/");
+    gchar *escaped = dt_util_str_replace(dir, "\\", "/");
 #else
-    // On Unix, the backslash _can_ be part of a regular folder name.
-    // So it has to be escaped, because it would clash with variable
-    // substitution.
-    gchar *escaped = dt_util_str_replace(composed, "\\", "\\\\");
+    gchar *escaped = dt_util_str_replace(dir, "\\", "\\\\");
 #endif
 
-    gtk_entry_set_text(GTK_ENTRY(d->entry), escaped);
-    // the signal handler will write this to conf
-    gtk_editable_set_position(GTK_EDITABLE(d->entry), strlen(escaped));
+    g_strlcpy(d->custom_dir, escaped, sizeof(d->custom_dir));
+    dt_conf_set_string("plugins/imageio/storage/disk/custom_directory", d->custom_dir);
+
+    d->updating_ui = TRUE;
+    dt_bauhaus_combobox_set(d->dest_mode, DT_DISK_DEST_CUSTOM_FOLDER);
+    d->updating_ui = FALSE;
+    _disk_compose_to_entry(d);
+
     g_free(dir);
-    g_free(composed);
     g_free(escaped);
   }
-  g_free(filename);
   g_object_unref(filechooser);
+}
+
+static void _disk_dest_mode_changed(GtkWidget *widget, gpointer user_data)
+{
+  dt_imageio_module_storage_t *self = (dt_imageio_module_storage_t *)user_data;
+  disk_t *d = self ? (disk_t *)self->gui_data : NULL;
+  if(!d || d->updating_ui)
+    return;
+  _disk_compose_to_entry(d);
+}
+
+static void _disk_subfolder_changed(GtkEntry *entry, gpointer user_data)
+{
+  dt_imageio_module_storage_t *self = (dt_imageio_module_storage_t *)user_data;
+  disk_t *d = self ? (disk_t *)self->gui_data : NULL;
+  if(!d || d->updating_ui)
+    return;
+  _disk_compose_to_entry(d);
 }
 
 static void entry_changed_callback(GtkEntry *entry,
                                    gpointer user_data)
 {
+  dt_imageio_module_storage_t *self = (dt_imageio_module_storage_t *)user_data;
+  disk_t *d = self ? (disk_t *)self->gui_data : NULL;
   dt_conf_set_string("plugins/imageio/storage/disk/file_directory",
                      gtk_entry_get_text(entry));
+  if(d && !d->updating_ui)
+    _disk_sync_ui_from_entry(d);
 }
 
 static void onsave_action_toggle_callback(GtkWidget *widget,
@@ -270,8 +456,13 @@ static void onsave_action_toggle_callback(GtkWidget *widget,
 
 void gui_init(dt_imageio_module_storage_t *self)
 {
-  disk_t *d = malloc(sizeof(disk_t));
+  disk_t *d = calloc(1, sizeof(disk_t));
   self->gui_data = (void *)d;
+  g_strlcpy(d->filename_template, "$(FILE_NAME)", sizeof(d->filename_template));
+  _disk_default_custom_dir(d->custom_dir, sizeof(d->custom_dir));
+
+  const char *saved_sub = dt_conf_get_string_const("plugins/imageio/storage/disk/subfolder_name");
+  const char *init_sub = (saved_sub && saved_sub[0]) ? saved_sub : "darktable_exported";
 
   d->entry =
     GTK_ENTRY(dt_action_entry_new
@@ -282,14 +473,50 @@ void gui_init(dt_imageio_module_storage_t *self)
                dt_conf_get_string_const("plugins/imageio/storage/disk/file_directory")));
   dt_gtkentry_setup_variables_completion(d->entry);
   gtk_editable_set_position(GTK_EDITABLE(d->entry), -1);
+  gtk_widget_set_no_show_all(GTK_WIDGET(d->entry), TRUE);
+  gtk_widget_hide(GTK_WIDGET(d->entry));
 
-  GtkWidget *widget = dtgtk_button_new_full(dtgtk_cairo_paint_directory, CPF_NONE, NULL,
-      &(dtgtk_button_config_t){
-        .tooltip = _("select directory"),
-        .clicked_cb = G_CALLBACK(button_clicked),
-        .clicked_data = self,
-      });
-  gtk_widget_set_name(widget, "non-flat");
+  DT_BAUHAUS_COMBOBOX_NEW_FULL(d->dest_mode, self, NULL, N_("export location"), NULL,
+                               DT_DISK_DEST_SUBFOLDER, _disk_dest_mode_changed, self,
+                               N_("custom folder"),
+                               N_("same folder"),
+                               N_("subfolder"));
+
+  /* Custom folder single-line picker row */
+  d->custom_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, DT_PIXEL_APPLY_DPI(4));
+  GtkWidget *path_btn = gtk_button_new();
+  gtk_widget_set_name(path_btn, "export-custom-dir-btn");
+  gtk_widget_set_hexpand(path_btn, TRUE);
+  d->custom_path_label = gtk_label_new("");
+  gtk_label_set_xalign(GTK_LABEL(d->custom_path_label), 0.0f);
+  gtk_label_set_ellipsize(GTK_LABEL(d->custom_path_label), PANGO_ELLIPSIZE_START);
+  gtk_container_add(GTK_CONTAINER(path_btn), d->custom_path_label);
+  g_signal_connect(G_OBJECT(path_btn), "clicked", G_CALLBACK(button_clicked), self);
+  gtk_box_pack_start(GTK_BOX(d->custom_row), path_btn, TRUE, TRUE, 0);
+
+  GtkWidget *browse_btn = gtk_button_new_with_label(_("Browse..."));
+  gtk_widget_set_name(browse_btn, "export-custom-browse-btn");
+  gtk_widget_set_tooltip_text(browse_btn, _("select directory"));
+  g_signal_connect(G_OBJECT(browse_btn), "clicked", G_CALLBACK(button_clicked), self);
+  gtk_box_pack_end(GTK_BOX(d->custom_row), browse_btn, FALSE, FALSE, 0);
+  gtk_widget_show_all(d->custom_row);
+  gtk_widget_set_no_show_all(d->custom_row, TRUE);
+
+  /* Subfolder name single-line row */
+  d->subfolder_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, DT_PIXEL_APPLY_DPI(8));
+  GtkWidget *sub_lbl = gtk_label_new(_("subfolder name"));
+  gtk_label_set_xalign(GTK_LABEL(sub_lbl), 0.0f);
+  gtk_box_pack_start(GTK_BOX(d->subfolder_row), sub_lbl, FALSE, FALSE, 0);
+
+  d->subfolder_entry = GTK_ENTRY(dt_action_entry_new(
+    DT_ACTION(self), N_("subfolder name"), G_CALLBACK(_disk_subfolder_changed), self,
+    NULL, init_sub));
+  gtk_widget_set_hexpand(GTK_WIDGET(d->subfolder_entry), TRUE);
+  gtk_box_pack_start(GTK_BOX(d->subfolder_row), GTK_WIDGET(d->subfolder_entry), TRUE, TRUE, 0);
+  gtk_widget_show_all(d->subfolder_row);
+  gtk_widget_set_no_show_all(d->subfolder_row, TRUE);
+
+  _disk_sync_ui_from_entry(d);
 
   DT_BAUHAUS_COMBOBOX_NEW_FULL(d->onsave_action, self, NULL, N_("on conflict"), NULL,
                                dt_conf_get_int("plugins/imageio/storage/disk/overwrite"),
@@ -299,7 +526,7 @@ void gui_init(dt_imageio_module_storage_t *self)
                                N_("overwrite if changed"),
                                N_("skip"));
 
-  self->widget = dt_gui_vbox(dt_gui_hbox(d->entry, widget), d->onsave_action);
+  self->widget = dt_gui_vbox(GTK_WIDGET(d->entry), d->dest_mode, d->custom_row, d->subfolder_row, d->onsave_action);
 }
 
 void gui_cleanup(dt_imageio_module_storage_t *self)

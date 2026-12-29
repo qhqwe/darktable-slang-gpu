@@ -334,6 +334,17 @@ static gboolean _added_gui_thread(gpointer user_data)
   gtk_box_pack_start(GTK_BOX(host), inst->widget, FALSE, FALSE, 0);
   gtk_widget_show_all(inst->widget);
   gtk_widget_show(host);
+  if(darktable.gui && darktable.gui->ui && host == dt_ui_progress_box(darktable.gui->ui))
+  {
+    GtkWidget *center_base = dt_ui_center_base(darktable.gui->ui);
+    GtkWidget *prog_eb = gtk_widget_get_parent(host);
+    if(center_base && prog_eb && GTK_IS_OVERLAY(center_base))
+    {
+      gtk_overlay_reorder_overlay(GTK_OVERLAY(center_base), prog_eb, -1);
+      GdkWindow *win = gtk_widget_get_window(prog_eb);
+      if(win) gdk_window_raise(win);
+    }
+  }
 
   // instance cursor to tell user that, if this is a blocking job with
   // a global busy cursor, the cancel box in this widget can stop it

@@ -1896,25 +1896,57 @@ static void _ctx_discard_history(GSimpleAction *action, GVariant *param, gpointe
   }
 }
 
+static void _ctx_apply_rotate(const _thumb_ctx_t *ctx, const int32_t cw)
+{
+  if(!ctx || !ctx->all_imgs) return;
+
+  if(dt_view_get_current() == DT_VIEW_DARKROOM && darktable.develop
+     && dt_is_valid_imgid(darktable.develop->image_storage.id))
+  {
+    const dt_imgid_t dev_id = darktable.develop->image_storage.id;
+    const guint total = g_list_length(ctx->all_imgs);
+    gboolean has_dev = FALSE;
+    GList *bg_imgs = NULL;
+    for(const GList *l = ctx->all_imgs; l; l = g_list_next(l))
+    {
+      const dt_imgid_t tid = GPOINTER_TO_INT(l->data);
+      if(tid == dev_id)
+        has_dev = TRUE;
+      else
+        bg_imgs = g_list_prepend(bg_imgs, l->data);
+    }
+    bg_imgs = g_list_reverse(bg_imgs);
+
+    if(has_dev && !(total > 1 && dt_grouping_is_strip_overview(dev_id))
+       && darktable.develop->cropping_ext.flip_module
+       && darktable.develop->cropping_ext.flip_apply)
+    {
+      const dt_image_orientation_t mode =
+        (cw == 1) ? ORIENTATION_ROTATE_CCW_90_DEG
+        : ((cw == 0) ? ORIENTATION_ROTATE_CW_90_DEG : ORIENTATION_NULL);
+      darktable.develop->cropping_ext.flip_apply(darktable.develop->cropping_ext.flip_module, mode);
+    }
+    if(bg_imgs)
+      dt_control_flip_images_list(cw, bg_imgs);
+    return;
+  }
+
+  dt_control_flip_images_list(cw, g_list_copy(ctx->all_imgs));
+}
+
 static void _ctx_rotate_ccw(GSimpleAction *action, GVariant *param, gpointer user_data)
 {
-  _thumb_ctx_t *ctx = (_thumb_ctx_t *)user_data;
-  if(ctx && ctx->all_imgs)
-    dt_control_flip_images_list(1, g_list_copy(ctx->all_imgs));
+  _ctx_apply_rotate((_thumb_ctx_t *)user_data, 1);
 }
 
 static void _ctx_rotate_cw(GSimpleAction *action, GVariant *param, gpointer user_data)
 {
-  _thumb_ctx_t *ctx = (_thumb_ctx_t *)user_data;
-  if(ctx && ctx->all_imgs)
-    dt_control_flip_images_list(0, g_list_copy(ctx->all_imgs));
+  _ctx_apply_rotate((_thumb_ctx_t *)user_data, 0);
 }
 
 static void _ctx_rotate_reset(GSimpleAction *action, GVariant *param, gpointer user_data)
 {
-  _thumb_ctx_t *ctx = (_thumb_ctx_t *)user_data;
-  if(ctx && ctx->all_imgs)
-    dt_control_flip_images_list(2, g_list_copy(ctx->all_imgs));
+  _ctx_apply_rotate((_thumb_ctx_t *)user_data, 2);
 }
 
 static void _ctx_toggle_sequence(GSimpleAction *action, GVariant *param, gpointer user_data)
@@ -3935,7 +3967,7 @@ void dt_thumbtable_set_parent(dt_thumbtable_t *table,
     if(GTK_IS_OVERLAY(new_parent))
     {
       gtk_overlay_add_overlay(GTK_OVERLAY(new_parent), table->widget);
-      // be sure that log msg is always placed on top
+      // be sure that log msg, toast msg, and progress HUD are always placed on top
       if(new_parent == dt_ui_center_base(darktable.gui->ui))
       {
         gtk_overlay_reorder_overlay
@@ -3944,6 +3976,13 @@ void dt_thumbtable_set_parent(dt_thumbtable_t *table,
         gtk_overlay_reorder_overlay
           (GTK_OVERLAY(dt_ui_center_base(darktable.gui->ui)),
            gtk_widget_get_parent(dt_ui_toast_msg(darktable.gui->ui)), -1);
+        if(dt_ui_progress_box(darktable.gui->ui))
+        {
+          GtkWidget *prog_eb = gtk_widget_get_parent(dt_ui_progress_box(darktable.gui->ui));
+          if(prog_eb)
+            gtk_overlay_reorder_overlay
+              (GTK_OVERLAY(dt_ui_center_base(darktable.gui->ui)), prog_eb, -1);
+        }
       }
     }
     else

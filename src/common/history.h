@@ -59,9 +59,38 @@ typedef enum dt_history_copy_mode_t
   DT_HISTORY_COPY_OVERWRITE = 1
 } dt_history_copy_mode_t;
 
+typedef struct dt_history_byte_span_t
+{
+  uint32_t offset;
+  uint32_t size;
+  gboolean autoinit; // TRUE = reset this span to default_params; FALSE = copy from source
+} dt_history_byte_span_t;
+
+typedef enum dt_history_special_kind_t
+{
+  DT_HIST_SPECIAL_NONE       = 0,
+  DT_HIST_SPECIAL_FILM_SPLIT = 1
+} dt_history_special_kind_t;
+
+typedef struct dt_history_sel_part_t
+{
+  int num;                        // source history item num (>= 0), or -1 for virtual special item
+  char op[32];                    // module op name ("negadoctor", "crop", "flip", "ashift", ...)
+  int multi_priority;             // module instance multi_priority
+  gboolean full_params;           // TRUE = all module params selected
+  gboolean full_autoinit;         // TRUE when full_params && all spans reset
+  gboolean include_mask;          // TRUE = copy blend_params & mask forms; FALSE = preserve dest masks
+  dt_history_special_kind_t special;
+  guint n_spans;
+  dt_history_byte_span_t *spans;  // byte spans within module->params when !full_params (or mixed autoinit)
+  char **selected_keys;           // NULL-terminated stable keys ("op#prio:subkey") for restoring dialog state
+  char **reset_keys;              // NULL-terminated stable keys that had Reset ticked
+} dt_history_sel_part_t;
+
 typedef struct dt_history_copy_item_t
 {
   GList *selops;
+  GList *selparts;
   GtkTreeView *items;
   dt_imgid_t copied_imageid;
   gboolean full_copy; // bypass some IOP flags like IOP_FLAGS_UNSAFE_COPY
@@ -69,6 +98,12 @@ typedef struct dt_history_copy_item_t
   gboolean copy_iop_order;
   dt_history_copy_mode_t paste_mode;
 } dt_history_copy_item_t;
+
+/** free a dt_history_sel_part_t */
+void dt_history_sel_part_free(gpointer data);
+
+/** count split frames on an image's film strip (0 if not a split sequence) */
+int dt_history_count_film_strip_frames(const dt_imgid_t imgid);
 
 /** helper function to free a GList of dt_history_item_t */
 void dt_history_item_free(gpointer data);
@@ -89,6 +124,15 @@ gboolean dt_history_merge_module_into_history(struct dt_develop_t *dev_dest,
                                               const gboolean auto_init);
 
 /** copy history from imgid and pasts on dest_imgid, merge or overwrite... */
+gboolean dt_history_copy_and_paste_on_image_ext(const dt_imgid_t imgid,
+                                                const dt_imgid_t dest_imgid,
+                                                const gboolean merge,
+                                                GList *ops,
+                                                const GList *selparts,
+                                                const gboolean copy_iop_order,
+                                                const gboolean copy_full,
+                                                const gboolean sync);
+
 gboolean dt_history_copy_and_paste_on_image(const dt_imgid_t imgid,
                                             const dt_imgid_t dest_imgid,
                                             const gboolean merge,
@@ -148,6 +192,7 @@ typedef struct dt_history_item_t
   gchar *name;
   gboolean enabled;
   dt_develop_mask_mode_t mask_mode;
+  int multi_priority;
 } dt_history_item_t;
 
 /** returns the history name + label with markup */

@@ -996,6 +996,12 @@ static int32_t _control_flip_images_job_run(dt_job_t *job)
   for(; t && !_job_cancelled(job); t = g_list_next(t))
   {
     const dt_imgid_t imgid = GPOINTER_TO_INT(t->data);
+    if(total > 1 && dt_grouping_is_strip_overview(imgid))
+    {
+      fraction += 1.0 / total;
+      _update_progress(job, fraction, &prev_time);
+      continue;
+    }
     dt_image_flip(imgid, cw);
     dt_image_set_aspect_ratio(imgid, FALSE);
     fraction += 1.0 / total;

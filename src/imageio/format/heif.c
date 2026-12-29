@@ -751,7 +751,7 @@ static void compression_type_changed(GtkWidget *widget, gpointer user_data)
   // lossless mode is incompatible with reduced encoding quality or data loss
   // due to subsampling, so we hide these controls
   gtk_widget_set_visible(gui->quality, compression_type != HEIF_LOSSLESS);
-  gtk_widget_set_visible(gui->subsample, compression_type != HEIF_LOSSLESS);
+  gtk_widget_set_visible(gui->subsample, FALSE);
 }
 
 static void subsample_combobox_changed(GtkWidget *widget,
@@ -829,7 +829,7 @@ void gui_init(dt_imageio_module_format_t *self)
 
   // control conditional visibility
   gtk_widget_set_visible(gui->quality, compression_type != HEIF_LOSSLESS);
-  gtk_widget_set_visible(gui->subsample, compression_type != HEIF_LOSSLESS);
+  gtk_widget_set_visible(gui->subsample, FALSE);
   gtk_widget_set_no_show_all(gui->quality, TRUE);
   gtk_widget_set_no_show_all(gui->subsample, TRUE);
 

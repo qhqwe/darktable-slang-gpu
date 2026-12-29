@@ -739,8 +739,34 @@ static void _proxy_flip_apply(dt_iop_module_t *self, const dt_image_orientation_
   else if(action_mode == ORIENTATION_NULL)
   {
     dt_iop_flip_params_t *p = self->params;
+    const dt_image_orientation_t base_orient = dt_image_orientation(&self->dev->image_storage);
+    const dt_image_orientation_t old_orient =
+      (p->orientation == ORIENTATION_NULL) ? base_orient : p->orientation;
+
     p->orientation = ORIENTATION_NULL;
     dt_dev_add_history_item(darktable.develop, self, TRUE);
+
+    dt_develop_t *dev = darktable.develop;
+    dt_iop_module_t *cropper = dev->cropping.flip_handler;
+    if(old_orient != base_orient && cropper && dev->cropping.flip_callback)
+    {
+      dt_image_orientation_t cur = old_orient;
+      if((cur ^ base_orient) & ORIENTATION_SWAP_XY)
+      {
+        if(cur & ORIENTATION_SWAP_XY) cur ^= ORIENTATION_FLIP_X;
+        else                          cur ^= ORIENTATION_FLIP_Y;
+        cur ^= ORIENTATION_SWAP_XY;
+        dev->cropping.flip_callback(cropper, ORIENTATION_ROTATE_CW_90_DEG);
+      }
+      const dt_image_orientation_t h_bit =
+        (cur & ORIENTATION_SWAP_XY) ? ORIENTATION_FLIP_Y : ORIENTATION_FLIP_X;
+      const dt_image_orientation_t v_bit =
+        (cur & ORIENTATION_SWAP_XY) ? ORIENTATION_FLIP_X : ORIENTATION_FLIP_Y;
+      if((cur ^ base_orient) & h_bit)
+        dev->cropping.flip_callback(cropper, ORIENTATION_FLIP_HORIZONTALLY);
+      if((cur ^ base_orient) & v_bit)
+        dev->cropping.flip_callback(cropper, ORIENTATION_FLIP_VERTICALLY);
+    }
   }
 }
 

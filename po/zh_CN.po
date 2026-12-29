@@ -45014,3 +45014,276 @@ msgstr "浏览并跳转到磁盘上的任意文件夹"
 
 msgid "not active"
 msgstr "未启用"
+
+msgid "Change..."
+msgstr "更改..."
+
+msgid "Original folder"
+msgstr "原图目录"
+
+msgid "export location"
+msgstr "导出位置"
+
+msgid "custom folder"
+msgstr "指定文件夹"
+
+msgid "same folder"
+msgstr "相同文件夹"
+
+msgid "subfolder"
+msgstr "下一级文件夹"
+
+msgid "subfolder name"
+msgstr "文件夹名"
+
+msgid "Browse..."
+msgstr "选择..."
+
+msgctxt "hist_part"
+msgid "expand all"
+msgstr "展开全部"
+
+msgctxt "hist_part"
+msgid "collapse all"
+msgstr "折叠全部"
+
+msgctxt "hist_part"
+msgid "expand a module to copy or reset individual parameters"
+msgstr "展开模块可单独勾选子项（如仅复制片基色、透视或底片分割序列）"
+
+msgctxt "hist_part"
+msgid "film stock & inversion engine"
+msgstr "胶片类型与去色罩引擎"
+
+msgctxt "hist_part"
+msgid "film base color (Dmin)"
+msgstr "片基色（Dmin）"
+
+msgctxt "hist_part"
+msgid "dynamic range (Dmax)"
+msgstr "动态范围（Dmax）"
+
+msgctxt "hist_part"
+msgid "scan exposure bias"
+msgstr "扫描曝光偏移"
+
+msgctxt "hist_part"
+msgid "shadows color cast"
+msgstr "阴影色偏"
+
+msgctxt "hist_part"
+msgid "highlights white balance"
+msgstr "高光区白平衡"
+
+msgctxt "hist_part"
+msgid "contrast / paper grade"
+msgstr "画面反差 / 软裁切"
+
+msgctxt "hist_part"
+msgid "black level / paper black"
+msgstr "黑位实度"
+
+msgctxt "hist_part"
+msgid "exposure adjustment"
+msgstr "画面曝光调整"
+
+msgctxt "hist_part"
+msgid "highlight clean white (anti-cyan-green)"
+msgstr "高光洁白度（防青绿偏色）"
+
+msgctxt "hist_part"
+msgid "scanner light de-crosstalk"
+msgstr "扫描仪光源去串扰"
+
+msgctxt "hist_part"
+msgid "healed dust & scratch spots"
+msgstr "已修复灰尘与划痕点"
+
+msgctxt "hist_part"
+msgid "healing mode (heal / clone)"
+msgstr "修复模式（修复 / 仿制）"
+
+msgctxt "hist_part"
+msgid "edge feathering"
+msgstr "边缘羽化"
+
+msgctxt "hist_part"
+msgid "opacity"
+msgstr "不透明度"
+
+msgctxt "hist_part"
+msgid "dust detection sensitivity & size"
+msgstr "灰尘检测灵敏度与尺寸"
+
+msgctxt "hist_part"
+msgid "anti-Newton's rings"
+msgstr "抑制牛顿环"
+
+msgctxt "hist_part"
+msgid "IR layer alignment (X / Y)"
+msgstr "红外图层对齐（X / Y）"
+
+msgctxt "hist_part"
+msgid "red-leakage crosstalk compensation"
+msgstr "红通道串扰补偿"
+
+msgctxt "hist_part"
+msgid "grain restoration & shadow protection"
+msgstr "颗粒还原与暗部保护"
+
+msgctxt "hist_part"
+msgid "exposure"
+msgstr "曝光"
+
+msgctxt "hist_part"
+msgid "black level correction"
+msgstr "黑电平校正"
+
+msgctxt "hist_part"
+msgid "exposure mode & deflicker"
+msgstr "曝光模式与防闪烁"
+
+msgctxt "hist_part"
+msgid "global contrast, vibrance & saturation"
+msgstr "全局反差、自然饱和度与饱和度"
+
+msgctxt "hist_part"
+msgid "4-ways grading: global offset"
+msgstr "四向调色：全局偏移"
+
+msgctxt "hist_part"
+msgid "4-ways grading: shadows"
+msgstr "四向调色：阴影"
+
+msgctxt "hist_part"
+msgid "4-ways grading: mid-tones"
+msgstr "四向调色：中间调"
+
+msgctxt "hist_part"
+msgid "4-ways grading: highlights"
+msgstr "四向调色：高光"
+
+msgctxt "hist_part"
+msgid "per-zone chroma, saturation & brilliance"
+msgstr "分区色度、饱和度与明度"
+
+msgctxt "hist_part"
+msgid "tone curve nodes & shape"
+msgstr "曲线节点与形状"
+
+msgctxt "hist_part"
+msgid "color space & preserve colors"
+msgstr "色彩空间与保色模式"
+
+msgctxt "hist_part"
+msgid "input color profile"
+msgstr "输入色彩配置文件"
+
+msgctxt "hist_part"
+msgid "working color profile"
+msgstr "工作色彩配置文件"
+
+msgctxt "hist_part"
+msgid "gamut clipping & blue mapping"
+msgstr "色域裁切与蓝色映射"
+
+msgctxt "hist_part"
+msgid "chromatic adaptation & illuminant"
+msgstr "色适应与光源色温"
+
+msgctxt "hist_part"
+msgid "R / G / B channel mixer"
+msgstr "R / G / B 通道混合"
+
+msgctxt "hist_part"
+msgid "colorfulness & brightness mixer"
+msgstr "色彩度与亮度混合"
+
+msgctxt "hist_part"
+msgid "monochrome gray mixer"
+msgstr "黑白灰度混合"
+
+msgctxt "hist_part"
+msgid "white balance channel gains"
+msgstr "白平衡通道增益"
+
+msgctxt "hist_part"
+msgid "color calibration hand-off"
+msgstr "色彩校准衔接模式"
+
+msgctxt "hist_part"
+msgid "radius"
+msgstr "半径"
+
+msgctxt "hist_part"
+msgid "amount"
+msgstr "数量"
+
+msgctxt "hist_part"
+msgid "threshold"
+msgstr "阈值"
+
+msgctxt "hist_part"
+msgid "scene white & black relative exposure"
+msgstr "场景白/黑相对曝光"
+
+msgctxt "hist_part"
+msgid "contrast, latitude & toe/shoulder"
+msgstr "对比度、宽容度与趾肩曲线"
+
+msgctxt "hist_part"
+msgid "highlight reconstruction"
+msgstr "高光重构"
+
+msgctxt "hist_part"
+msgid "display target black & white luminance"
+msgstr "显示目标黑白亮度"
+
+msgctxt "hist_part"
+msgid "crop area (position & size)"
+msgstr "裁剪区域（位置与大小）"
+
+msgctxt "hist_part"
+msgid "crop aspect ratio"
+msgstr "裁剪宽高比"
+
+msgctxt "hist_part"
+msgid "90° rotation & flip orientation"
+msgstr "90° 旋转与翻转方向"
+
+msgctxt "hist_part"
+msgid "straighten / rotation angle"
+msgstr "拉直 / 旋转角度"
+
+msgctxt "hist_part"
+msgid "vertical perspective"
+msgstr "垂直透视"
+
+msgctxt "hist_part"
+msgid "horizontal perspective"
+msgstr "水平透视"
+
+msgctxt "hist_part"
+msgid "shear & aspect adjust"
+msgstr "剪切与纵横比微调"
+
+msgctxt "hist_part"
+msgid "lens model & auto-crop bounds"
+msgstr "镜头模型与自动裁剪边界"
+
+#, c-format
+msgctxt "hist_part"
+msgid "film strip split sequence (%d frames)"
+msgstr "底片分割序列（共 %d 格）"
+
+msgctxt "hist_part"
+msgid "core parameters / curve data"
+msgstr "核心参数 / 曲线数据"
+
+msgctxt "hist_part"
+msgid "all parameters"
+msgstr "全部参数"
+
+msgctxt "hist_part"
+msgid "mask & blending settings"
+msgstr "蒙版与混合模式设置"
