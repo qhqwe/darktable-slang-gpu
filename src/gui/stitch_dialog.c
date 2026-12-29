@@ -22,6 +22,7 @@
 #include "control/conf.h"
 #include "control/control.h"
 #include "control/jobs/control_jobs.h"
+#include "control/signal.h"
 #include "gui/gtk.h"
 
 #ifdef GDK_WINDOWING_QUARTZ
@@ -125,6 +126,7 @@ void dt_gui_stitch_dialog_run(GList *imgs)
     dt_conf_set_bool("plugins/lighttable/stitch/gain", p.gain_comp);
     dt_conf_set_bool("plugins/lighttable/stitch/copy_history", p.copy_history);
     dt_conf_set_int("plugins/lighttable/stitch/scale", p.scale_idx);
+    DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_PREFERENCES_CHANGE);
     dt_control_stitch_images(imgs, &p);
   }
   else

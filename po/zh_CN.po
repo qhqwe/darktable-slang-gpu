@@ -45351,8 +45351,8 @@ msgstr "所有扫描件必须来自同一扫描仪/相机且文件类型一致"
 msgid "could not write stitched image"
 msgstr "无法写入拼接图像"
 
-msgid "reframe|distortion|rotate|orientation|flip|mirror|perspective|keystone|straighten|split|strip|film|stitch"
-msgstr "裁剪|构图|失真|旋转|方向|翻转|镜像|透视|梯形|拉直|分割|底片|胶片|拼接|大画幅|stitch"
+msgid "reframe|distortion|rotate|orientation|flip|mirror|perspective|keystone|straighten|split|strip|film"
+msgstr "裁剪|构图|失真|旋转|方向|翻转|镜像|透视|梯形|拉直|分割|底片|胶片"
 
 msgid ""
 "stitch overlapping scans of one large format sheet into a single image.\n"
@@ -45363,3 +45363,6 @@ msgstr ""
 
 msgid "select at least two scans in the filmstrip (Ctrl/Cmd+click), then click stitch"
 msgstr "请先在底部胶片栏中按住 Ctrl/Cmd 选中至少两张扫描件，再点击拼接"
+
+msgid "select at least two scans in the filmstrip (Ctrl/Cmd+click)"
+msgstr "请先在底部胶片栏中按住 Ctrl/Cmd 选中至少两张扫描件"

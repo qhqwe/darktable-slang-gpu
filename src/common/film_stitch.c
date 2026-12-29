@@ -200,6 +200,63 @@ static void _stitch_progress_cb(void *user, double frac)
   dt_control_job_set_progress(ctx->job, v);
 }
 
+static float _read_tile_dpi(const char *path)
+{
+  if(!path || !path[0]) return 0.0f;
+
+  TIFFErrorHandler old_w = TIFFSetWarningHandler(NULL);
+  TIFFErrorHandler old_e = TIFFSetErrorHandler(NULL);
+
+#ifdef _WIN32
+  wchar_t *wpath = g_utf8_to_utf16(path, -1, NULL, NULL, NULL);
+  TIFF *tif = wpath ? TIFFOpenW(wpath, "r") : NULL;
+  g_free(wpath);
+#else
+  TIFF *tif = TIFFOpen(path, "r");
+#endif
+
+  float xres = 0.0f;
+  uint16_t unit = RESUNIT_INCH;
+  if(tif)
+  {
+    float main_xres = 0.0f;
+    uint16_t main_unit = RESUNIT_INCH;
+    if(TIFFGetField(tif, TIFFTAG_XRESOLUTION, &main_xres) && main_xres > 0.0f)
+    {
+      xres = main_xres;
+      if(TIFFGetField(tif, TIFFTAG_RESOLUTIONUNIT, &main_unit))
+        unit = main_unit;
+    }
+
+    uint16_t nsub = 0;
+    uint64_t *suboffs = NULL;
+    if(TIFFGetField(tif, TIFFTAG_SUBIFD, &nsub, &suboffs) && nsub > 0 && suboffs)
+    {
+      if(TIFFSetSubDirectory(tif, suboffs[0]))
+      {
+        float sub_xres = 0.0f;
+        uint16_t sub_unit = RESUNIT_INCH;
+        if(TIFFGetField(tif, TIFFTAG_XRESOLUTION, &sub_xres) && sub_xres > 0.0f)
+        {
+          xres = sub_xres;
+          unit = RESUNIT_INCH;
+          if(TIFFGetField(tif, TIFFTAG_RESOLUTIONUNIT, &sub_unit))
+            unit = sub_unit;
+        }
+      }
+    }
+    TIFFClose(tif);
+  }
+
+  TIFFSetWarningHandler(old_w);
+  TIFFSetErrorHandler(old_e);
+
+  if(xres > 0.0f && unit == RESUNIT_CENTIMETER)
+    xres *= 2.54f;
+
+  return (xres >= 50.0f && xres <= 20000.0f) ? xres : 0.0f;
+}
+
 static int _load_tile_linear(const dt_imgid_t imgid,
                              const double scale,
                              float **out_rgb,
@@ -361,6 +418,7 @@ static int _load_tile_linear(const dt_imgid_t imgid,
   dt_dev_pixelpipe_cleanup(&pipe);
   dt_mipmap_cache_release(&mbuf);
   dt_dev_cleanup(&dev);
+  dt_mipmap_cache_evict_at_size(imgid, DT_MIPMAP_FULL);
   return 0;
 }
 
@@ -369,20 +427,23 @@ static int _write_stitched_tiff(const char *filename,
                                 const int w,
                                 const int h,
                                 const dt_image_t *ref_img,
+                                const float out_dpi,
                                 const void *exif_blob,
                                 const int exif_len)
 {
-#ifdef _WIN32
-  wchar_t *wfilename = g_utf8_to_utf16(filename, -1, NULL, NULL, NULL);
-  TIFF *tif = wfilename ? TIFFOpenW(wfilename, "wb") : NULL;
-  g_free(wfilename);
-#else
-  TIFF *tif = TIFFOpen(filename, "wb");
-#endif
-  if(!tif) return 1;
-
   const gboolean is_hdr = ref_img && ((ref_img->flags & DT_IMAGE_HDR) != 0);
   const uint16_t bps = is_hdr ? 32 : 16;
+  const uint64_t est_bytes = (uint64_t)w * (uint64_t)h * 3ULL * (uint64_t)(bps / 8);
+  const char *open_mode = (est_bytes > 3500000000ULL) ? "wb8" : "wb";
+
+#ifdef _WIN32
+  wchar_t *wfilename = g_utf8_to_utf16(filename, -1, NULL, NULL, NULL);
+  TIFF *tif = wfilename ? TIFFOpenW(wfilename, open_mode) : NULL;
+  g_free(wfilename);
+#else
+  TIFF *tif = TIFFOpen(filename, open_mode);
+#endif
+  if(!tif) return 1;
 
   TIFFSetField(tif, TIFFTAG_IMAGEWIDTH, (uint32_t)w);
   TIFFSetField(tif, TIFFTAG_IMAGELENGTH, (uint32_t)h);
@@ -392,7 +453,14 @@ static int _write_stitched_tiff(const char *filename,
   TIFFSetField(tif, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_RGB);
   TIFFSetField(tif, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
   TIFFSetField(tif, TIFFTAG_COMPRESSION, COMPRESSION_ADOBE_DEFLATE);
-  TIFFSetField(tif, TIFFTAG_ROWSPERSTRIP, (uint32_t)TIFFDefaultStripSize(tif, (uint32_t)w * 3));
+  TIFFSetField(tif, TIFFTAG_ROWSPERSTRIP, (uint32_t)(h < 64 ? h : 64));
+
+  if(out_dpi > 0.0f)
+  {
+    TIFFSetField(tif, TIFFTAG_XRESOLUTION, out_dpi);
+    TIFFSetField(tif, TIFFTAG_YRESOLUTION, out_dpi);
+    TIFFSetField(tif, TIFFTAG_RESOLUTIONUNIT, (uint16_t)RESUNIT_INCH);
+  }
 
   if(ref_img && ref_img->profile && ref_img->profile_size > 0)
     TIFFSetField(tif, TIFFTAG_ICCPROFILE, (uint32_t)ref_img->profile_size, ref_img->profile);
@@ -504,6 +572,46 @@ int32_t dt_film_stitch_execute(struct _dt_job_t *job,
   for(GList *l = imgs; l && idx < STITCH_MAX_TILES; l = g_list_next(l))
     ids[idx++] = GPOINTER_TO_INT(l->data);
 
+  /* Read per-tile DPI to normalize mixed-DPI strip scans to common physical scale */
+  float tile_dpi[STITCH_MAX_TILES] = { 0.0f };
+  double tile_scale[STITCH_MAX_TILES];
+  gboolean all_dpi_valid = TRUE;
+  float min_dpi = 0.0f;
+  float max_dpi = 0.0f;
+  for(int i = 0; i < n; i++)
+  {
+    tile_scale[i] = scale;
+    char tpath[PATH_MAX] = { 0 };
+    gboolean tcache = TRUE;
+    dt_image_full_path(ids[i], tpath, sizeof(tpath), &tcache);
+    tile_dpi[i] = _read_tile_dpi(tpath);
+    if(tile_dpi[i] <= 0.0f)
+    {
+      all_dpi_valid = FALSE;
+    }
+    else if(i == 0 || min_dpi <= 0.0f)
+    {
+      min_dpi = tile_dpi[i];
+      max_dpi = tile_dpi[i];
+    }
+    else
+    {
+      if(tile_dpi[i] < min_dpi) min_dpi = tile_dpi[i];
+      if(tile_dpi[i] > max_dpi) max_dpi = tile_dpi[i];
+    }
+  }
+
+  float out_dpi = 0.0f;
+  if(all_dpi_valid && min_dpi > 0.0f)
+  {
+    if(max_dpi / min_dpi > 1.01f)
+    {
+      for(int i = 0; i < n; i++)
+        tile_scale[i] = scale * ((double)min_dpi / (double)tile_dpi[i]);
+    }
+    out_dpi = min_dpi * (float)scale;
+  }
+
   /* Pre-load memory estimate */
   size_t est_tile_bytes = 0;
   gboolean is_raw = FALSE;
@@ -515,8 +623,8 @@ int32_t dt_film_stitch_execute(struct _dt_job_t *job,
       if(i == 0) is_raw = dt_image_is_raw(im);
       const size_t w = (size_t)MAX(1, im->width > 0 ? im->width : im->p_width);
       const size_t h = (size_t)MAX(1, im->height > 0 ? im->height : im->p_height);
-      const size_t sw = (size_t)llround((double)w * scale);
-      const size_t sh = (size_t)llround((double)h * scale);
+      const size_t sw = (size_t)llround((double)w * tile_scale[i]);
+      const size_t sh = (size_t)llround((double)h * tile_scale[i]);
       est_tile_bytes += sw * sh * 12u;
       dt_image_cache_read_release(im);
     }
@@ -539,7 +647,7 @@ int32_t dt_film_stitch_execute(struct _dt_job_t *job,
       goto cleanup;
 
     int tw = 0, th = 0;
-    const int rc = _load_tile_linear(ids[i], scale, &tile_bufs[i], &tw, &th);
+    const int rc = _load_tile_linear(ids[i], tile_scale[i], &tile_bufs[i], &tw, &th);
     if(rc != 0 || !tile_bufs[i])
     {
       if(rc == 3)
@@ -625,9 +733,12 @@ int32_t dt_film_stitch_execute(struct _dt_job_t *job,
   dt_image_full_path(ref_id, ref_path, sizeof(ref_path), &ref_cache);
 
   /* Warm up FULL mipmap so raw metadata on ref_id is populated */
-  dt_mipmap_buffer_t warmup;
-  dt_mipmap_cache_get(&warmup, ref_id, DT_MIPMAP_FULL, DT_MIPMAP_BLOCKING, 'r');
-  dt_mipmap_cache_release(&warmup);
+  if(is_raw)
+  {
+    dt_mipmap_buffer_t warmup;
+    dt_mipmap_cache_get(&warmup, ref_id, DT_MIPMAP_FULL, DT_MIPMAP_BLOCKING, 'r');
+    dt_mipmap_cache_release(&warmup);
+  }
 
   uint8_t *exif_blob = NULL;
   const int exif_len = dt_exif_read_blob(&exif_blob, ref_path, ref_id, FALSE, ow, oh, is_raw);
@@ -639,7 +750,7 @@ int32_t dt_film_stitch_execute(struct _dt_job_t *job,
     if(is_raw)
       write_rc = dt_imageio_dng_write_linear(out_path, out_rgb, ow, oh, ref_img, exif_blob, exif_len, NULL);
     else
-      write_rc = _write_stitched_tiff(out_path, out_rgb, ow, oh, ref_img, exif_blob, exif_len);
+      write_rc = _write_stitched_tiff(out_path, out_rgb, ow, oh, ref_img, out_dpi, exif_blob, exif_len);
     dt_image_cache_read_release(ref_img);
   }
   free(exif_blob);
