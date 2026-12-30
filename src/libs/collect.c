@@ -581,6 +581,15 @@ error:
 static gchar *_folder_plain_path(const char *text);
 int _combo_get_active_collection(GtkWidget *combo);
 
+static void _collect_clear_anchor(dt_lib_collect_t *d)
+{
+  if(d && d->anchor_path)
+  {
+    gtk_tree_path_free(d->anchor_path);
+    d->anchor_path = NULL;
+  }
+}
+
 static void _collect_update_delete_btn(dt_lib_collect_t *d)
 {
   if(!d || !d->delete_folders_btn) return;
@@ -623,6 +632,9 @@ static void _collect_delete_selected_folders(dt_lib_collect_t *d)
     return;
   }
 
+  const int prop = _combo_get_active_collection(d->rule[d->active_rule].combo);
+  const gboolean is_tree_mode = (prop == DT_COLLECTION_PROP_FOLDERS);
+
   GList *folders = NULL;
   GList *names = NULL;
   for(GList *l = paths; l; l = g_list_next(l))
@@ -637,7 +649,10 @@ static void _collect_delete_selected_folders(dt_lib_collect_t *d)
                          DT_LIB_COLLECT_COL_TEXT, &disp, -1);
       gchar *plain = _folder_plain_path(raw_path);
       g_free(raw_path);
-      if(plain && plain[0])
+      const size_t plen = plain ? strlen(plain) : 0;
+      const gboolean is_drive_root = (plen == 2 && plain[1] == ':')
+                                     || (plen == 3 && plain[1] == ':' && (plain[2] == '/' || plain[2] == '\\'));
+      if(plain && plain[0] && g_strcmp0(plain, G_DIR_SEPARATOR_S) != 0 && !is_drive_root)
       {
         folders = g_list_prepend(folders, plain);
         names = g_list_prepend(names, disp ? disp : g_strdup(plain));
@@ -661,30 +676,66 @@ static void _collect_delete_selected_folders(dt_lib_collect_t *d)
 
   GHashTable *seen = g_hash_table_new(g_direct_hash, g_direct_equal);
   GList *imgs = NULL;
+  int n_child_rolls = 0;
   for(GList *f = folders; f; f = g_list_next(f))
   {
     const char *fp = (const char *)f->data;
-    gchar *child_pat = g_strconcat(fp, G_DIR_SEPARATOR_S, "%", NULL);
     sqlite3_stmt *stmt = NULL;
-    DT_DEBUG_SQLITE3_PREPARE_V2(
-        dt_database_get(darktable.db),
-        "SELECT DISTINCT mi.id FROM main.images AS mi"
-        " JOIN main.film_rolls AS fr ON mi.film_id = fr.id"
-        " WHERE fr.folder = ?1 OR fr.folder LIKE ?2",
-        -1, &stmt, NULL);
-    DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 1, fp, -1, SQLITE_TRANSIENT);
-    DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 2, child_pat, -1, SQLITE_TRANSIENT);
-    while(sqlite3_step(stmt) == SQLITE_ROW)
+    if(is_tree_mode)
     {
-      const dt_imgid_t iid = (dt_imgid_t)sqlite3_column_int(stmt, 0);
-      if(dt_is_valid_imgid(iid) && !g_hash_table_contains(seen, GINT_TO_POINTER(iid)))
+      gchar *child_prefix = g_strconcat(fp, G_DIR_SEPARATOR_S, NULL);
+      DT_DEBUG_SQLITE3_PREPARE_V2(
+          dt_database_get(darktable.db),
+          "SELECT DISTINCT mi.id FROM main.images AS mi"
+          " JOIN main.film_rolls AS fr ON mi.film_id = fr.id"
+          " WHERE fr.folder = ?1 OR substr(fr.folder, 1, length(?2)) = ?2",
+          -1, &stmt, NULL);
+      DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 1, fp, -1, SQLITE_TRANSIENT);
+      DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 2, child_prefix, -1, SQLITE_TRANSIENT);
+      while(sqlite3_step(stmt) == SQLITE_ROW)
       {
-        g_hash_table_add(seen, GINT_TO_POINTER(iid));
-        imgs = g_list_prepend(imgs, GINT_TO_POINTER(iid));
+        const dt_imgid_t iid = (dt_imgid_t)sqlite3_column_int(stmt, 0);
+        if(dt_is_valid_imgid(iid) && !g_hash_table_contains(seen, GINT_TO_POINTER(iid)))
+        {
+          g_hash_table_add(seen, GINT_TO_POINTER(iid));
+          imgs = g_list_prepend(imgs, GINT_TO_POINTER(iid));
+        }
       }
+      sqlite3_finalize(stmt);
+
+      sqlite3_stmt *cstmt = NULL;
+      DT_DEBUG_SQLITE3_PREPARE_V2(
+          dt_database_get(darktable.db),
+          "SELECT COUNT(DISTINCT id) FROM main.film_rolls"
+          " WHERE substr(folder, 1, length(?2)) = ?2 AND folder != ?1",
+          -1, &cstmt, NULL);
+      DT_DEBUG_SQLITE3_BIND_TEXT(cstmt, 1, fp, -1, SQLITE_TRANSIENT);
+      DT_DEBUG_SQLITE3_BIND_TEXT(cstmt, 2, child_prefix, -1, SQLITE_TRANSIENT);
+      if(sqlite3_step(cstmt) == SQLITE_ROW)
+        n_child_rolls += sqlite3_column_int(cstmt, 0);
+      sqlite3_finalize(cstmt);
+      g_free(child_prefix);
     }
-    sqlite3_finalize(stmt);
-    g_free(child_pat);
+    else
+    {
+      DT_DEBUG_SQLITE3_PREPARE_V2(
+          dt_database_get(darktable.db),
+          "SELECT DISTINCT mi.id FROM main.images AS mi"
+          " JOIN main.film_rolls AS fr ON mi.film_id = fr.id"
+          " WHERE fr.folder = ?1",
+          -1, &stmt, NULL);
+      DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 1, fp, -1, SQLITE_TRANSIENT);
+      while(sqlite3_step(stmt) == SQLITE_ROW)
+      {
+        const dt_imgid_t iid = (dt_imgid_t)sqlite3_column_int(stmt, 0);
+        if(dt_is_valid_imgid(iid) && !g_hash_table_contains(seen, GINT_TO_POINTER(iid)))
+        {
+          g_hash_table_add(seen, GINT_TO_POINTER(iid));
+          imgs = g_list_prepend(imgs, GINT_TO_POINTER(iid));
+        }
+      }
+      sqlite3_finalize(stmt);
+    }
   }
   g_hash_table_destroy(seen);
   imgs = g_list_reverse(imgs);
@@ -702,15 +753,37 @@ static void _collect_delete_selected_folders(dt_lib_collect_t *d)
   if(n_folders > 5)
     g_string_append_printf(preview, "\n  ...");
 
+  gchar *question = NULL;
+  if(n_folders == 1)
+  {
+    if(is_tree_mode && n_child_rolls > 0)
+      question = g_strdup_printf(
+          ngettext("delete the selected folder and %d subfolder (%d photos total)?",
+                   "delete the selected folder and %d subfolders (%d photos total)?",
+                   n_child_rolls),
+          n_child_rolls, n_imgs);
+    else
+      question = g_strdup_printf(
+          ngettext("delete the selected folder (%d photo)?",
+                   "delete the selected folder (%d photos)?",
+                   n_imgs),
+          n_imgs);
+  }
+  else
+  {
+    question = g_strdup_printf(
+        _("delete %d selected folders (%d photos total)?"),
+        n_folders, n_imgs);
+  }
+
   GtkWidget *win = dt_ui_main_window(darktable.gui->ui);
   GtkWidget *dialog = gtk_message_dialog_new(
       GTK_WINDOW(win),
       GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
       GTK_MESSAGE_QUESTION,
       GTK_BUTTONS_NONE,
-      ngettext("delete the selected folder (%d photo)?",
-               "delete %d selected folders (%d photos total)?", n_folders),
-      n_folders == 1 ? n_imgs : n_folders, n_imgs);
+      "%s", question);
+  g_free(question);
 #ifdef GDK_WINDOWING_QUARTZ
   dt_osx_disallow_fullscreen(dialog);
 #endif
@@ -750,19 +823,34 @@ static void _collect_delete_selected_folders(dt_lib_collect_t *d)
     for(GList *f = folders; f; f = g_list_next(f))
     {
       const char *fp = (const char *)f->data;
-      gchar *child_pat = g_strconcat(fp, G_DIR_SEPARATOR_S, "%", NULL);
       sqlite3_stmt *stmt = NULL;
-      DT_DEBUG_SQLITE3_PREPARE_V2(
-          dt_database_get(darktable.db),
-          "DELETE FROM main.film_rolls"
-          " WHERE (folder = ?1 OR folder LIKE ?2)"
-          " AND id NOT IN (SELECT DISTINCT film_id FROM main.images)",
-          -1, &stmt, NULL);
-      DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 1, fp, -1, SQLITE_TRANSIENT);
-      DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 2, child_pat, -1, SQLITE_TRANSIENT);
-      sqlite3_step(stmt);
-      sqlite3_finalize(stmt);
-      g_free(child_pat);
+      if(is_tree_mode)
+      {
+        gchar *child_prefix = g_strconcat(fp, G_DIR_SEPARATOR_S, NULL);
+        DT_DEBUG_SQLITE3_PREPARE_V2(
+            dt_database_get(darktable.db),
+            "DELETE FROM main.film_rolls"
+            " WHERE (folder = ?1 OR substr(folder, 1, length(?2)) = ?2)"
+            " AND id NOT IN (SELECT DISTINCT film_id FROM main.images)",
+            -1, &stmt, NULL);
+        DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 1, fp, -1, SQLITE_TRANSIENT);
+        DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 2, child_prefix, -1, SQLITE_TRANSIENT);
+        sqlite3_step(stmt);
+        sqlite3_finalize(stmt);
+        g_free(child_prefix);
+      }
+      else
+      {
+        DT_DEBUG_SQLITE3_PREPARE_V2(
+            dt_database_get(darktable.db),
+            "DELETE FROM main.film_rolls"
+            " WHERE folder = ?1"
+            " AND id NOT IN (SELECT DISTINCT film_id FROM main.images)",
+            -1, &stmt, NULL);
+        DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 1, fp, -1, SQLITE_TRANSIENT);
+        sqlite3_step(stmt);
+        sqlite3_finalize(stmt);
+      }
     }
     if(imgs)
     {
@@ -782,6 +870,7 @@ static void _collect_delete_selected_folders(dt_lib_collect_t *d)
       for(GList *f = folders; f; f = g_list_next(f))
         (void)g_rmdir((const char *)f->data);
     }
+    _collect_clear_anchor(d);
   }
   else
   {
@@ -1006,8 +1095,11 @@ static void view_onButtonPressed_cb(GtkGestureSingle *gesture, int n_press,
    * gesture never sees it: a double-click then toggles exactly once (on the
    * first release) with no flicker, while every later press of a longer
    * burst is still handled by the internal gesture and keeps responding. */
+  const gboolean is_folder_rule = (d->view_rule == DT_COLLECTION_PROP_FILMROLL
+                                   || d->view_rule == DT_COLLECTION_PROP_FOLDERS);
+
   const gboolean arrow_second_press = n_press == 2 && plain_primary && over_arrow;
-  if(arrow_second_press)
+  if(arrow_second_press || (is_folder_rule && plain_primary && !over_arrow && path))
   {
     GdkEventSequence *sequence = gtk_gesture_single_get_current_sequence(GTK_GESTURE_SINGLE(gesture));
     gtk_gesture_set_sequence_state(GTK_GESTURE(gesture), sequence, GTK_EVENT_SEQUENCE_CLAIMED);
@@ -1027,8 +1119,6 @@ static void view_onButtonPressed_cb(GtkGestureSingle *gesture, int n_press,
 
   // case of a range selection
   GtkTreeSelection *selection = gtk_tree_view_get_selection(GTK_TREE_VIEW(treeview));
-  const gboolean is_folder_rule = (d->view_rule == DT_COLLECTION_PROP_FILMROLL
-                                   || d->view_rule == DT_COLLECTION_PROP_FOLDERS);
 
   if(get_path && is_folder_rule)
   {
@@ -1127,8 +1217,9 @@ static void view_onButtonPressed_cb(GtkGestureSingle *gesture, int n_press,
   }
 
   // case of a context-menu (folder/filmroll)
-  if(((d->view_rule == DT_COLLECTION_PROP_FOLDERS)
-      || (d->view_rule == DT_COLLECTION_PROP_FILMROLL))
+  if(get_path
+     && ((d->view_rule == DT_COLLECTION_PROP_FOLDERS)
+         || (d->view_rule == DT_COLLECTION_PROP_FILMROLL))
      && (n_press == 1 && button == GDK_BUTTON_SECONDARY)
      && !(dt_modifier_is(mod_state, GDK_SHIFT_MASK)
           || dt_modifier_is(mod_state, GDK_CONTROL_MASK)))
@@ -2294,6 +2385,7 @@ static void _tree_view(dt_lib_collect_rule_t *dr)
 
   // we update tree expansion and selection
   gtk_tree_selection_unselect_all(gtk_tree_view_get_selection(d->view));
+  _collect_clear_anchor(d);
   gtk_tree_view_collapse_all(d->view);
 
   // prepare datetime entry data
@@ -3016,6 +3108,7 @@ static void _list_view(dt_lib_collect_rule_t *dr)
   }
   // we update list selection
   gtk_tree_selection_unselect_all(gtk_tree_view_get_selection(d->view));
+  _collect_clear_anchor(d);
 
   if(property == DT_COLLECTION_PROP_APERTURE
      || property == DT_COLLECTION_PROP_FOCAL_LENGTH
@@ -4650,6 +4743,7 @@ static void _collect_tab_toggled(GtkToggleButton *btn, dt_lib_module_t *self)
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(d->tab_filmroll_btn), !is_tree);
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(d->tab_folders_btn), is_tree);
   d->updating_tabs = FALSE;
+  _collect_clear_anchor(d);
   d->active_rule = 0;
   _combo_set_active_collection(d->rule[0].combo,
                                is_tree ? DT_COLLECTION_PROP_FOLDERS : DT_COLLECTION_PROP_FILMROLL);

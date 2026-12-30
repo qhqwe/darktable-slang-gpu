@@ -17,6 +17,7 @@
 */
 
 #include "gui/stitch_dialog.h"
+#include "bauhaus/bauhaus.h"
 #include "common/darktable.h"
 #include "common/film_stitch.h"
 #include "control/conf.h"
@@ -97,17 +98,13 @@ void dt_gui_stitch_dialog_run(GList *imgs)
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(chk_hist), def_hist);
   gtk_box_pack_start(GTK_BOX(vbox), chk_hist, FALSE, FALSE, 0);
 
-  GtkWidget *scale_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, DT_PIXEL_APPLY_DPI(8));
-  GtkWidget *lbl_scale = gtk_label_new(_("output size"));
-  gtk_label_set_xalign(GTK_LABEL(lbl_scale), 0.0f);
-  GtkWidget *cmb_scale = gtk_combo_box_text_new();
-  gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(cmb_scale), "100%");
-  gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(cmb_scale), "75%");
-  gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(cmb_scale), "50%");
-  gtk_combo_box_set_active(GTK_COMBO_BOX(cmb_scale), def_scale);
-  gtk_box_pack_start(GTK_BOX(scale_row), lbl_scale, FALSE, FALSE, 0);
-  gtk_box_pack_start(GTK_BOX(scale_row), cmb_scale, TRUE, TRUE, 0);
-  gtk_box_pack_start(GTK_BOX(vbox), scale_row, FALSE, FALSE, 0);
+  GtkWidget *cmb_scale = dt_bauhaus_combobox_new(NULL);
+  dt_bauhaus_widget_set_label(cmb_scale, NULL, N_("output size"));
+  dt_bauhaus_combobox_add(cmb_scale, "100%");
+  dt_bauhaus_combobox_add(cmb_scale, "75%");
+  dt_bauhaus_combobox_add(cmb_scale, "50%");
+  dt_bauhaus_combobox_set(cmb_scale, def_scale);
+  gtk_box_pack_start(GTK_BOX(vbox), cmb_scale, FALSE, FALSE, 0);
 
   gtk_widget_show_all(dialog);
   const gint resp = gtk_dialog_run(GTK_DIALOG(dialog));
@@ -116,7 +113,7 @@ void dt_gui_stitch_dialog_run(GList *imgs)
     .allow_rotation = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(chk_rot)),
     .gain_comp = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(chk_gain)),
     .copy_history = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(chk_hist)),
-    .scale_idx = CLAMP(gtk_combo_box_get_active(GTK_COMBO_BOX(cmb_scale)), 0, 2)
+    .scale_idx = CLAMP(dt_bauhaus_combobox_get(cmb_scale), 0, 2)
   };
   gtk_widget_destroy(dialog);
 

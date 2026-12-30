@@ -139,6 +139,26 @@ int dt_imageio_dng_write_linear(const char *filename,
                                 int exif_len,
                                 const dt_imageio_dng_preview_t *preview);
 
+typedef int (*dt_imageio_dng_write_band_fn)(void *wctx,
+                                            int y0,
+                                            int num_rows,
+                                            const float *rgb_rows);
+
+typedef int (*dt_imageio_dng_produce_fn)(void *pctx,
+                                         dt_imageio_dng_write_band_fn write_band,
+                                         void *wctx);
+
+// Streaming variant of dt_imageio_dng_write_linear: produces and writes bands
+// on the fly without requiring the entire full-resolution float RGB buffer in RAM.
+int dt_imageio_dng_write_linear_stream(const char *filename,
+                                       int width,
+                                       int height,
+                                       const struct dt_image_t *img,
+                                       const void *exif_blob,
+                                       int exif_len,
+                                       dt_imageio_dng_produce_fn produce_fn,
+                                       void *produce_ctx);
+
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent

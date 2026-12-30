@@ -2566,6 +2566,7 @@ void dt_iop_commit_params(dt_iop_module_t *module,
     }
   }
 
+  piece->extra_hash = 0;
   module->commit_params(module, params, pipe, piece);
 
   dt_hash_t phash = DT_INVALID_HASH;
@@ -2575,6 +2576,8 @@ void dt_iop_commit_params(dt_iop_module_t *module,
     phash = dt_hash(DT_INITHASH, &module->so->op, strlen(module->so->op));
     phash = dt_hash(phash, &module->instance, sizeof(int32_t));
     phash = dt_hash(phash, params, module->params_size);
+    if(piece->extra_hash)
+      phash = dt_hash(phash, &piece->extra_hash, sizeof(dt_hash_t));
 
     if(is_blending)
     {

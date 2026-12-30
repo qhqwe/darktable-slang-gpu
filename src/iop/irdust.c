@@ -1154,7 +1154,6 @@ void commit_params(dt_iop_module_t *self,
                    dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
-  (void)self;
   const dt_iop_irdust_params_t *p = (const dt_iop_irdust_params_t *)p1;
   dt_iop_irdust_data_t *d = (dt_iop_irdust_data_t *)piece->data;
   *d = *p;
@@ -1165,6 +1164,11 @@ void commit_params(dt_iop_module_t *self,
 
   /* No OpenCL kernel exists; GPU runs via Khronos Slang Metal/Vulkan process_gpu */
   piece->process_cl_ready = FALSE;
+
+  const int32_t dm = _irdust_query_display_mode(self, pipe);
+  piece->extra_hash = (dm != (int32_t)DT_IRDUST_DISPLAY_RESULT)
+                        ? dt_hash(DT_INITHASH, &dm, sizeof(dm))
+                        : 0;
 }
 
 void init_pipe(dt_iop_module_t *self,
@@ -1354,12 +1358,24 @@ void gui_reset(dt_iop_module_t *self)
   if(!g) return;
 
   dt_iop_gui_enter_critical_section(self);
+  const gboolean was_preview = (g->display_mode != DT_IRDUST_DISPLAY_RESULT);
   g->display_mode = DT_IRDUST_DISPLAY_RESULT;
   dt_iop_gui_leave_critical_section(self);
 
   ++darktable.gui->reset;
   dt_bauhaus_combobox_set(g->preview_combo, (int)DT_IRDUST_DISPLAY_RESULT);
   --darktable.gui->reset;
+
+  if(was_preview && self->dev)
+  {
+    if(self->dev->full.pipe)
+    {
+      const uint32_t ord = (self->iop_order < 0) ? 0u : (uint32_t)self->iop_order;
+      if(ord < self->dev->full.pipe->cache_obsolete_order)
+        self->dev->full.pipe->cache_obsolete_order = ord;
+    }
+    dt_dev_pixelpipe_screen_cache_clear(self->dev->image_storage.id);
+  }
 }
 
 void gui_update(dt_iop_module_t *self)

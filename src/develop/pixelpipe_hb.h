@@ -136,6 +136,10 @@ typedef struct dt_dev_pixelpipe_iop_t
   // renderer never reads the GUI's set from a worker thread
   dt_dev_refine_bypass_t refine_bypass;
 
+  // optional hash of runtime-committed non-param state (e.g. live diagnostic
+  // preview mode or preference-driven scanner matrix)
+  dt_hash_t extra_hash;
+
   // see dt_dev_pixelpipe_linear_t
   dt_dev_pixelpipe_linear_t linear;
 } dt_dev_pixelpipe_iop_t;

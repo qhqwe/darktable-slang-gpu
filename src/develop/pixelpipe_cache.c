@@ -141,6 +141,13 @@ static dt_hash_t _dev_pixelpipe_cache_basichash(dt_dev_pixelpipe_t *pipe,
     if(!skipped && included)
     {
       hash = dt_hash(hash, &piece->hash, sizeof(piece->hash));
+      if(roi && dt_pipe_is_full(pipe))
+      {
+        hash = dt_hash(hash, &piece->module->request_mask_display,
+                       sizeof(piece->module->request_mask_display));
+        hash = dt_hash(hash, &piece->module->suppress_mask,
+                       sizeof(piece->module->suppress_mask));
+      }
       if(piece->module->request_color_pick != DT_REQUEST_COLORPICK_OFF && roi)
       {
         if(darktable.lib->proxy.colorpicker.primary_sample->size == DT_LIB_COLORPICKER_SIZE_BOX)
@@ -409,6 +416,8 @@ void dt_dev_pixelpipe_cache_invalidate_later(dt_dev_pixelpipe_t *pipe,
   }
 
   pipe->bcache_hash = DT_INVALID_HASH;
+  if(pipe && (pipe->type & DT_DEV_PIXELPIPE_FULL))
+    dt_dev_pixelpipe_screen_cache_clear(pipe->image.id);
   if(invalidated)
     dt_print_pipe(DT_DEBUG_PIPE,
     order ? "pipecache invalidate" : "pipecache flush",

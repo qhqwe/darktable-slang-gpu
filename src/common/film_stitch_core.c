@@ -326,32 +326,84 @@ static int _detect_active_box(const dt_stitch_tile_t *tile, _active_box_t *out)
   float *luma = (float *)malloc((size_t)pw * ph * sizeof(float));
   if(!luma) return 0;
 
+  if(tile->rgb)
+  {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 16)
 #endif
-  for(int py = 0; py < ph; py++)
-  {
-    const int sy0 = py * step;
-    const int sy1 = (sy0 + step < th) ? (sy0 + step) : th;
-    for(int px = 0; px < pw; px++)
+    for(int py = 0; py < ph; py++)
     {
-      const int sx0 = px * step;
-      const int sx1 = (sx0 + step < tw) ? (sx0 + step) : tw;
-      double acc = 0.0;
-      int cnt = 0;
-      for(int sy = sy0; sy < sy1; sy++)
+      const int sy0 = py * step;
+      const int sy1 = (sy0 + step < th) ? (sy0 + step) : th;
+      for(int px = 0; px < pw; px++)
       {
-        const float *row = tile->rgb + ((size_t)sy * tw + sx0) * 3;
-        for(int sx = sx0; sx < sx1; sx++)
+        const int sx0 = px * step;
+        const int sx1 = (sx0 + step < tw) ? (sx0 + step) : tw;
+        double acc = 0.0;
+        int cnt = 0;
+        for(int sy = sy0; sy < sy1; sy++)
         {
-          acc += (double)row[0] + (double)row[1] + (double)row[2];
-          row += 3;
-          cnt++;
+          const float *row = tile->rgb + ((size_t)sy * tw + sx0) * 3;
+          for(int sx = sx0; sx < sx1; sx++)
+          {
+            acc += (double)row[0] + (double)row[1] + (double)row[2];
+            row += 3;
+            cnt++;
+          }
         }
+        const float v = cnt > 0 ? (float)(acc / (3.0 * (double)cnt)) : 0.0f;
+        luma[(size_t)py * pw + px] = v > 0.0f ? v : 0.0f;
       }
-      const float v = cnt > 0 ? (float)(acc / (3.0 * (double)cnt)) : 0.0f;
-      luma[(size_t)py * pw + px] = v > 0.0f ? v : 0.0f;
     }
+  }
+  else
+  {
+    if(!tile->read_rows)
+    {
+      free(luma);
+      return 0;
+    }
+    float *strip = (float *)malloc((size_t)step * (size_t)tw * 3 * sizeof(float));
+    if(!strip)
+    {
+      free(luma);
+      return 0;
+    }
+    for(int py = 0; py < ph; py++)
+    {
+      const int sy0 = py * step;
+      const int sy1 = (sy0 + step < th) ? (sy0 + step) : th;
+      const int nrows = sy1 - sy0;
+      if(tile->read_rows(tile->row_ctx, sy0, nrows, strip) != 0)
+      {
+        free(strip);
+        free(luma);
+        return 0;
+      }
+#ifdef _OPENMP
+#pragma omp parallel for
+#endif
+      for(int px = 0; px < pw; px++)
+      {
+        const int sx0 = px * step;
+        const int sx1 = (sx0 + step < tw) ? (sx0 + step) : tw;
+        double acc = 0.0;
+        int cnt = 0;
+        for(int sy = 0; sy < nrows; sy++)
+        {
+          const float *row = strip + ((size_t)sy * tw + sx0) * 3;
+          for(int sx = sx0; sx < sx1; sx++)
+          {
+            acc += (double)row[0] + (double)row[1] + (double)row[2];
+            row += 3;
+            cnt++;
+          }
+        }
+        const float v = cnt > 0 ? (float)(acc / (3.0 * (double)cnt)) : 0.0f;
+        luma[(size_t)py * pw + px] = v > 0.0f ? v : 0.0f;
+      }
+    }
+    free(strip);
   }
 
   /* Interior 60% x 60% reference 80th percentile */
@@ -715,54 +767,138 @@ static int _build_feature_proxy(const dt_stitch_tile_t *src,
   ry1 = _clampi(ry1, ry0 + 1, ph);
 
   /* Downsample full RGB if requested, and linear luma everywhere */
+  if(src->rgb)
+  {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 16)
 #endif
-  for(int py = 0; py < ph; py++)
-  {
-    const int y0 = py * scale;
-    const int y1 = (y0 + scale < src->height) ? (y0 + scale) : src->height;
-    const int in_y = (py >= ry0 && py < ry1);
-    for(int px = 0; px < pw; px++)
+    for(int py = 0; py < ph; py++)
     {
-      const int in_m = in_y && (px >= rx0 && px < rx1);
-      if(!in_m && !want_rgb) continue;
-
-      const int x0 = px * scale;
-      const int x1 = (x0 + scale < src->width) ? (x0 + scale) : src->width;
-      double sr = 0.0, sg = 0.0, sb = 0.0;
-      int cnt = 0;
-      for(int sy = y0; sy < y1; sy++)
+      const int y0 = py * scale;
+      const int y1 = (y0 + scale < src->height) ? (y0 + scale) : src->height;
+      const int in_y = (py >= ry0 && py < ry1);
+      for(int px = 0; px < pw; px++)
       {
-        const float *row = src->rgb + ((size_t)sy * src->width + x0) * 3;
-        for(int sx = x0; sx < x1; sx++)
+        const int in_m = in_y && (px >= rx0 && px < rx1);
+        if(!in_m && !want_rgb) continue;
+
+        const int x0 = px * scale;
+        const int x1 = (x0 + scale < src->width) ? (x0 + scale) : src->width;
+        double sr = 0.0, sg = 0.0, sb = 0.0;
+        int cnt = 0;
+        for(int sy = y0; sy < y1; sy++)
         {
-          sr += (double)row[0];
-          sg += (double)row[1];
-          sb += (double)row[2];
-          row += 3;
-          cnt++;
+          const float *row = src->rgb + ((size_t)sy * src->width + x0) * 3;
+          for(int sx = x0; sx < x1; sx++)
+          {
+            sr += (double)row[0];
+            sg += (double)row[1];
+            sb += (double)row[2];
+            row += 3;
+            cnt++;
+          }
+        }
+        const float inv = cnt > 0 ? 1.0f / (float)cnt : 0.0f;
+        const float rv = (float)sr * inv;
+        const float gv = (float)sg * inv;
+        const float bv = (float)sb * inv;
+        const size_t idx = (size_t)py * pw + px;
+        if(rgb)
+        {
+          rgb[3 * idx] = rv;
+          rgb[3 * idx + 1] = gv;
+          rgb[3 * idx + 2] = bv;
+        }
+        if(in_m)
+        {
+          float lv = (rv + gv + bv) * (1.0f / 3.0f);
+          if(lv < 0.0f) lv = 0.0f;
+          raw[idx] = lv;
+          mask[idx] = 1;
         }
       }
-      const float inv = cnt > 0 ? 1.0f / (float)cnt : 0.0f;
-      const float rv = (float)sr * inv;
-      const float gv = (float)sg * inv;
-      const float bv = (float)sb * inv;
-      const size_t idx = (size_t)py * pw + px;
-      if(rgb)
+    }
+  }
+  else
+  {
+    if(!src->read_rows)
+    {
+      free(raw);
+      free(logl);
+      free(mask);
+      free(rgb);
+      return 0;
+    }
+    float *strip = (float *)malloc((size_t)scale * (size_t)src->width * 3 * sizeof(float));
+    if(!strip)
+    {
+      free(raw);
+      free(logl);
+      free(mask);
+      free(rgb);
+      return 0;
+    }
+    for(int py = 0; py < ph; py++)
+    {
+      const int in_y = (py >= ry0 && py < ry1);
+      if(!in_y && !want_rgb) continue;
+      const int y0 = py * scale;
+      const int y1 = (y0 + scale < src->height) ? (y0 + scale) : src->height;
+      const int nrows = y1 - y0;
+      if(src->read_rows(src->row_ctx, y0, nrows, strip) != 0)
       {
-        rgb[3 * idx] = rv;
-        rgb[3 * idx + 1] = gv;
-        rgb[3 * idx + 2] = bv;
+        free(strip);
+        free(raw);
+        free(logl);
+        free(mask);
+        free(rgb);
+        return 0;
       }
-      if(in_m)
+#ifdef _OPENMP
+#pragma omp parallel for
+#endif
+      for(int px = 0; px < pw; px++)
       {
-        float lv = (rv + gv + bv) * (1.0f / 3.0f);
-        if(lv < 0.0f) lv = 0.0f;
-        raw[idx] = lv;
-        mask[idx] = 1;
+        const int in_m = in_y && (px >= rx0 && px < rx1);
+        if(!in_m && !want_rgb) continue;
+
+        const int x0 = px * scale;
+        const int x1 = (x0 + scale < src->width) ? (x0 + scale) : src->width;
+        double sr = 0.0, sg = 0.0, sb = 0.0;
+        int cnt = 0;
+        for(int sy = 0; sy < nrows; sy++)
+        {
+          const float *row = strip + ((size_t)sy * src->width + x0) * 3;
+          for(int sx = x0; sx < x1; sx++)
+          {
+            sr += (double)row[0];
+            sg += (double)row[1];
+            sb += (double)row[2];
+            row += 3;
+            cnt++;
+          }
+        }
+        const float inv = cnt > 0 ? 1.0f / (float)cnt : 0.0f;
+        const float rv = (float)sr * inv;
+        const float gv = (float)sg * inv;
+        const float bv = (float)sb * inv;
+        const size_t idx = (size_t)py * pw + px;
+        if(rgb)
+        {
+          rgb[3 * idx] = rv;
+          rgb[3 * idx + 1] = gv;
+          rgb[3 * idx + 2] = bv;
+        }
+        if(in_m)
+        {
+          float lv = (rv + gv + bv) * (1.0f / 3.0f);
+          if(lv < 0.0f) lv = 0.0f;
+          raw[idx] = lv;
+          mask[idx] = 1;
+        }
       }
     }
+    free(strip);
   }
 
   float vmax = 1e-4f;
@@ -1852,7 +1988,7 @@ int dt_stitch_register(const dt_stitch_tile_t *t,
   int max_dim = 1;
   for(int i = 0; i < n; i++)
   {
-    if(!t[i].rgb || t[i].width < 16 || t[i].height < 16) return 2;
+    if((!t[i].rgb && !t[i].read_rows) || t[i].width < 16 || t[i].height < 16) return 2;
     if(t[i].width > max_dim) max_dim = t[i].width;
     if(t[i].height > max_dim) max_dim = t[i].height;
   }
@@ -2841,10 +2977,11 @@ static inline void _map_tile_sample(const float samp[3],
   }
 }
 
-static void _apply_multiband_residual(float *canvas,
-                                      const int cw,
+static void _build_multiband_residual(const int cw,
                                       const int ch,
                                       const dt_stitch_tile_t *t,
+                                      const _proxy_tile_t *proxies,
+                                      const int sf,
                                       const int n,
                                       const dt_stitch_xform_t *xf,
                                       const _active_box_t *boxes,
@@ -2857,8 +2994,17 @@ static void _apply_multiband_residual(float *canvas,
                                       const double *shift_ty,
                                       const double *ramp_px,
                                       const _stitch_seam_t *seams,
-                                      const int num_seams)
+                                      const int num_seams,
+                                      float **out_sharp_lo,
+                                      int *out_lw0,
+                                      int *out_lh0,
+                                      int *out_ds)
 {
+  *out_sharp_lo = NULL;
+  *out_lw0 = 0;
+  *out_lh0 = 0;
+  *out_ds = 1;
+
   const int max_c = cw > ch ? cw : ch;
   int ds = (max_c + 1023) / 1024;
   if(ds < 1) ds = 1;
@@ -2945,7 +3091,16 @@ static void _apply_multiband_residual(float *canvas,
         const double csx = _clampd(tx_pt[ti], (double)boxes[ti].x0, (double)(boxes[ti].x1 - 1));
         const double csy = _clampd(ty_pt[ti], (double)boxes[ti].y0, (double)(boxes[ti].y1 - 1));
         float samp[3];
-        _bilinear_sample_clamped(t[ti].rgb, t[ti].width, t[ti].height, csx, csy, samp);
+        if(t[ti].rgb)
+        {
+          _bilinear_sample_clamped(t[ti].rgb, t[ti].width, t[ti].height, csx, csy, samp);
+        }
+        else
+        {
+          const double pxs = _clampd((csx + 0.5) / (double)sf - 0.5, 0.0, (double)(proxies[ti].fw - 1));
+          const double pys = _clampd((csy + 0.5) / (double)sf - 0.5, 0.0, (double)(proxies[ti].fh - 1));
+          _bilinear_sample_clamped(proxies[ti].frgb, proxies[ti].fw, proxies[ti].fh, pxs, pys, samp);
+        }
         double mapped[3];
         _map_tile_sample(samp, xf[ti].gain, has_border[ti], border_floor[ti], ref_floor, mapped);
         float *g0 = Gi[0] + idx * 3;
@@ -3051,58 +3206,6 @@ static void _apply_multiband_residual(float *canvas,
     }
   }
 
-  /* Add bilinearly upsampled residual to full-res active canvas pixels */
-  const double inv_ds = 1.0 / (double)ds;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 16)
-#endif
-  for(int y = 0; y < ch; y++)
-  {
-    const double fy_c = ((double)y + 0.5) * inv_ds - 0.5;
-    const double cy = _clampd(fy_c, 0.0, (double)(lh0 - 1));
-    const int y0 = (int)floor(cy);
-    const int y1 = (y0 + 1 < lh0) ? (y0 + 1) : y0;
-    const float wy = (float)(cy - (double)y0);
-    for(int x = 0; x < cw; x++)
-    {
-      /* Apply residual only inside active film area */
-      int in_act = 0;
-      for(int i = 0; i < n; i++)
-      {
-        const double dx = (double)x - shift_tx[i];
-        const double dy = (double)y - shift_ty[i];
-        const double sx = cos_t[i] * dx + sin_t[i] * dy;
-        const double sy = -sin_t[i] * dx + cos_t[i] * dy;
-        if(sx >= (double)boxes[i].x0 && sx <= (double)(boxes[i].x1 - 1)
-           && sy >= (double)boxes[i].y0 && sy <= (double)(boxes[i].y1 - 1))
-        {
-          in_act = 1;
-          break;
-        }
-      }
-      if(!in_act) continue;
-
-      const double fx_c = ((double)x + 0.5) * inv_ds - 0.5;
-      const double cx = _clampd(fx_c, 0.0, (double)(lw0 - 1));
-      const int x0 = (int)floor(cx);
-      const int x1 = (x0 + 1 < lw0) ? (x0 + 1) : x0;
-      const float wx = (float)(cx - (double)x0);
-
-      const float *p00 = sharp_lo + ((size_t)y0 * lw0 + x0) * 3;
-      const float *p10 = sharp_lo + ((size_t)y0 * lw0 + x1) * 3;
-      const float *p01 = sharp_lo + ((size_t)y1 * lw0 + x0) * 3;
-      const float *p11 = sharp_lo + ((size_t)y1 * lw0 + x1) * 3;
-      float *dst = canvas + ((size_t)y * cw + x) * 3;
-      for(int c = 0; c < 3; c++)
-      {
-        const float v0 = p00[c] + wx * (p10[c] - p00[c]);
-        const float v1 = p01[c] + wx * (p11[c] - p01[c]);
-        const float val = dst[c] + (v0 + wy * (v1 - v0));
-        dst[c] = val > 0.0f ? val : 0.0f;
-      }
-    }
-  }
-
   for(int k = 0; k < K; k++)
   {
     free(acc_L[k]);
@@ -3110,24 +3213,29 @@ static void _apply_multiband_residual(float *canvas,
     free(Gi[k]);
     free(Mi[k]);
   }
-  free(sharp_lo);
   free(any_act_lo);
   free(up_buf);
   free(tmp3);
   free(tmp1);
+
+  *out_sharp_lo = sharp_lo;
+  *out_lw0 = lw0;
+  *out_lh0 = lh0;
+  *out_ds = ds;
 }
 
-int dt_stitch_compose(const dt_stitch_tile_t *t,
-                      int n,
-                      const dt_stitch_xform_t *xf,
-                      float **out,
-                      int *out_w,
-                      int *out_h,
-                      dt_stitch_cancel_cb cc,
-                      dt_stitch_progress_cb pc,
-                      void *user)
+int dt_stitch_compose_stream(const dt_stitch_tile_t *t,
+                             int n,
+                             const dt_stitch_xform_t *xf,
+                             int *out_w,
+                             int *out_h,
+                             dt_stitch_write_rows_cb write_cb,
+                             void *write_ctx,
+                             dt_stitch_cancel_cb cc,
+                             dt_stitch_progress_cb pc,
+                             void *user)
 {
-  if(!t || !xf || !out || !out_w || !out_h || n < 2 || n > STITCH_MAX_TILES)
+  if(!t || !xf || !out_w || !out_h || !write_cb || n < 2 || n > STITCH_MAX_TILES)
     return 3;
 
   double minx = 0.0, miny = 0.0;
@@ -3135,9 +3243,6 @@ int dt_stitch_compose(const dt_stitch_tile_t *t,
   _compute_canvas_bounds(t, n, xf, &minx, &miny, &cw, &ch);
   *out_w = cw;
   *out_h = ch;
-
-  float *canvas = (float *)malloc((size_t)cw * ch * 3 * sizeof(float));
-  if(!canvas) return 3;
 
   _active_box_t boxes[STITCH_MAX_TILES];
   double shift_tx[STITCH_MAX_TILES], shift_ty[STITCH_MAX_TILES];
@@ -3158,7 +3263,6 @@ int dt_stitch_compose(const dt_stitch_tile_t *t,
     if(t[i].height > max_dim) max_dim = t[i].height;
     if(!_detect_active_box(&t[i], &boxes[i]))
     {
-      free(canvas);
       return 3;
     }
 
@@ -3180,13 +3284,21 @@ int dt_stitch_compose(const dt_stitch_tile_t *t,
       if(bs[0] && bs[1] && bs[2])
       {
         size_t bcnt = 0;
+        float *brow = t[i].rgb ? NULL : (float *)malloc((size_t)t[i].width * 3 * sizeof(float));
         for(int by = 0; by < t[i].height && bcnt < max_bs; by += bstep)
         {
           const int y_out = (by < boxes[i].y0 || by >= boxes[i].y1);
+          if(!y_out && boxes[i].x0 == 0 && boxes[i].x1 == t[i].width) continue;
+          const float *row_ptr = t[i].rgb ? (t[i].rgb + (size_t)by * t[i].width * 3) : brow;
+          if(!t[i].rgb)
+          {
+            if(!brow || !t[i].read_rows || t[i].read_rows(t[i].row_ctx, by, 1, brow) != 0)
+              break;
+          }
           for(int bx = 0; bx < t[i].width && bcnt < max_bs; bx += bstep)
           {
             if(!y_out && bx >= boxes[i].x0 && bx < boxes[i].x1) continue;
-            const float *bp = t[i].rgb + ((size_t)by * t[i].width + bx) * 3;
+            const float *bp = row_ptr + (size_t)bx * 3;
             const float br = bp[0] > 0.0f ? bp[0] : 0.0f;
             const float bg = bp[1] > 0.0f ? bp[1] : 0.0f;
             const float bb = bp[2] > 0.0f ? bp[2] : 0.0f;
@@ -3204,10 +3316,17 @@ int dt_stitch_compose(const dt_stitch_tile_t *t,
           for(int by = 0; by < t[i].height && bcnt < max_bs; by += bstep)
           {
             const int y_out = (by < boxes[i].y0 || by >= boxes[i].y1);
+            if(!y_out && boxes[i].x0 == 0 && boxes[i].x1 == t[i].width) continue;
+            const float *row_ptr = t[i].rgb ? (t[i].rgb + (size_t)by * t[i].width * 3) : brow;
+            if(!t[i].rgb)
+            {
+              if(!brow || !t[i].read_rows || t[i].read_rows(t[i].row_ctx, by, 1, brow) != 0)
+                break;
+            }
             for(int bx = 0; bx < t[i].width && bcnt < max_bs; bx += bstep)
             {
               if(!y_out && bx >= boxes[i].x0 && bx < boxes[i].x1) continue;
-              const float *bp = t[i].rgb + ((size_t)by * t[i].width + bx) * 3;
+              const float *bp = row_ptr + (size_t)bx * 3;
               bs[0][bcnt] = bp[0] > 0.0f ? bp[0] : 0.0f;
               bs[1][bcnt] = bp[1] > 0.0f ? bp[1] : 0.0f;
               bs[2][bcnt] = bp[2] > 0.0f ? bp[2] : 0.0f;
@@ -3215,6 +3334,7 @@ int dt_stitch_compose(const dt_stitch_tile_t *t,
             }
           }
         }
+        free(brow);
         if(bcnt >= 16)
         {
           for(int bc = 0; bc < 3; bc++)
@@ -3293,10 +3413,7 @@ int dt_stitch_compose(const dt_stitch_tile_t *t,
   if(sf < 1) sf = 1;
   _proxy_tile_t *proxies = (_proxy_tile_t *)calloc((size_t)n, sizeof(_proxy_tile_t));
   if(!proxies)
-  {
-    free(canvas);
     return 3;
-  }
 
   for(int i = 0; i < n; i++)
   {
@@ -3307,7 +3424,6 @@ int dt_stitch_compose(const dt_stitch_tile_t *t,
                              &proxies[i].frgb, &proxies[i].fp90))
     {
       _free_proxies(proxies, n);
-      free(canvas);
       return 3;
     }
   }
@@ -3317,7 +3433,6 @@ int dt_stitch_compose(const dt_stitch_tile_t *t,
   if(!seams)
   {
     _free_proxies(proxies, n);
-    free(canvas);
     return 3;
   }
 
@@ -3493,145 +3608,347 @@ int dt_stitch_compose(const dt_stitch_tile_t *t,
     }
   }
 
+  float *sharp_lo = NULL;
+  int lw0 = 0, lh0 = 0, ds = 1;
+  _build_multiband_residual(cw, ch, t, proxies, sf, n, xf, boxes,
+                            has_border, border_floor, ref_floor,
+                            cos_t, sin_t, shift_tx, shift_ty, ramp_px,
+                            seams, num_seams,
+                            &sharp_lo, &lw0, &lh0, &ds);
+
   _free_proxies(proxies, n);
 
-  volatile int cancelled = 0;
+  int band_h = 256;
+  while(band_h > 16 && (size_t)band_h * (size_t)cw * 12u > (size_t)64u * 1024u * 1024u)
+    band_h /= 2;
+  if(band_h < 16) band_h = 16;
+
+  float *band_buf = (float *)malloc((size_t)band_h * (size_t)cw * 3 * sizeof(float));
+  if(!band_buf)
+  {
+    free(sharp_lo);
+    _free_seams(seams, num_seams);
+    return 3;
+  }
+
+  float *sub_buf[STITCH_MAX_TILES] = { NULL };
+  size_t sub_cap[STITCH_MAX_TILES] = { 0 };
+  const float *sub_ptr[STITCH_MAX_TILES] = { NULL };
+  int sub_w[STITCH_MAX_TILES] = { 0 };
+  int sub_h[STITCH_MAX_TILES] = { 0 };
+  int sub_x0[STITCH_MAX_TILES] = { 0 };
+  int sub_y0[STITCH_MAX_TILES] = { 0 };
+  int sub_active[STITCH_MAX_TILES] = { 0 };
+
+  const double inv_ds = 1.0 / (double)ds;
+  int cancelled = 0;
+  int io_err = 0;
+
+  for(int y_band = 0; y_band < ch && !cancelled; y_band += band_h)
+  {
+    if(cc && cc(user))
+    {
+      cancelled = 1;
+      break;
+    }
+
+    const int bh = (y_band + band_h <= ch) ? band_h : (ch - y_band);
+    const int CHUNK_W = 2048;
+
+    for(int x_chunk = 0; x_chunk < cw && !cancelled; x_chunk += CHUNK_W)
+    {
+      const int bw_chunk = (x_chunk + CHUNK_W <= cw) ? CHUNK_W : (cw - x_chunk);
+
+      /* Single-threaded sub-window prefetch for disk-backed tiles */
+      for(int i = 0; i < n; i++)
+      {
+        const double cxs[4] = {
+          (double)x_chunk, (double)(x_chunk + bw_chunk - 1),
+          (double)x_chunk, (double)(x_chunk + bw_chunk - 1)
+        };
+        const double cys[4] = {
+          (double)y_band, (double)y_band,
+          (double)(y_band + bh - 1), (double)(y_band + bh - 1)
+        };
+        double sx_min = 1e30, sx_max = -1e30, sy_min = 1e30, sy_max = -1e30;
+        for(int k = 0; k < 4; k++)
+        {
+          const double ddx = cxs[k] - shift_tx[i];
+          const double ddy = cys[k] - shift_ty[i];
+          const double sx = cos_t[i] * ddx + sin_t[i] * ddy;
+          const double sy = -sin_t[i] * ddx + cos_t[i] * ddy;
+          if(sx < sx_min) sx_min = sx;
+          if(sx > sx_max) sx_max = sx;
+          if(sy < sy_min) sy_min = sy;
+          if(sy > sy_max) sy_max = sy;
+        }
+
+        if(sx_max < 1.0 || sx_min > (double)(t[i].width - 2)
+           || sy_max < 1.0 || sy_min > (double)(t[i].height - 2))
+        {
+          sub_active[i] = 0;
+          continue;
+        }
+
+        sub_active[i] = 1;
+        if(t[i].rgb)
+        {
+          sub_ptr[i] = t[i].rgb;
+          sub_w[i] = t[i].width;
+          sub_h[i] = t[i].height;
+          sub_x0[i] = 0;
+          sub_y0[i] = 0;
+        }
+        else
+        {
+          if(!t[i].read_subrect)
+          {
+            io_err = 1;
+            cancelled = 1;
+            break;
+          }
+          const int rx0 = _clampi((int)floor(sx_min) - 2, 0, t[i].width - 1);
+          const int rx1 = _clampi((int)ceil(sx_max) + 3, rx0 + 1, t[i].width);
+          const int ry0 = _clampi((int)floor(sy_min) - 2, 0, t[i].height - 1);
+          const int ry1 = _clampi((int)ceil(sy_max) + 3, ry0 + 1, t[i].height);
+          const int rw = rx1 - rx0;
+          const int rh = ry1 - ry0;
+          const size_t need = (size_t)rw * (size_t)rh * 3u;
+          if(need > sub_cap[i])
+          {
+            float *nb = (float *)realloc(sub_buf[i], need * sizeof(float));
+            if(!nb)
+            {
+              io_err = 1;
+              cancelled = 1;
+              break;
+            }
+            sub_buf[i] = nb;
+            sub_cap[i] = need;
+          }
+          if(t[i].read_subrect(t[i].row_ctx, rx0, ry0, rw, rh, sub_buf[i]) != 0)
+          {
+            io_err = 1;
+            cancelled = 1;
+            break;
+          }
+          sub_ptr[i] = sub_buf[i];
+          sub_w[i] = rw;
+          sub_h[i] = rh;
+          sub_x0[i] = rx0;
+          sub_y0[i] = ry0;
+        }
+      }
+      if(cancelled) break;
+
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 16)
 #endif
-  for(int y = 0; y < ch; y++)
-  {
-    if(cancelled) continue;
-    if((y & 63) == 0)
-    {
-      if(cc && cc(user)) cancelled = 1;
-#ifdef _OPENMP
-      if(omp_get_thread_num() == 0 && pc)
-        pc(user, (double)y / (double)ch);
-#else
-      if(pc) pc(user, (double)y / (double)ch);
-#endif
+      for(int dy_b = 0; dy_b < bh; dy_b++)
+      {
+        const int y = y_band + dy_b;
+        const double fy_c = ((double)y + 0.5) * inv_ds - 0.5;
+        const double cy_r = _clampd(fy_c, 0.0, (double)(lh0 - 1));
+        const int ry0 = (int)floor(cy_r);
+        const int ry1 = (ry0 + 1 < lh0) ? (ry0 + 1) : ry0;
+        const float wy_r = (float)(cy_r - (double)ry0);
+
+        for(int dx_b = 0; dx_b < bw_chunk; dx_b++)
+        {
+          const int x = x_chunk + dx_b;
+          double tx_pt[STITCH_MAX_TILES], ty_pt[STITCH_MAX_TILES];
+          int cov_full[STITCH_MAX_TILES];
+          int cov_act[STITCH_MAX_TILES];
+          double w[STITCH_MAX_TILES];
+          int any_full = 0;
+          int any_act = 0;
+
+          _eval_pixel_active_weights((double)x, (double)y, t, n, boxes, cos_t, sin_t,
+                                     shift_tx, shift_ty, ramp_px, seams, num_seams,
+                                     tx_pt, ty_pt, cov_full, cov_act, w,
+                                     &any_full, &any_act, 1);
+
+          double out_c[3] = { 0.0, 0.0, 0.0 };
+          if(any_act)
+          {
+            for(int i = 0; i < n; i++)
+            {
+              if(w[i] <= 0.0 || !sub_active[i]) continue;
+              float samp[3];
+              double mapped[3];
+              _catmull_rom_sample(sub_ptr[i], sub_w[i], sub_h[i],
+                                  tx_pt[i] - (double)sub_x0[i],
+                                  ty_pt[i] - (double)sub_y0[i], samp);
+              _map_tile_sample(samp, xf[i].gain, has_border[i], border_floor[i], ref_floor, mapped);
+              for(int c = 0; c < 3; c++)
+                out_c[c] += w[i] * mapped[c];
+            }
+
+            if(sharp_lo)
+            {
+              const double fx_c = ((double)x + 0.5) * inv_ds - 0.5;
+              const double cx_r = _clampd(fx_c, 0.0, (double)(lw0 - 1));
+              const int rx0 = (int)floor(cx_r);
+              const int rx1 = (rx0 + 1 < lw0) ? (rx0 + 1) : rx0;
+              const float wx_r = (float)(cx_r - (double)rx0);
+
+              const float *p00 = sharp_lo + ((size_t)ry0 * lw0 + rx0) * 3;
+              const float *p10 = sharp_lo + ((size_t)ry0 * lw0 + rx1) * 3;
+              const float *p01 = sharp_lo + ((size_t)ry1 * lw0 + rx0) * 3;
+              const float *p11 = sharp_lo + ((size_t)ry1 * lw0 + rx1) * 3;
+              for(int c = 0; c < 3; c++)
+              {
+                const float v0 = p00[c] + wx_r * (p10[c] - p00[c]);
+                const float v1 = p01[c] + wx_r * (p11[c] - p01[c]);
+                out_c[c] += (double)(v0 + wy_r * (v1 - v0));
+              }
+            }
+          }
+          else if(any_full)
+          {
+            /* Outer film rebate / scanner border outside all active boxes:
+             * extend seams smoothly and align each tile's black floor to ref_floor. */
+            double ow_sum = 0.0;
+            for(int i = 0; i < n; i++)
+            {
+              w[i] = 0.0;
+              if(!cov_full[i]) continue;
+              double o_wi = 1.0;
+              for(int s = 0; s < num_seams; s++)
+              {
+                const _stitch_seam_t *sm = &seams[s];
+                if(sm->i != i && sm->j != i) continue;
+                const int o_other = (sm->i == i) ? sm->j : sm->i;
+                if(!cov_full[o_other]) continue;
+                const double o_axis_v = sm->horiz ? (double)x : (double)y;
+                const double o_cross_v = sm->horiz ? (double)y : (double)x;
+                const int o_l_idx = _clampi((int)((o_axis_v - sm->axis0) * sm->step_scale), 0, sm->len - 1);
+                const double o_seam_c = (double)sm->pos[o_l_idx];
+                const double o_signed_d = (i == sm->low_tile) ? (o_seam_c - o_cross_v) : (o_cross_v - o_seam_c);
+                const double o_feath = (sm->feather * 2.0 > 64.0) ? (sm->feather * 2.0) : 64.0;
+                o_wi *= _smoothstep(o_signed_d / o_feath + 0.5);
+              }
+              w[i] = o_wi;
+              ow_sum += o_wi;
+            }
+            if(ow_sum < 1e-6)
+            {
+              ow_sum = 0.0;
+              for(int i = 0; i < n; i++)
+              {
+                if(!cov_full[i]) continue;
+                const double dx0 = tx_pt[i];
+                const double dx1 = (double)(t[i].width - 1) - tx_pt[i];
+                const double dy0 = ty_pt[i];
+                const double dy1 = (double)(t[i].height - 1) - ty_pt[i];
+                double md = dx0 < dx1 ? dx0 : dx1;
+                if(dy0 < md) md = dy0;
+                if(dy1 < md) md = dy1;
+                w[i] = md > 1e-3 ? md : 1e-3;
+                ow_sum += w[i];
+              }
+            }
+            const double inv_w = 1.0 / ow_sum;
+            for(int i = 0; i < n; i++)
+            {
+              if(w[i] <= 0.0 || !sub_active[i]) continue;
+              float samp[3];
+              double mapped[3];
+              _catmull_rom_sample(sub_ptr[i], sub_w[i], sub_h[i],
+                                  tx_pt[i] - (double)sub_x0[i],
+                                  ty_pt[i] - (double)sub_y0[i], samp);
+              _map_tile_sample(samp, xf[i].gain, has_border[i], border_floor[i], ref_floor, mapped);
+              const double ww = w[i] * inv_w;
+              for(int c = 0; c < 3; c++)
+                out_c[c] += ww * mapped[c];
+            }
+          }
+          else if(any_tile_has_border)
+          {
+            /* Uncovered rotated canvas corners match the shared outer scanner black floor */
+            for(int c = 0; c < 3; c++)
+              out_c[c] = ref_floor[c];
+          }
+
+          float *dst = band_buf + ((size_t)dy_b * cw + x) * 3;
+          dst[0] = (float)(out_c[0] > 0.0 ? out_c[0] : 0.0);
+          dst[1] = (float)(out_c[1] > 0.0 ? out_c[1] : 0.0);
+          dst[2] = (float)(out_c[2] > 0.0 ? out_c[2] : 0.0);
+        }
+      }
     }
 
-    for(int x = 0; x < cw; x++)
+    if(!cancelled)
     {
-      double tx_pt[STITCH_MAX_TILES], ty_pt[STITCH_MAX_TILES];
-      int cov_full[STITCH_MAX_TILES];
-      int cov_act[STITCH_MAX_TILES];
-      double w[STITCH_MAX_TILES];
-      int any_full = 0;
-      int any_act = 0;
-
-      _eval_pixel_active_weights((double)x, (double)y, t, n, boxes, cos_t, sin_t,
-                                 shift_tx, shift_ty, ramp_px, seams, num_seams,
-                                 tx_pt, ty_pt, cov_full, cov_act, w,
-                                 &any_full, &any_act, 1);
-
-      double out_c[3] = { 0.0, 0.0, 0.0 };
-      if(any_act)
+      if(write_cb(write_ctx, y_band, bh, band_buf) != 0)
       {
-        for(int i = 0; i < n; i++)
-        {
-          if(w[i] <= 0.0) continue;
-          float samp[3];
-          double mapped[3];
-          _catmull_rom_sample(t[i].rgb, t[i].width, t[i].height, tx_pt[i], ty_pt[i], samp);
-          _map_tile_sample(samp, xf[i].gain, has_border[i], border_floor[i], ref_floor, mapped);
-          for(int c = 0; c < 3; c++)
-            out_c[c] += w[i] * mapped[c];
-        }
+        io_err = 1;
+        cancelled = 1;
+        break;
       }
-      else if(any_full)
-      {
-        /* Outer film rebate / scanner border outside all active boxes:
-         * do NOT apply interior exposure gain; extend seams smoothly and
-         * align each tile's black floor to the shared ref_floor while keeping
-         * film rebate lettering intact. */
-        double ow_sum = 0.0;
-        for(int i = 0; i < n; i++)
-        {
-          w[i] = 0.0;
-          if(!cov_full[i]) continue;
-          double o_wi = 1.0;
-          for(int s = 0; s < num_seams; s++)
-          {
-            const _stitch_seam_t *sm = &seams[s];
-            if(sm->i != i && sm->j != i) continue;
-            const int o_other = (sm->i == i) ? sm->j : sm->i;
-            if(!cov_full[o_other]) continue;
-            const double o_axis_v = sm->horiz ? (double)x : (double)y;
-            const double o_cross_v = sm->horiz ? (double)y : (double)x;
-            const int o_l_idx = _clampi((int)((o_axis_v - sm->axis0) * sm->step_scale), 0, sm->len - 1);
-            const double o_seam_c = (double)sm->pos[o_l_idx];
-            const double o_signed_d = (i == sm->low_tile) ? (o_seam_c - o_cross_v) : (o_cross_v - o_seam_c);
-            const double o_feath = (sm->feather * 2.0 > 64.0) ? (sm->feather * 2.0) : 64.0;
-            o_wi *= _smoothstep(o_signed_d / o_feath + 0.5);
-          }
-          w[i] = o_wi;
-          ow_sum += o_wi;
-        }
-        if(ow_sum < 1e-6)
-        {
-          ow_sum = 0.0;
-          for(int i = 0; i < n; i++)
-          {
-            if(!cov_full[i]) continue;
-            const double dx0 = tx_pt[i];
-            const double dx1 = (double)(t[i].width - 1) - tx_pt[i];
-            const double dy0 = ty_pt[i];
-            const double dy1 = (double)(t[i].height - 1) - ty_pt[i];
-            double md = dx0 < dx1 ? dx0 : dx1;
-            if(dy0 < md) md = dy0;
-            if(dy1 < md) md = dy1;
-            w[i] = md > 1e-3 ? md : 1e-3;
-            ow_sum += w[i];
-          }
-        }
-        const double inv_w = 1.0 / ow_sum;
-        for(int i = 0; i < n; i++)
-        {
-          if(w[i] <= 0.0) continue;
-          float samp[3];
-          double mapped[3];
-          _catmull_rom_sample(t[i].rgb, t[i].width, t[i].height, tx_pt[i], ty_pt[i], samp);
-          _map_tile_sample(samp, xf[i].gain, has_border[i], border_floor[i], ref_floor, mapped);
-          const double ww = w[i] * inv_w;
-          for(int c = 0; c < 3; c++)
-            out_c[c] += ww * mapped[c];
-        }
-      }
-      else if(any_tile_has_border)
-      {
-        /* Uncovered rotated canvas corners match the shared outer scanner black floor */
-        for(int c = 0; c < 3; c++)
-          out_c[c] = ref_floor[c];
-      }
-      /* else: borderless/synthetic uncovered corner stays pure black (0, 0, 0) */
-
-      float *dst = canvas + ((size_t)y * cw + x) * 3;
-      dst[0] = (float)(out_c[0] > 0.0 ? out_c[0] : 0.0);
-      dst[1] = (float)(out_c[1] > 0.0 ? out_c[1] : 0.0);
-      dst[2] = (float)(out_c[2] > 0.0 ? out_c[2] : 0.0);
+      if(pc) pc(user, (double)(y_band + bh) / (double)ch);
     }
   }
 
-  if(!cancelled)
-  {
-    _apply_multiband_residual(canvas, cw, ch, t, n, xf, boxes,
-                              has_border, border_floor, ref_floor,
-                              cos_t, sin_t, shift_tx, shift_ty, ramp_px,
-                              seams, num_seams);
-  }
-
+  for(int i = 0; i < n; i++)
+    free(sub_buf[i]);
+  free(band_buf);
+  free(sharp_lo);
   _free_seams(seams, num_seams);
 
-  if(cancelled)
+  if(io_err) return 4;
+  if(cancelled) return 1;
+  if(pc) pc(user, 1.0);
+  return 0;
+}
+
+typedef struct _mem_write_ctx_t
+{
+  float *canvas;
+  int cw;
+} _mem_write_ctx_t;
+
+static int _mem_write_rows(void *ctx, int y0, int num_rows, const float *rgb_rows)
+{
+  const _mem_write_ctx_t *m = (const _mem_write_ctx_t *)ctx;
+  memcpy(m->canvas + (size_t)y0 * (size_t)m->cw * 3u,
+         rgb_rows,
+         (size_t)num_rows * (size_t)m->cw * 3u * sizeof(float));
+  return 0;
+}
+
+int dt_stitch_compose(const dt_stitch_tile_t *t,
+                      int n,
+                      const dt_stitch_xform_t *xf,
+                      float **out,
+                      int *out_w,
+                      int *out_h,
+                      dt_stitch_cancel_cb cc,
+                      dt_stitch_progress_cb pc,
+                      void *user)
+{
+  if(!t || !xf || !out || !out_w || !out_h || n < 2 || n > STITCH_MAX_TILES)
+    return 3;
+
+  double minx = 0.0, miny = 0.0;
+  int cw = 0, ch = 0;
+  _compute_canvas_bounds(t, n, xf, &minx, &miny, &cw, &ch);
+  *out_w = cw;
+  *out_h = ch;
+
+  float *canvas = (float *)malloc((size_t)cw * (size_t)ch * 3u * sizeof(float));
+  if(!canvas) return 3;
+
+  _mem_write_ctx_t mctx = { canvas, cw };
+  const int rc = dt_stitch_compose_stream(t, n, xf, out_w, out_h,
+                                          _mem_write_rows, &mctx,
+                                          cc, pc, user);
+  if(rc != 0)
   {
     free(canvas);
-    return 1;
+    return rc;
   }
 
-  if(pc) pc(user, 1.0);
   *out = canvas;
   return 0;
 }

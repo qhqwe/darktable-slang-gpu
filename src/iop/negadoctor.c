@@ -617,6 +617,8 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
     d->exposure = p->exposure;
     d->gamma = p->gamma;
   }
+
+  piece->extra_hash = dt_hash(DT_INITHASH, d, sizeof(*d));
 }
 
 static inline void _process_pixel(const dt_aligned_pixel_t pix_in,

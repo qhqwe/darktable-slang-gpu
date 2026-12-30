@@ -524,6 +524,8 @@ void dt_dev_invalidate(dt_develop_t *dev)
 
 void dt_dev_invalidate_all(dt_develop_t *dev)
 {
+  if(dev)
+    dt_dev_pixelpipe_screen_cache_clear(dev->image_storage.id);
   if(dev->full.pipe)
     dev->full.pipe->status = DT_DEV_PIXELPIPE_DIRTY;
   if(dev->preview_pipe)
@@ -3318,7 +3320,9 @@ void dt_dev_reprocess_center(dt_develop_t *dev, const int32_t iop_order)
   if(dev && dev->gui_attached)
   {
     dev->full.pipe->changed |= DT_DEV_PIPE_SYNCH;
-    dev->full.pipe->cache_obsolete_order = iop_order;
+    const uint32_t ord = (iop_order < 0) ? 0u : (uint32_t)iop_order;
+    if(ord < dev->full.pipe->cache_obsolete_order)
+      dev->full.pipe->cache_obsolete_order = ord;
 
     // invalidate buffers and force redraw of darkroom
     dt_dev_invalidate_all(dev);
@@ -3334,7 +3338,9 @@ void dt_dev_reprocess_preview(dt_develop_t *dev, const int32_t iop_order)
     return;
 
   dev->preview_pipe->changed |= DT_DEV_PIPE_SYNCH;
-  dev->preview_pipe->cache_obsolete_order = iop_order;
+  const uint32_t ord = (iop_order < 0) ? 0u : (uint32_t)iop_order;
+  if(ord < dev->preview_pipe->cache_obsolete_order)
+    dev->preview_pipe->cache_obsolete_order = ord;
 
   dt_dev_invalidate_preview(dev);
   dt_control_queue_redraw_center();

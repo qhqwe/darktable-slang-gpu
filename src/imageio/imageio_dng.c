@@ -673,6 +673,123 @@ int dt_imageio_dng_write_linear(const char *filename,
   return res;
 }
 
+typedef struct _dng_stream_wctx_t
+{
+  TIFF *tif;
+  uint16_t *scan;
+  int width;
+  int height;
+} _dng_stream_wctx_t;
+
+static int _dng_stream_write_band(void *wctx,
+                                  int y0,
+                                  int num_rows,
+                                  const float *rgb_rows)
+{
+  _dng_stream_wctx_t *w = (_dng_stream_wctx_t *)wctx;
+  if(!w || !w->tif || !w->scan || !rgb_rows) return 1;
+  const float clip_hi = 65535.0f;
+  for(int dy = 0; dy < num_rows; dy++)
+  {
+    const int y = y0 + dy;
+    if(y < 0 || y >= w->height) continue;
+    const float *row = rgb_rows + (size_t)dy * (size_t)w->width * 3u;
+    for(int x = 0; x < w->width; x++)
+    {
+      for(int c = 0; c < 3; c++)
+      {
+        float adc = row[x * 3 + c] * 65535.0f;
+        if(adc < 0.0f) adc = 0.0f;
+        if(adc > clip_hi) adc = clip_hi;
+        w->scan[x * 3 + c] = (uint16_t)(adc + 0.5f);
+      }
+    }
+    if(TIFFWriteScanline(w->tif, w->scan, (uint32_t)y, 0) < 0)
+      return 1;
+  }
+  return 0;
+}
+
+int dt_imageio_dng_write_linear_stream(const char *filename,
+                                       int width,
+                                       int height,
+                                       const dt_image_t *img,
+                                       const void *exif_blob,
+                                       int exif_len,
+                                       dt_imageio_dng_produce_fn produce_fn,
+                                       void *produce_ctx)
+{
+  if(!filename || !img || !produce_fn || width <= 0 || height <= 0)
+    return 1;
+
+  _install_dng_tiff_handlers();
+
+  const uint64_t est_bytes = (uint64_t)width * (uint64_t)height * 6ULL;
+  const gboolean is_bigtiff = (est_bytes > 3500000000ULL);
+  const char *open_mode = is_bigtiff ? "wl8" : "wl";
+
+#ifdef _WIN32
+  wchar_t *wfilename = g_utf8_to_utf16(filename, -1, NULL, NULL, NULL);
+  TIFF *tif = wfilename ? TIFFOpenW(wfilename, open_mode) : NULL;
+  g_free(wfilename);
+#else
+  TIFF *tif = TIFFOpen(filename, open_mode);
+#endif
+  if(!tif) return 1;
+  _register_extra_dng_fields(tif);
+
+  TIFFSetField(tif, TIFFTAG_SUBFILETYPE, 0);
+  TIFFSetField(tif, TIFFTAG_IMAGEWIDTH, (uint32_t)width);
+  TIFFSetField(tif, TIFFTAG_IMAGELENGTH, (uint32_t)height);
+  TIFFSetField(tif, TIFFTAG_BITSPERSAMPLE, (uint16_t)16);
+  TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL, (uint16_t)3);
+  TIFFSetField(tif, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
+  TIFFSetField(tif, TIFFTAG_PHOTOMETRIC, 34892);  // LinearRaw
+  TIFFSetField(tif, TIFFTAG_SAMPLEFORMAT, SAMPLEFORMAT_UINT);
+  TIFFSetField(tif, TIFFTAG_COMPRESSION, COMPRESSION_NONE);
+  TIFFSetField(tif, TIFFTAG_ORIENTATION, ORIENTATION_TOPLEFT);
+  TIFFSetField(tif, TIFFTAG_ROWSPERSTRIP, (uint32_t)(height < 64 ? height : 64));
+  _set_dng_shared_metadata(tif, img);
+
+  const uint32_t white_norm = 65535u;
+  const float black3[3] = { 0.0f, 0.0f, 0.0f };
+  TIFFSetField(tif, TIFFTAG_BLACKLEVEL, 3, black3);
+  TIFFSetField(tif, TIFFTAG_WHITELEVEL, 1, &white_norm);
+
+  const uint32_t active_area[4] = {
+    0, 0, (uint32_t)height, (uint32_t)width,
+  };
+  const float default_scale[2] = { 1.0f, 1.0f };
+  const float default_crop_origin[2] = { 0.0f, 0.0f };
+  const float default_crop_size[2] = { (float)width, (float)height };
+  TIFFSetField(tif, TIFFTAG_ACTIVEAREA, active_area);
+  TIFFSetField(tif, TIFFTAG_DEFAULTSCALE, default_scale);
+  TIFFSetField(tif, TIFFTAG_DEFAULTCROPORIGIN, default_crop_origin);
+  TIFFSetField(tif, TIFFTAG_DEFAULTCROPSIZE, default_crop_size);
+
+  uint16_t *scan = g_try_malloc((size_t)width * 3 * sizeof(uint16_t));
+  if(!scan)
+  {
+    TIFFClose(tif);
+    g_unlink(filename);
+    return 1;
+  }
+
+  _dng_stream_wctx_t wctx = { tif, scan, width, height };
+  const int res = produce_fn(produce_ctx, _dng_stream_write_band, &wctx);
+
+  g_free(scan);
+  TIFFClose(tif);
+
+  if(res == 0 && !is_bigtiff && exif_blob && exif_len > 0)
+    dt_exif_write_blob((uint8_t *)exif_blob, (uint32_t)exif_len, filename, 0);
+
+  if(res != 0)
+    g_unlink(filename);
+
+  return res;
+}
+
 // =============================================================================
 // dt_imageio_dng_write_float — hand-rolled byte-level TIFF/DNG writer
 //

@@ -22,11 +22,18 @@
 extern "C" {
 #endif
 
+typedef int (*dt_stitch_read_rows_cb)(void *row_ctx, int y0, int num_rows, float *dst);
+typedef int (*dt_stitch_read_subrect_cb)(void *row_ctx, int x0, int y0, int sub_w, int sub_h, float *dst);
+typedef int (*dt_stitch_write_rows_cb)(void *write_ctx, int y0, int num_rows, const float *rgb_rows);
+
 typedef struct dt_stitch_tile_t
 {
   const float *rgb;
   int width;
   int height;
+  dt_stitch_read_rows_cb read_rows;
+  dt_stitch_read_subrect_cb read_subrect;
+  void *row_ctx;
 } dt_stitch_tile_t;
 
 typedef struct dt_stitch_opts_t
@@ -65,6 +72,19 @@ void dt_stitch_canvas_size(const dt_stitch_tile_t *t,
                            const dt_stitch_xform_t *xf,
                            int *w,
                            int *h);
+
+/* Stream stitched 3-channel float RGB image band-by-band to write_cb.
+ * Returns: 0 = ok, 1 = cancelled, 3 = out of memory, 4 = I/O error. */
+int dt_stitch_compose_stream(const dt_stitch_tile_t *t,
+                             int n,
+                             const dt_stitch_xform_t *xf,
+                             int *out_w,
+                             int *out_h,
+                             dt_stitch_write_rows_cb write_cb,
+                             void *write_ctx,
+                             dt_stitch_cancel_cb cc,
+                             dt_stitch_progress_cb pc,
+                             void *user);
 
 /* Compose stitched 3-channel float RGB image (*out allocated with malloc).
  * Returns: 0 = ok, 1 = cancelled, 3 = out of memory. */

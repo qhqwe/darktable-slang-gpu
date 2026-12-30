@@ -731,7 +731,21 @@ static void _window_motion_handle_local(GtkWidget *widget,
     {
       if(_combobox_entry(d, active)->sensitive && state & GDK_BUTTON1_MASK)
       {
-        if(active != d->active)
+        gboolean allow_select = bh->change_active;
+        if(!allow_select && area_win)
+        {
+          gint ox = 0, oy = 0;
+          gdk_window_get_origin(area_win, &ox, &oy);
+          allow_select = gtk_drag_check_threshold(GTK_WIDGET(w),
+                                                  (gint)bh->open_root_x,
+                                                  (gint)bh->open_root_y,
+                                                  ox + ex, oy + ey);
+        }
+        else if(!allow_select)
+        {
+          allow_select = TRUE;
+        }
+        if(allow_select && active != d->active)
           _combobox_set(w, active, w->combobox.mute_scrolling);
       }
     }

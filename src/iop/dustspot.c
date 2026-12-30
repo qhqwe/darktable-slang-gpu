@@ -62,6 +62,17 @@
 #define DS_BRUSH_MAX_PX 300.0f
 #define DS_BRUSH_DEF_PX 14.0f
 #define DS_BRUSH_CONF_KEY "plugins/darkroom/dustspot/radius_px"
+#define DS_LOG_EPS 1e-3f
+
+static inline float _ds_log_ped(const float v)
+{
+  return logf(fmaxf(v, -0.5f * DS_LOG_EPS) + DS_LOG_EPS);
+}
+
+static inline float _ds_apply_gain(const float src_v, const float k)
+{
+  return fmaxf((fmaxf(src_v, -0.5f * DS_LOG_EPS) + DS_LOG_EPS) * k - DS_LOG_EPS, 0.0f);
+}
 
 DT_MODULE_INTROSPECTION(2, dt_iop_dustspot_params_t)
 
@@ -116,6 +127,7 @@ typedef struct ds_snap_t
   dt_iop_roi_t roi;
   float iwidth, iheight;
   dt_imgid_t imgid;
+  gboolean is_preview;
 } ds_snap_t;
 
 typedef struct ds_pt_t
@@ -192,7 +204,7 @@ int default_group()
 
 int flags()
 {
-  return IOP_FLAGS_ONE_INSTANCE | IOP_FLAGS_UNSAFE_COPY | IOP_FLAGS_ALLOW_TILING;
+  return IOP_FLAGS_ONE_INSTANCE | IOP_FLAGS_UNSAFE_COPY;
 }
 
 dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,
@@ -251,37 +263,61 @@ static inline float _ds_smooth(const float t0)
   return t * t * (3.0f - 2.0f * t);
 }
 
-static void _ds_map(const dt_dev_pixelpipe_iop_t *piece,
-                    const dt_iop_roi_t *roi,
-                    const dt_iop_dustspot_spot_t *s,
-                    ds_circ_t *c)
+static gboolean _ds_map_spots_to_piece(dt_iop_module_t *self,
+                                       dt_dev_pixelpipe_iop_t *piece,
+                                       const dt_iop_roi_t *roi,
+                                       const dt_iop_dustspot_spot_t *spots,
+                                       const int n_tot,
+                                       ds_circ_t *out)
 {
-  const float sx = piece->pipe->iwidth * roi->scale;
-  const float sy = piece->pipe->iheight * roi->scale;
-  c->cx = s->x * sx;
-  c->cy = s->y * sy;
-  c->R = fmaxf(s->r * sx, 0.5f);
-  c->ox = (int)lroundf(s->dx * sx);
-  c->oy = (int)lroundf(s->dy * sy);
-}
+  if(n_tot <= 0 || !piece || !piece->pipe || !roi || !out) return FALSE;
+  const float iw = (float)piece->pipe->iwidth;
+  const float ih = (float)piece->pipe->iheight;
+  if(iw <= 0.0f || ih <= 0.0f) return FALSE;
 
-void tiling_callback(dt_iop_module_t *self,
-                     dt_dev_pixelpipe_iop_t *piece,
-                     const dt_iop_roi_t *roi_in,
-                     const dt_iop_roi_t *roi_out,
-                     dt_develop_tiling_t *tiling)
-{
-  (void)self;
-  (void)piece;
-  (void)roi_in;
-  (void)roi_out;
-  tiling->factor = 2.5f;
-  tiling->factor_cl = 2.5f;
-  tiling->maxbuf = 1.0f;
-  tiling->maxbuf_cl = 1.0f;
-  tiling->overhead = 0;
-  tiling->overlap = 0;
-  tiling->align = 1;
+  float *pts = dt_alloc_align_float(6 * (size_t)n_tot);
+  if(!pts) return FALSE;
+
+  for(int i = 0; i < n_tot; i++)
+  {
+    const dt_iop_dustspot_spot_t *sp = &spots[i];
+    const float dr = fmaxf(sp->r, 1e-6f);
+    pts[6 * i + 0] = sp->x * iw;
+    pts[6 * i + 1] = sp->y * ih;
+    pts[6 * i + 2] = (sp->x + dr) * iw;
+    pts[6 * i + 3] = sp->y * ih;
+    pts[6 * i + 4] = (sp->x + sp->dx) * iw;
+    pts[6 * i + 5] = (sp->y + sp->dy) * ih;
+  }
+
+  gboolean ok = TRUE;
+  if(self && self->dev)
+    ok = dt_dev_distort_transform_plus(self->dev, piece->pipe, self->iop_order,
+                                       DT_DEV_TRANSFORM_DIR_BACK_EXCL, pts, (size_t)3 * n_tot);
+
+  if(ok)
+  {
+    const float sc = roi->scale;
+    for(int i = 0; i < n_tot; i++)
+    {
+      const dt_iop_dustspot_spot_t *sp = &spots[i];
+      const float dr = fmaxf(sp->r, 1e-6f);
+      const float cx = pts[6 * i + 0] * sc;
+      const float cy = pts[6 * i + 1] * sc;
+      const float rx = pts[6 * i + 2] * sc;
+      const float ry = pts[6 * i + 3] * sc;
+      const float sx = pts[6 * i + 4] * sc;
+      const float sy = pts[6 * i + 5] * sc;
+      out[i].cx = cx;
+      out[i].cy = cy;
+      out[i].R = fmaxf(hypotf(rx - cx, ry - cy) * (sp->r / dr), 0.5f);
+      out[i].ox = (int)lroundf(sx - cx);
+      out[i].oy = (int)lroundf(sy - cy);
+    }
+  }
+
+  dt_free_align(pts);
+  return ok;
 }
 
 static int _ds_group_len(const dt_iop_dustspot_spot_t *spots, const int num_spots, const int i0)
@@ -345,41 +381,39 @@ void modify_roi_in(dt_iop_module_t *self,
                    const dt_iop_roi_t *roi_out,
                    dt_iop_roi_t *roi_in)
 {
-  (void)self;
   *roi_in = *roi_out;
   const dt_iop_dustspot_data_t *d = (const dt_iop_dustspot_data_t *)piece->data;
   if(!d || d->num_spots <= 0) return;
 
+  const int n_tot = MIN(d->num_spots, DT_DUSTSPOT_MAX);
+  ds_circ_t mapped[DT_DUSTSPOT_MAX];
+  if(!_ds_map_spots_to_piece(self, piece, roi_out, d->spot, n_tot, mapped)) return;
+
   int rx0 = roi_out->x, ry0 = roi_out->y;
   int rx1 = roi_out->x + roi_out->width, ry1 = roi_out->y + roi_out->height;
   const int ox0 = rx0, oy0 = ry0, ox1 = rx1, oy1 = ry1;
-  const int n_tot = MIN(d->num_spots, DT_DUSTSPOT_MAX);
 
   for(int i0 = 0; i0 < n_tot;)
   {
     const int K = _ds_group_len(d->spot, n_tot, i0);
     float gx0 = 1e30f, gy0 = 1e30f, gx1 = -1e30f, gy1 = -1e30f;
-    float R = 0.5f;
-    int ox = 0, oy = 0;
+    float R_max = 0.5f;
     for(int j = 0; j < K; j++)
     {
-      ds_circ_t c;
-      _ds_map(piece, roi_out, &d->spot[i0 + j], &c);
-      if(j == 0)
-      {
-        R = c.R;
-        ox = c.ox;
-        oy = c.oy;
-      }
-      gx0 = fminf(gx0, c.cx);
-      gy0 = fminf(gy0, c.cy);
-      gx1 = fmaxf(gx1, c.cx);
-      gy1 = fmaxf(gy1, c.cy);
+      const ds_circ_t *c = &mapped[i0 + j];
+      R_max = fmaxf(R_max, c->R);
+      gx0 = fminf(gx0, c->cx);
+      gy0 = fminf(gy0, c->cy);
+      gx1 = fmaxf(gx1, c->cx);
+      gy1 = fmaxf(gy1, c->cy);
     }
-    const float pad = 1.45f * R + 2.0f;
+    const int mid = i0 + K / 2;
+    const int ox = mapped[mid].ox;
+    const int oy = mapped[mid].oy;
+    const float pad = 1.55f * R_max + 2.0f;
     if(!(gx1 + pad < ox0 || gx0 - pad > ox1 || gy1 + pad < oy0 || gy0 - pad > oy1))
     {
-      const float fit_ext = fmaxf(4.5f * R + pad, 48.0f);
+      const float fit_ext = fmaxf(4.5f * R_max + pad, 48.0f);
       const int tx0 = MAX((int)floorf(gx0 - pad), ox0 - (int)ceilf(fit_ext));
       const int tx1 = MIN((int)ceilf(gx1 + pad), ox1 + (int)ceilf(fit_ext));
       const int ty0 = MAX((int)floorf(gy0 - pad), oy0 - (int)ceilf(fit_ext));
@@ -476,7 +510,7 @@ static void _ds_fit_ring(const float *in,
       double lsum = 0.0;
       for(int ch = 0; ch < 3; ch++)
       {
-        const double yv = (double)logf(fmaxf(p[ch], 1e-5f)) - (double)logf(fmaxf(q[ch], 1e-5f));
+        const double yv = (double)_ds_log_ped(p[ch]) - (double)_ds_log_ped(q[ch]);
         samp[n].y[ch] = yv;
         lsum += yv;
       }
@@ -535,9 +569,9 @@ static void _ds_fit_ring(const float *in,
     const double bv[3] = { sy[ch], suy[ch], svy[ch] };
     double sol[3];
     _ds_solve3(S, bv, sol, n_used, n_used > 0 ? sy[ch] / n_used : 0.0);
-    fit->a[ch] = (float)CLAMP(sol[0], -2.2, 2.2);
-    fit->b[ch] = (float)CLAMP(sol[1], -0.5, 0.5);
-    fit->c[ch] = (float)CLAMP(sol[2], -0.5, 0.5);
+    fit->a[ch] = (float)CLAMP(sol[0], -1.6, 1.6);
+    fit->b[ch] = (float)CLAMP(sol[1], -0.45, 0.45);
+    fit->c[ch] = (float)CLAMP(sol[2], -0.45, 0.45);
   }
 }
 
@@ -556,21 +590,21 @@ static void _ds_apply_circle(const float *in,
   else
     memset(&fit, 0, sizeof(fit));
 
-  const int y0 = MAX(ro->y, (int)floorf(c->cy - c->R - 1.0f));
-  const int y1 = MIN(ro->y + ro->height - 1, (int)ceilf(c->cy + c->R + 1.0f));
-  const int x0 = MAX(ro->x, (int)floorf(c->cx - c->R - 1.0f));
-  const int x1 = MIN(ro->x + ro->width - 1, (int)ceilf(c->cx + c->R + 1.0f));
-  if(y1 < y0 || x1 < x0) return;
+  const int yy0 = MAX(ro->y, (int)floorf(c->cy - c->R - 1.0f));
+  const int yy1 = MIN(ro->y + ro->height - 1, (int)ceilf(c->cy + c->R + 1.0f));
+  const int xx0 = MAX(ro->x, (int)floorf(c->cx - c->R - 1.0f));
+  const int xx1 = MIN(ro->x + ro->width - 1, (int)ceilf(c->cx + c->R + 1.0f));
+  if(yy1 < yy0 || xx1 < xx0) return;
 
   const float inner = (feather <= 0.001f) ? c->R : c->R * (1.0f - 0.6f * feather);
   const float span = fmaxf(c->R - inner, 1e-3f);
   const int wi = ri->width, hi = ri->height, wo = ro->width;
 
-  for(int yy = y0; yy <= y1; yy++)
+  for(int yy = yy0; yy <= yy1; yy++)
   {
     const int qy = yy + c->oy - ri->y;
     if(qy < 0 || qy >= hi) continue;
-    for(int xx = x0; xx <= x1; xx++)
+    for(int xx = xx0; xx <= xx1; xx++)
     {
       const float ddx = xx + 0.5f - c->cx, ddy = yy + 0.5f - c->cy;
       const float dist = sqrtf(ddx * ddx + ddy * ddy);
@@ -589,8 +623,15 @@ static void _ds_apply_circle(const float *in,
       const float wo_ = w * opacity;
       for(int ch = 0; ch < 3; ch++)
       {
-        const float k = CLAMP(expf(fit.a[ch] + fit.b[ch] * u + fit.c[ch] * v), 0.25f, 4.0f);
-        dst[ch] = dst[ch] * (1.0f - wo_) + src[ch] * k * wo_;
+        if(mode == DT_DUSTSPOT_HEAL)
+        {
+          const float k = CLAMP(expf(fit.a[ch] + fit.b[ch] * u + fit.c[ch] * v), 0.2f, 5.0f);
+          dst[ch] = dst[ch] * (1.0f - wo_) + _ds_apply_gain(src[ch], k) * wo_;
+        }
+        else
+        {
+          dst[ch] = dst[ch] * (1.0f - wo_) + src[ch] * wo_;
+        }
       }
     }
   }
@@ -599,6 +640,7 @@ static void _ds_apply_circle(const float *in,
 typedef struct ds_strip_samp_t
 {
   float s;
+  float u_lat;
   float y[3];
   float lum;
 } ds_strip_samp_t;
@@ -634,8 +676,8 @@ static void _ds_apply_strip(const float *in,
     gy1 = fmaxf(gy1, v[j].cy);
   }
   const float R = v[0].R;
-  const int ox = v[0].ox, oy = v[0].oy;
-  const float pad = 1.45f * R + 2.0f;
+  const int ox = v[K / 2].ox, oy = v[K / 2].oy;
+  const float pad = 1.55f * R + 2.0f;
   if(gx1 + pad < ro->x || gx0 - pad > ro->x + ro->width
      || gy1 + pad < ro->y || gy0 - pad > ro->y + ro->height)
     return;
@@ -643,152 +685,268 @@ static void _ds_apply_strip(const float *in,
   const int wi = ri->width, hi = ri->height, wo = ro->width;
   const int n_bins = CLAMP((int)ceilf(total_L / fmaxf(2.5f * R, 8.0f)), 1, 32);
   float bin_gain[32][3];
+  float bin_gn[32][3];
   memset(bin_gain, 0, sizeof(bin_gain));
+  memset(bin_gn, 0, sizeof(bin_gn));
 
   if(mode == DT_DUSTSPOT_HEAL)
   {
-    const float rin = 1.08f * R, rout = 1.45f * R;
-    const int sx0 = MAX(ri->x, (int)floorf(gx0 - rout));
-    const int sx1 = MIN(ri->x + wi - 1, (int)ceilf(gx1 + rout));
-    const int sy0 = MAX(ri->y, (int)floorf(gy0 - rout));
-    const int sy1 = MIN(ri->y + hi - 1, (int)ceilf(gy1 + rout));
-    const double area = (double)MAX(1, sx1 - sx0 + 1) * (double)MAX(1, sy1 - sy0 + 1);
-    const int step = MAX(1, (int)ceilf(sqrtf((float)(area / 2800.0))));
-
-    ds_strip_samp_t samp[2400];
-    float lums[2400];
+    const float rin = 1.06f * R, rout = 1.55f * R;
+    static const float lat_radii[3] = { 1.12f, 1.28f, 1.45f };
+    const int n_stations = CLAMP((int)ceilf(total_L / fmaxf(0.35f * R, 1.0f)), 16, 768);
+    const int max_samp = 6 * n_stations + 96;
+    ds_strip_samp_t *samp = (ds_strip_samp_t *)malloc(sizeof(ds_strip_samp_t) * (size_t)max_samp);
     int ns = 0;
-    for(int yy = sy0; yy <= sy1 && ns < 2400; yy += step)
+
+    if(samp)
     {
-      for(int xx = sx0; xx <= sx1 && ns < 2400; xx += step)
+      int seg = 0;
+      for(int st = 0; st <= n_stations && ns + 6 <= max_samp; st++)
       {
-        float arc_s = 0.0f;
-        const float dist = _ds_poly_dist_circ(xx + 0.5f, yy + 0.5f, v, K, cum_s, &arc_s);
-        if(dist < rin || dist > rout) continue;
-        const int px = xx - ri->x, py = yy - ri->y;
-        const int qx = px + ox, qy = py + oy;
-        if(px < 0 || py < 0 || px >= wi || py >= hi || qx < 0 || qy < 0 || qx >= wi || qy >= hi)
-          continue;
-        const float *psrc = in + ((size_t)py * wi + px) * 4;
-        const float *qsrc = in + ((size_t)qy * wi + qx) * 4;
-        float lsum = 0.0f;
-        for(int ch = 0; ch < 3; ch++)
+        const float target_s = ((float)st / (float)n_stations) * total_L;
+        while(seg < K - 2 && cum_s[seg + 1] < target_s) seg++;
+        const float seg_l = cum_s[seg + 1] - cum_s[seg];
+        if(seg_l < 1e-6f) continue;
+        const float t = CLAMP((target_s - cum_s[seg]) / seg_l, 0.0f, 1.0f);
+        const float bx = v[seg].cx + t * (v[seg + 1].cx - v[seg].cx);
+        const float by = v[seg].cy + t * (v[seg + 1].cy - v[seg].cy);
+        const float tx = (v[seg + 1].cx - v[seg].cx) / seg_l;
+        const float ty = (v[seg + 1].cy - v[seg].cy) / seg_l;
+        const float nx_v = -ty, ny_v = tx;
+
+        for(int side = -1; side <= 1; side += 2)
         {
-          const float yv = logf(fmaxf(psrc[ch], 1e-5f)) - logf(fmaxf(qsrc[ch], 1e-5f));
-          samp[ns].y[ch] = yv;
-          lsum += yv;
-        }
-        samp[ns].s = arc_s;
-        samp[ns].lum = lsum / 3.0f;
-        lums[ns] = samp[ns].lum;
-        ns++;
-      }
-    }
-
-    gboolean use_robust = FALSE;
-    float med = 0.0f, thr = 1e6f;
-    if(ns >= 16)
-    {
-      float sorted[2400];
-      memcpy(sorted, lums, sizeof(float) * (size_t)ns);
-      qsort(sorted, (size_t)ns, sizeof(float), _ds_cmp_f);
-      med = sorted[ns / 2];
-      float dev[2400];
-      for(int k = 0; k < ns; k++) dev[k] = fabsf(lums[k] - med);
-      qsort(dev, (size_t)ns, sizeof(float), _ds_cmp_f);
-      const float mad = dev[ns / 2];
-      thr = fmaxf(3.5f * 1.4826f * mad, 0.25f);
-      int n_in = 0;
-      for(int k = 0; k < ns; k++)
-        if(fabsf(samp[k].lum - med) <= thr) n_in++;
-      if(n_in >= 8) use_robust = TRUE;
-    }
-
-    float glob_y[3] = { 0.0f, 0.0f, 0.0f };
-    int n_glob = 0;
-    for(int k = 0; k < ns; k++)
-    {
-      if(use_robust && fabsf(samp[k].lum - med) > thr) continue;
-      for(int ch = 0; ch < 3; ch++) glob_y[ch] += samp[k].y[ch];
-      n_glob++;
-    }
-    if(n_glob > 0)
-      for(int ch = 0; ch < 3; ch++) glob_y[ch] /= (float)n_glob;
-
-    gboolean bin_valid[32];
-    memset(bin_valid, 0, sizeof(bin_valid));
-    for(int b = 0; b < n_bins; b++)
-    {
-      const float s_lo = (float)b * total_L / (float)n_bins;
-      const float s_hi = (float)(b + 1) * total_L / (float)n_bins;
-      float vals[3][2400];
-      int nb = 0;
-      for(int k = 0; k < ns; k++)
-      {
-        if(use_robust && fabsf(samp[k].lum - med) > thr) continue;
-        if(samp[k].s >= s_lo && (samp[k].s < s_hi || (b == n_bins - 1 && samp[k].s <= s_hi)))
-        {
-          for(int ch = 0; ch < 3; ch++) vals[ch][nb] = samp[k].y[ch];
-          nb++;
+          for(int rk = 0; rk < 3; rk++)
+          {
+            const float px_f = bx + (float)side * lat_radii[rk] * R * nx_v;
+            const float py_f = by + (float)side * lat_radii[rk] * R * ny_v;
+            float arc_s = 0.0f;
+            const float dist = _ds_poly_dist_circ(px_f, py_f, v, K, cum_s, &arc_s);
+            if(dist < rin || dist > rout) continue;
+            const int px = (int)floorf(px_f) - ri->x;
+            const int py = (int)floorf(py_f) - ri->y;
+            const int qx = px + ox, qy = py + oy;
+            if(px < 0 || py < 0 || px >= wi || py >= hi || qx < 0 || qy < 0 || qx >= wi || qy >= hi)
+              continue;
+            const float *psrc = in + ((size_t)py * wi + px) * 4;
+            const float *qsrc = in + ((size_t)qy * wi + qx) * 4;
+            float lsum = 0.0f;
+            for(int ch = 0; ch < 3; ch++)
+            {
+              const float yv = _ds_log_ped(psrc[ch]) - _ds_log_ped(qsrc[ch]);
+              samp[ns].y[ch] = yv;
+              lsum += yv;
+            }
+            samp[ns].s = arc_s;
+            samp[ns].u_lat = (float)side;
+            samp[ns].lum = lsum / 3.0f;
+            ns++;
+          }
         }
       }
-      if(nb >= 3)
+
+      // Endcaps at s = 0 and s = total_L
+      for(int end_i = 0; end_i < 2; end_i++)
       {
-        for(int ch = 0; ch < 3; ch++)
+        const float ex = (end_i == 0) ? v[0].cx : v[K - 1].cx;
+        const float ey = (end_i == 0) ? v[0].cy : v[K - 1].cy;
+        const float dir_x = (end_i == 0) ? (v[1].cx - v[0].cx) : (v[K - 1].cx - v[K - 2].cx);
+        const float dir_y = (end_i == 0) ? (v[1].cy - v[0].cy) : (v[K - 1].cy - v[K - 2].cy);
+        const float dlen = fmaxf(hypotf(dir_x, dir_y), 1e-6f);
+        const float nx_e = -dir_y / dlen, ny_e = dir_x / dlen;
+        for(int a = 0; a < 16 && ns + 3 <= max_samp; a++)
         {
-          qsort(vals[ch], (size_t)nb, sizeof(float), _ds_cmp_f);
-          bin_gain[b][ch] = vals[ch][nb / 2];
+          const float th = (float)a * (2.0f * (float)M_PI / 16.0f);
+          const float ct = cosf(th), st_a = sinf(th);
+          for(int rk = 0; rk < 3; rk++)
+          {
+            const float px_f = ex + lat_radii[rk] * R * ct;
+            const float py_f = ey + lat_radii[rk] * R * st_a;
+            float arc_s = 0.0f;
+            const float dist = _ds_poly_dist_circ(px_f, py_f, v, K, cum_s, &arc_s);
+            if(dist < rin || dist > rout) continue;
+            const int px = (int)floorf(px_f) - ri->x;
+            const int py = (int)floorf(py_f) - ri->y;
+            const int qx = px + ox, qy = py + oy;
+            if(px < 0 || py < 0 || px >= wi || py >= hi || qx < 0 || qy < 0 || qx >= wi || qy >= hi)
+              continue;
+            const float *psrc = in + ((size_t)py * wi + px) * 4;
+            const float *qsrc = in + ((size_t)qy * wi + qx) * 4;
+            float lsum = 0.0f;
+            for(int ch = 0; ch < 3; ch++)
+            {
+              const float yv = _ds_log_ped(psrc[ch]) - _ds_log_ped(qsrc[ch]);
+              samp[ns].y[ch] = yv;
+              lsum += yv;
+            }
+            samp[ns].s = arc_s;
+            samp[ns].u_lat = CLAMP(((px_f - ex) * nx_e + (py_f - ey) * ny_e) / fmaxf(R, 1.0f), -1.0f, 1.0f);
+            samp[ns].lum = lsum / 3.0f;
+            ns++;
+          }
         }
-        bin_valid[b] = TRUE;
       }
-    }
 
-    for(int b = 0; b < n_bins; b++)
-    {
-      if(bin_valid[b]) continue;
-      int lb = b - 1, rb = b + 1;
-      while(lb >= 0 && !bin_valid[lb]) lb--;
-      while(rb < n_bins && !bin_valid[rb]) rb++;
-      if(lb >= 0 && rb < n_bins)
+      float glob_y[3] = { 0.0f, 0.0f, 0.0f };
+      if(ns > 0)
       {
-        const float t = (float)(b - lb) / (float)(rb - lb);
-        for(int ch = 0; ch < 3; ch++)
-          bin_gain[b][ch] = bin_gain[lb][ch] * (1.0f - t) + bin_gain[rb][ch] * t;
+        float *gvals = (float *)malloc(sizeof(float) * (size_t)ns);
+        if(gvals)
+        {
+          for(int ch = 0; ch < 3; ch++)
+          {
+            for(int k = 0; k < ns; k++) gvals[k] = samp[k].y[ch];
+            qsort(gvals, (size_t)ns, sizeof(float), _ds_cmp_f);
+            glob_y[ch] = gvals[ns / 2];
+          }
+          free(gvals);
+        }
       }
-      else if(lb >= 0)
-        for(int ch = 0; ch < 3; ch++) bin_gain[b][ch] = bin_gain[lb][ch];
-      else if(rb < n_bins)
-        for(int ch = 0; ch < 3; ch++) bin_gain[b][ch] = bin_gain[rb][ch];
-      else
-        for(int ch = 0; ch < 3; ch++) bin_gain[b][ch] = glob_y[ch];
-    }
 
-    if(n_bins >= 3)
-    {
-      for(int pass = 0; pass < 2; pass++)
+      float *bvals[3];
+      float *pvals[3];
+      float *nvals[3];
+      for(int ch = 0; ch < 3; ch++)
       {
-        float tmp[32][3];
-        memcpy(tmp, bin_gain, sizeof(tmp));
+        bvals[ch] = (float *)malloc(sizeof(float) * (size_t)MAX(1, ns));
+        pvals[ch] = (float *)malloc(sizeof(float) * (size_t)MAX(1, ns));
+        nvals[ch] = (float *)malloc(sizeof(float) * (size_t)MAX(1, ns));
+      }
+      float *plum = (float *)malloc(sizeof(float) * (size_t)MAX(1, ns));
+      float *nlum = (float *)malloc(sizeof(float) * (size_t)MAX(1, ns));
+
+      gboolean bin_valid[32];
+      memset(bin_valid, 0, sizeof(bin_valid));
+      if(bvals[0] && bvals[1] && bvals[2] && pvals[0] && pvals[1] && pvals[2]
+         && nvals[0] && nvals[1] && nvals[2] && plum && nlum)
+      {
         for(int b = 0; b < n_bins; b++)
         {
-          const int bm = MAX(0, b - 1), bp = MIN(n_bins - 1, b + 1);
-          for(int ch = 0; ch < 3; ch++)
-            bin_gain[b][ch] = 0.25f * tmp[bm][ch] + 0.5f * tmp[b][ch] + 0.25f * tmp[bp][ch];
+          const float s_lo = (float)b * total_L / (float)n_bins;
+          const float s_hi = (float)(b + 1) * total_L / (float)n_bins;
+          int nb = 0, np = 0, nn = 0;
+          for(int k = 0; k < ns; k++)
+          {
+            if(samp[k].s >= s_lo && (samp[k].s < s_hi || (b == n_bins - 1 && samp[k].s <= s_hi)))
+            {
+              for(int ch = 0; ch < 3; ch++) bvals[ch][nb] = samp[k].y[ch];
+              nb++;
+              if(samp[k].u_lat > 0.3f)
+              {
+                for(int ch = 0; ch < 3; ch++) pvals[ch][np] = samp[k].y[ch];
+                plum[np] = samp[k].lum;
+                np++;
+              }
+              else if(samp[k].u_lat < -0.3f)
+              {
+                for(int ch = 0; ch < 3; ch++) nvals[ch][nn] = samp[k].y[ch];
+                nlum[nn] = samp[k].lum;
+                nn++;
+              }
+            }
+          }
+          if(nb >= 3)
+          {
+            for(int ch = 0; ch < 3; ch++)
+            {
+              qsort(bvals[ch], (size_t)nb, sizeof(float), _ds_cmp_f);
+              bin_gain[b][ch] = bvals[ch][nb / 2];
+            }
+            bin_valid[b] = TRUE;
+
+            if(np >= 3 && nn >= 3)
+            {
+              qsort(plum, (size_t)np, sizeof(float), _ds_cmp_f);
+              qsort(nlum, (size_t)nn, sizeof(float), _ds_cmp_f);
+              if(fabsf(plum[np / 2] - nlum[nn / 2]) <= 0.85f)
+              {
+                for(int ch = 0; ch < 3; ch++)
+                {
+                  qsort(pvals[ch], (size_t)np, sizeof(float), _ds_cmp_f);
+                  qsort(nvals[ch], (size_t)nn, sizeof(float), _ds_cmp_f);
+                  const float slope = 0.5f * (pvals[ch][np / 2] - nvals[ch][nn / 2]);
+                  bin_gn[b][ch] = CLAMP(slope, -0.35f, 0.35f);
+                }
+              }
+            }
+          }
         }
       }
-    }
-    for(int b = 0; b < n_bins; b++)
       for(int ch = 0; ch < 3; ch++)
-        bin_gain[b][ch] = CLAMP(bin_gain[b][ch], -2.2f, 2.2f);
+      {
+        free(bvals[ch]);
+        free(pvals[ch]);
+        free(nvals[ch]);
+      }
+      free(plum);
+      free(nlum);
+      free(samp);
+
+      for(int b = 0; b < n_bins; b++)
+      {
+        if(bin_valid[b]) continue;
+        int lb = b - 1, rb = b + 1;
+        while(lb >= 0 && !bin_valid[lb]) lb--;
+        while(rb < n_bins && !bin_valid[rb]) rb++;
+        if(lb >= 0 && rb < n_bins)
+        {
+          const float t = (float)(b - lb) / (float)(rb - lb);
+          for(int ch = 0; ch < 3; ch++)
+          {
+            bin_gain[b][ch] = bin_gain[lb][ch] * (1.0f - t) + bin_gain[rb][ch] * t;
+            bin_gn[b][ch] = bin_gn[lb][ch] * (1.0f - t) + bin_gn[rb][ch] * t;
+          }
+        }
+        else if(lb >= 0)
+          for(int ch = 0; ch < 3; ch++)
+          {
+            bin_gain[b][ch] = bin_gain[lb][ch];
+            bin_gn[b][ch] = bin_gn[lb][ch];
+          }
+        else if(rb < n_bins)
+          for(int ch = 0; ch < 3; ch++)
+          {
+            bin_gain[b][ch] = bin_gain[rb][ch];
+            bin_gn[b][ch] = bin_gn[rb][ch];
+          }
+        else
+          for(int ch = 0; ch < 3; ch++) bin_gain[b][ch] = glob_y[ch];
+      }
+
+      if(n_bins >= 3)
+      {
+        for(int pass = 0; pass < 2; pass++)
+        {
+          float tmp_g[32][3], tmp_n[32][3];
+          memcpy(tmp_g, bin_gain, sizeof(tmp_g));
+          memcpy(tmp_n, bin_gn, sizeof(tmp_n));
+          for(int b = 0; b < n_bins; b++)
+          {
+            const int bm = MAX(0, b - 1), bp = MIN(n_bins - 1, b + 1);
+            for(int ch = 0; ch < 3; ch++)
+            {
+              bin_gain[b][ch] = 0.25f * tmp_g[bm][ch] + 0.5f * tmp_g[b][ch] + 0.25f * tmp_g[bp][ch];
+              bin_gn[b][ch] = 0.25f * tmp_n[bm][ch] + 0.5f * tmp_n[b][ch] + 0.25f * tmp_n[bp][ch];
+            }
+          }
+        }
+      }
+      for(int b = 0; b < n_bins; b++)
+        for(int ch = 0; ch < 3; ch++)
+        {
+          bin_gain[b][ch] = CLAMP(bin_gain[b][ch], -1.6f, 1.6f);
+          bin_gn[b][ch] = CLAMP(bin_gn[b][ch], -0.35f, 0.35f);
+        }
+    }
   }
 
   const float inner = (feather <= 0.001f) ? R : R * (1.0f - 0.85f * CLAMP(feather, 0.0f, 1.0f));
   const float inv_span = (R > inner + 1e-4f) ? 1.0f / (R - inner) : 0.0f;
   const float op = CLAMP(opacity, 0.0f, 1.0f);
-  const int y0 = MAX(ro->y, (int)floorf(gy0 - R - 1.0f));
-  const int y1 = MIN(ro->y + ro->height - 1, (int)ceilf(gy1 + R + 1.0f));
+  const int yy0 = MAX(ro->y, (int)floorf(gy0 - R - 1.0f));
+  const int yy1 = MIN(ro->y + ro->height - 1, (int)ceilf(gy1 + R + 1.0f));
 
-  for(int yy = y0; yy <= y1; yy++)
+  for(int yy = yy0; yy <= yy1; yy++)
   {
     const float fy = yy + 0.5f;
     int act[DT_DUSTSPOT_MAX];
@@ -805,12 +963,13 @@ static void _ds_apply_strip(const float *in,
     }
     if(n_act == 0) continue;
 
-    const int x0 = MAX(ro->x, (int)floorf(row_x0));
-    const int x1 = MIN(ro->x + ro->width - 1, (int)ceilf(row_x1));
-    for(int xx = x0; xx <= x1; xx++)
+    const int xx0 = MAX(ro->x, (int)floorf(row_x0));
+    const int xx1 = MIN(ro->x + ro->width - 1, (int)ceilf(row_x1));
+    for(int xx = xx0; xx <= xx1; xx++)
     {
       const float fx = xx + 0.5f;
       float best_d2 = 1e30f, best_s = 0.0f;
+      int best_j = act[0];
       for(int a = 0; a < n_act; a++)
       {
         const int j = act[a];
@@ -820,6 +979,7 @@ static void _ds_apply_strip(const float *in,
         {
           best_d2 = d2;
           best_s = cum_s[j] + t * (cum_s[j + 1] - cum_s[j]);
+          best_j = j;
         }
       }
       if(best_d2 >= (R + 0.5f) * (R + 0.5f)) continue;
@@ -845,6 +1005,11 @@ static void _ds_apply_strip(const float *in,
 
       if(mode == DT_DUSTSPOT_HEAL)
       {
+        const float seg_dx = v[best_j + 1].cx - v[best_j].cx;
+        const float seg_dy = v[best_j + 1].cy - v[best_j].cy;
+        const float seg_l = fmaxf(hypotf(seg_dx, seg_dy), 1e-6f);
+        const float u_lat = CLAMP(((fx - v[best_j].cx) * (-seg_dy) + (fy - v[best_j].cy) * seg_dx)
+                                  / (seg_l * fmaxf(R, 1.0f)), -1.0f, 1.0f);
         const float pos = (total_L > 1e-5f)
                               ? CLAMP(best_s / total_L * (float)n_bins - 0.5f, 0.0f, (float)(n_bins - 1))
                               : 0.0f;
@@ -853,15 +1018,16 @@ static void _ds_apply_strip(const float *in,
         const float bt = pos - (float)b0;
         for(int ch = 0; ch < 3; ch++)
         {
-          const float lg = bin_gain[b0][ch] * (1.0f - bt) + bin_gain[b1][ch] * bt;
-          const float k = CLAMP(expf(lg), 0.1f, 10.0f);
-          o_px[ch] = p_px[ch] * (1.0f - w) + fmaxf(q_px[ch] * k, 0.0f) * w;
+          const float lg_long = bin_gain[b0][ch] * (1.0f - bt) + bin_gain[b1][ch] * bt;
+          const float lg_lat = bin_gn[b0][ch] * (1.0f - bt) + bin_gn[b1][ch] * bt;
+          const float k = CLAMP(expf(lg_long + lg_lat * u_lat), 0.2f, 5.0f);
+          o_px[ch] = o_px[ch] * (1.0f - w) + _ds_apply_gain(q_px[ch], k) * w;
         }
       }
       else
       {
         for(int ch = 0; ch < 3; ch++)
-          o_px[ch] = p_px[ch] * (1.0f - w) + q_px[ch] * w;
+          o_px[ch] = o_px[ch] * (1.0f - w) + q_px[ch] * w;
       }
       o_px[3] = p_px[3];
     }
@@ -903,6 +1069,7 @@ static void _ds_capture_snapshots(dt_iop_module_t *self,
     snap->iwidth = piece->pipe->iwidth;
     snap->iheight = piece->pipe->iheight;
     snap->imgid = piece->pipe->image.id;
+    snap->is_preview = dt_pipe_is_preview(piece->pipe);
   }
   dt_iop_gui_leave_critical_section(self);
 }
@@ -923,24 +1090,23 @@ void process(dt_iop_module_t *self,
   if(!d || d->num_spots <= 0) return;
 
   const int n_tot = MIN(d->num_spots, DT_DUSTSPOT_MAX);
+  ds_circ_t mapped[DT_DUSTSPOT_MAX];
+  if(!_ds_map_spots_to_piece(self, piece, roi_in, d->spot, n_tot, mapped)) return;
+
   for(int i0 = 0; i0 < n_tot;)
   {
     const int K = _ds_group_len(d->spot, n_tot, i0);
     if(K == 1)
     {
-      ds_circ_t c;
-      _ds_map(piece, roi_in, &d->spot[i0], &c);
-      const float pad = 1.45f * c.R + 2.0f;
-      if(!(c.cx + pad < roi_out->x || c.cx - pad > roi_out->x + roi_out->width
-           || c.cy + pad < roi_out->y || c.cy - pad > roi_out->y + roi_out->height))
-        _ds_apply_circle(in, roi_in, out, roi_out, &c, d->mode, d->feather, d->opacity);
+      const ds_circ_t *c = &mapped[i0];
+      const float pad = 1.55f * c->R + 2.0f;
+      if(!(c->cx + pad < roi_out->x || c->cx - pad > roi_out->x + roi_out->width
+           || c->cy + pad < roi_out->y || c->cy - pad > roi_out->y + roi_out->height))
+        _ds_apply_circle(in, roi_in, out, roi_out, c, d->mode, d->feather, d->opacity);
     }
     else
     {
-      ds_circ_t verts[DT_DUSTSPOT_MAX];
-      for(int j = 0; j < K; j++)
-        _ds_map(piece, roi_in, &d->spot[i0 + j], &verts[j]);
-      _ds_apply_strip(in, roi_in, out, roi_out, verts, K, d->mode, d->feather, d->opacity);
+      _ds_apply_strip(in, roi_in, out, roi_out, &mapped[i0], K, d->mode, d->feather, d->opacity);
     }
     i0 += K;
   }
@@ -985,11 +1151,15 @@ void cleanup_pipe(dt_iop_module_t *self,
 
 static float _ds_full_width(dt_iop_module_t *self)
 {
+  if(self && self->dev && self->dev->preview_pipe && self->dev->preview_pipe->iwidth > 0)
+  {
+    const dt_dev_pixelpipe_t *pp = self->dev->preview_pipe;
+    const float iscale = (pp->iscale > 0.0f) ? pp->iscale : 1.0f;
+    return fmaxf((float)pp->iwidth * iscale, 1.0f);
+  }
   if(self && self->dev && self->dev->image_storage.width > 0)
     return (float)self->dev->image_storage.width;
-  const dt_dev_pixelpipe_t *pp = self->dev->preview_pipe;
-  const float iscale = (pp->iscale > 0.0f) ? pp->iscale : 1.0f;
-  return fmaxf((float)pp->iwidth * iscale, 1.0f);
+  return 1.0f;
 }
 
 static gboolean _ds_ptr_to_norm(dt_iop_module_t *self,
@@ -1002,9 +1172,9 @@ static gboolean _ds_ptr_to_norm(dt_iop_module_t *self,
   if(!dt_dev_get_preview_size(self->dev, &wd, &ht)) return FALSE;
   const dt_dev_pixelpipe_t *pp = self->dev->preview_pipe;
   if(pp->iwidth <= 0 || pp->iheight <= 0) return FALSE;
-  float pts[2] = { pzx * wd, pzy * ht };
-  if(!dt_dev_distort_backtransform_plus(self->dev, self->dev->preview_pipe, self->iop_order,
-                                        DT_DEV_TRANSFORM_DIR_FORW_INCL, pts, 1))
+  float DT_ALIGNED_ARRAY pts[2] = { pzx * wd, pzy * ht };
+  if(!dt_dev_distort_backtransform_plus(self->dev, self->dev->preview_pipe, 0.0,
+                                        DT_DEV_TRANSFORM_DIR_ALL, pts, 1))
     return FALSE;
   *nx = pts[0] / (float)pp->iwidth;
   *ny = pts[1] / (float)pp->iheight;
@@ -1020,32 +1190,35 @@ static gboolean _ds_project(dt_iop_module_t *self,
   const dt_dev_pixelpipe_t *pp = self->dev->preview_pipe;
   const float iw = pp->iwidth, ih = pp->iheight;
   if(iw <= 0.0f || ih <= 0.0f) return FALSE;
-  float *pts = (float *)malloc(sizeof(float) * 6 * (size_t)n);
+  float *pts = dt_alloc_align_float(6 * (size_t)n);
   if(!pts) return FALSE;
   for(int i = 0; i < n; i++)
   {
     const dt_iop_dustspot_spot_t *s = &p->spot[i];
+    const float dr = fmaxf(s->r, 1e-6f);
     pts[6 * i + 0] = s->x * iw;
     pts[6 * i + 1] = s->y * ih;
-    pts[6 * i + 2] = (s->x + s->r) * iw;
+    pts[6 * i + 2] = (s->x + dr) * iw;
     pts[6 * i + 3] = s->y * ih;
     pts[6 * i + 4] = (s->x + s->dx) * iw;
     pts[6 * i + 5] = (s->y + s->dy) * ih;
   }
-  const gboolean ok = dt_dev_distort_transform_plus(self->dev, self->dev->preview_pipe, self->iop_order,
-                                                    DT_DEV_TRANSFORM_DIR_FORW_INCL, pts, (size_t)3 * n);
+  const gboolean ok = dt_dev_distort_transform_plus(self->dev, self->dev->preview_pipe, 0.0,
+                                                    DT_DEV_TRANSFORM_DIR_ALL, pts, (size_t)3 * n);
   if(ok)
   {
     for(int i = 0; i < n; i++)
     {
+      const float dr = fmaxf(p->spot[i].r, 1e-6f);
       out[i].cx = pts[6 * i + 0];
       out[i].cy = pts[6 * i + 1];
-      out[i].R = hypotf(pts[6 * i + 2] - pts[6 * i + 0], pts[6 * i + 3] - pts[6 * i + 1]);
+      out[i].R = hypotf(pts[6 * i + 2] - pts[6 * i + 0], pts[6 * i + 3] - pts[6 * i + 1])
+                 * (p->spot[i].r / dr);
       out[i].sx = pts[6 * i + 4];
       out[i].sy = pts[6 * i + 5];
     }
   }
-  free(pts);
+  dt_free_align(pts);
   return ok;
 }
 
@@ -1108,7 +1281,7 @@ static void _ds_delete_group(dt_iop_dustspot_params_t *p, const int group)
 
 static inline float _ds_logv(const float v)
 {
-  return logf(fmaxf(v, 1e-4f));
+  return _ds_log_ped(v);
 }
 
 static inline float _ds_sample(const ds_snap_t *s, const float x, const float y, const int ch)
@@ -1291,123 +1464,95 @@ static float _ds_score_offset(const ds_snap_t *s,
   const double e_clean = (var_n > 0) ? fmax(0.0, var_in_acc / var_n - 1.5 * var_ring_acc / var_n) : 0.0;
   const float R0 = fmaxf(c[0].R, 1.0f);
   const float e_dist = 0.015f * hypotf(ox, oy) / R0;
-  return (float)(e_ring + 0.65 * e_tone + 0.6 * e_clean) + penalty * 0.5f + e_dist;
+  float dir_pen = 0.0f;
+  if(n_poly >= 2)
+  {
+    const float cdx = poly[n_poly - 1].cx - poly[0].cx;
+    const float cdy = poly[n_poly - 1].cy - poly[0].cy;
+    const float clen = hypotf(cdx, cdy);
+    const float olen = hypotf(ox, oy);
+    if(clen > 2.0f * R0 && olen > 1e-4f)
+    {
+      const float abs_cos = fabsf((cdx * ox + cdy * oy) / (clen * olen));
+      if(abs_cos > 0.65f) dir_pen = 0.20f * (abs_cos - 0.65f) / 0.35f;
+    }
+  }
+  return (float)(e_ring + 0.65 * e_tone + 0.6 * e_clean) + penalty * 0.5f + e_dist + dir_pen;
 }
 
-static void _ds_snap_to_px(const ds_snap_t *s, const dt_iop_dustspot_spot_t *sp,
-                           ds_cand_circle_t *out)
+static gboolean _ds_map_probe_to_snap(dt_iop_module_t *self,
+                                       const ds_snap_t *s,
+                                       dt_dev_pixelpipe_t *pipe,
+                                       const dt_iop_dustspot_spot_t *sp,
+                                       const int n_sp,
+                                       ds_cand_circle_t *out,
+                                       const gboolean is_pipe_input)
 {
-  const float sx = s->iwidth * s->roi.scale;
-  const float sy = s->iheight * s->roi.scale;
-  out->cx = sp->x * sx - s->roi.x;
-  out->cy = sp->y * sy - s->roi.y;
-  out->R = fmaxf(sp->r * sx, 1.0f);
+  if(!s || n_sp <= 0 || s->iwidth <= 0.0f || s->iheight <= 0.0f) return FALSE;
+  if(is_pipe_input || !pipe || !self || !self->dev)
+  {
+    const float sx = s->iwidth * s->roi.scale;
+    const float sy = s->iheight * s->roi.scale;
+    for(int i = 0; i < n_sp; i++)
+    {
+      out[i].cx = sp[i].x * sx - s->roi.x;
+      out[i].cy = sp[i].y * sy - s->roi.y;
+      out[i].R = fmaxf(sp[i].r * sx, 1.0f);
+    }
+    return TRUE;
+  }
+
+  float *pts = dt_alloc_align_float(4 * (size_t)n_sp);
+  if(!pts) return FALSE;
+  const float iw = s->iwidth;
+  const float ih = s->iheight;
+  for(int i = 0; i < n_sp; i++)
+  {
+    const float dr = fmaxf(sp[i].r, 1e-6f);
+    pts[4 * i + 0] = sp[i].x * iw;
+    pts[4 * i + 1] = sp[i].y * ih;
+    pts[4 * i + 2] = (sp[i].x + dr) * iw;
+    pts[4 * i + 3] = sp[i].y * ih;
+  }
+  const gboolean ok = dt_dev_distort_transform_plus(self->dev, pipe, self->iop_order,
+                                                    DT_DEV_TRANSFORM_DIR_BACK_EXCL, pts, (size_t)2 * n_sp);
+  if(ok)
+  {
+    const float sc = s->roi.scale;
+    for(int i = 0; i < n_sp; i++)
+    {
+      const float dr = fmaxf(sp[i].r, 1e-6f);
+      const float cx = pts[4 * i + 0] * sc - s->roi.x;
+      const float cy = pts[4 * i + 1] * sc - s->roi.y;
+      const float rx = pts[4 * i + 2] * sc - s->roi.x;
+      const float ry = pts[4 * i + 3] * sc - s->roi.y;
+      out[i].cx = cx;
+      out[i].cy = cy;
+      out[i].R = fmaxf(hypotf(rx - cx, ry - cy) * (sp[i].r / dr), 1.0f);
+    }
+  }
+  dt_free_align(pts);
+  return ok;
 }
 
-/* Finds a clean source offset (normalised) for the polyline [first, first+n) of p. */
-static void _ds_find_source(dt_iop_module_t *self,
-                            const dt_iop_dustspot_params_t *p,
-                            const int first,
-                            const int n,
-                            float *out_dx,
-                            float *out_dy)
+static gboolean _ds_search_snapshot_source(dt_iop_module_t *self,
+                                           const ds_snap_t *snap,
+                                           dt_dev_pixelpipe_t *snap_pipe,
+                                           const gboolean is_pipe_input,
+                                           const dt_iop_dustspot_params_t *p,
+                                           const int first,
+                                           const int n,
+                                           float *out_dx,
+                                           float *out_dy)
 {
-  dt_iop_dustspot_gui_data_t *g = (dt_iop_dustspot_gui_data_t *)self->gui_data;
-  const dt_imgid_t imgid = self->dev->image_storage.id;
-  const dt_iop_dustspot_spot_t *first_sp = &p->spot[first];
-  if(n >= 2)
-  {
-    const float tx = p->spot[first + n - 1].x - first_sp->x;
-    const float ty = p->spot[first + n - 1].y - first_sp->y;
-    const float len = hypotf(tx, ty);
-    const float nx = (len > 1e-6f) ? -ty / len : 1.0f;
-    const float ny = (len > 1e-6f) ? tx / len : 0.0f;
-    const float off = 2.5f * first_sp->r;
-    if(first_sp->x + off * nx >= 0.02f && first_sp->x + off * nx <= 0.98f
-       && first_sp->y + off * ny >= 0.02f && first_sp->y + off * ny <= 0.98f)
-    {
-      *out_dx = off * nx;
-      *out_dy = off * ny;
-    }
-    else
-    {
-      *out_dx = -off * nx;
-      *out_dy = -off * ny;
-    }
-  }
-  else
-  {
-    *out_dx = (first_sp->x + 2.5f * first_sp->r < 0.98f) ? 2.5f * first_sp->r : -2.5f * first_sp->r;
-    *out_dy = 0.0f;
-  }
-  if(!g || n <= 0) return;
-
-  // evenly subsample vertices for snapshot coverage check
-  int idx[12];
-  int m_probe = 0;
-  if(n <= 12)
-    for(int i = 0; i < n; i++) idx[m_probe++] = first + i;
-  else
-    for(int i = 0; i < 12; i++) idx[m_probe++] = first + (int)((float)i * (n - 1) / 11.0f + 0.5f);
-
-  ds_snap_t local = { 0 };
-  const ds_snap_t *snap = NULL;
-  float *copy = NULL;
-
-  dt_iop_gui_enter_critical_section(self);
-  ds_cand_circle_t probe[12];
-  const ds_snap_t *choices[2] = { &g->snap_full, &g->snap_prev };
-  for(int k = 0; k < 2 && !snap; k++)
-  {
-    const ds_snap_t *cs = choices[k];
-    if(!cs->buf) continue;
-    for(int i = 0; i < m_probe; i++) _ds_snap_to_px(cs, &p->spot[idx[i]], &probe[i]);
-    if(_ds_snapshot_covers(cs, imgid, probe, m_probe))
-    {
-      local = *cs;
-      const size_t nf = (size_t)cs->w * cs->h * 4;
-      copy = (float *)malloc(nf * sizeof(float));
-      if(copy)
-      {
-        memcpy(copy, cs->buf, nf * sizeof(float));
-        local.buf = copy;
-        snap = &local;
-      }
-    }
-  }
-  dt_iop_gui_leave_critical_section(self);
-
-  dt_mipmap_buffer_t mbuf = { .size = DT_MIPMAP_NONE };
-  if(!snap)
-  {
-    dt_mipmap_cache_get(&mbuf, imgid, DT_MIPMAP_F, DT_MIPMAP_TESTLOCK, 'r');
-    if(mbuf.buf && mbuf.width >= 8 && mbuf.height >= 8)
-    {
-      local.imgid = imgid;
-      local.iwidth = mbuf.width;
-      local.iheight = mbuf.height;
-      local.roi.x = 0;
-      local.roi.y = 0;
-      local.roi.width = mbuf.width;
-      local.roi.height = mbuf.height;
-      local.roi.scale = 1.0f;
-      local.w = mbuf.width;
-      local.h = mbuf.height;
-      local.buf = (float *)mbuf.buf;
-      snap = &local;
-    }
-  }
-  if(!snap)
-  {
-    dt_mipmap_cache_release(&mbuf);
-    return;
-  }
-
   ds_cand_circle_t poly[DS_STRIP_VERTS_MAX];
   const int n_poly = MIN(n, DS_STRIP_VERTS_MAX);
-  for(int i = 0; i < n_poly; i++) _ds_snap_to_px(snap, &p->spot[first + i], &poly[i]);
+  if(!_ds_map_probe_to_snap(self, snap, snap_pipe, &p->spot[first], n_poly, poly, is_pipe_input))
+    return FALSE;
+  if(!_ds_snapshot_covers(snap, snap->imgid, poly, n_poly))
+    return FALSE;
 
-  ds_cand_circle_t circ[32];
+  ds_cand_circle_t circ[48];
   int m = 0;
   if(n_poly == 1)
   {
@@ -1421,7 +1566,7 @@ static void _ds_find_source(dt_iop_module_t *self,
     for(int j = 1; j < n_poly; j++)
       cum_l[j] = cum_l[j - 1] + hypotf(poly[j].cx - poly[j - 1].cx, poly[j].cy - poly[j - 1].cy);
     const float poly_len = cum_l[n_poly - 1];
-    m = CLAMP((int)ceilf(poly_len / fmaxf(1.2f * poly[0].R, 2.0f)) + 1, 2, 32);
+    m = CLAMP((int)ceilf(poly_len / fmaxf(1.2f * poly[0].R, 2.0f)) + 1, 2, 48);
     for(int i = 0; i < m; i++)
     {
       const float target_s = (m > 1) ? ((float)i / (float)(m - 1)) * poly_len : 0.0f;
@@ -1437,10 +1582,17 @@ static void _ds_find_source(dt_iop_module_t *self,
 
   ds_cand_circle_t others[DT_DUSTSPOT_MAX];
   int n_others = 0;
-  for(int i = 0; i < p->num_spots; i++)
+  if(first > 0)
   {
-    if(i >= first && i < first + n) continue;
-    _ds_snap_to_px(snap, &p->spot[i], &others[n_others++]);
+    if(_ds_map_probe_to_snap(self, snap, snap_pipe, p->spot, first, others, is_pipe_input))
+      n_others += first;
+  }
+  const int after_idx = first + n;
+  if(after_idx < p->num_spots)
+  {
+    const int rem = p->num_spots - after_idx;
+    if(_ds_map_probe_to_snap(self, snap, snap_pipe, &p->spot[after_idx], rem, others + n_others, is_pipe_input))
+      n_others += rem;
   }
 
   float rs = 1.0f;
@@ -1466,15 +1618,159 @@ static void _ds_find_source(dt_iop_module_t *self,
       }
     }
   }
-  if(found && best < 1e8f)
+  if(!found || best >= 1e8f) return FALSE;
+
+  if(is_pipe_input || !snap_pipe || !self || !self->dev)
   {
     const float sx = snap->iwidth * snap->roi.scale;
     const float sy = snap->iheight * snap->roi.scale;
     *out_dx = bx / sx;
     *out_dy = by / sy;
+    return TRUE;
+  }
+
+  const dt_iop_dustspot_spot_t *mid_sp = &p->spot[first + n / 2];
+  float DT_ALIGNED_ARRAY mid_pt[2] = { mid_sp->x * snap_pipe->iwidth, mid_sp->y * snap_pipe->iheight };
+  if(dt_dev_distort_transform_plus(self->dev, snap_pipe, self->iop_order,
+                                   DT_DEV_TRANSFORM_DIR_BACK_EXCL, mid_pt, 1))
+  {
+    float DT_ALIGNED_ARRAY src_pt[2] = {
+      mid_pt[0] + bx / snap->roi.scale,
+      mid_pt[1] + by / snap->roi.scale
+    };
+    if(dt_dev_distort_backtransform_plus(self->dev, snap_pipe, self->iop_order,
+                                         DT_DEV_TRANSFORM_DIR_BACK_EXCL, src_pt, 1))
+    {
+      *out_dx = src_pt[0] / (float)snap_pipe->iwidth - mid_sp->x;
+      *out_dy = src_pt[1] / (float)snap_pipe->iheight - mid_sp->y;
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+/* Finds a clean source offset (normalised) for the polyline [first, first+n) of p. */
+static void _ds_find_source(dt_iop_module_t *self,
+                            const dt_iop_dustspot_params_t *p,
+                            const int first,
+                            const int n,
+                            float *out_dx,
+                            float *out_dy)
+{
+  dt_iop_dustspot_gui_data_t *g = (dt_iop_dustspot_gui_data_t *)self->gui_data;
+  const dt_imgid_t imgid = self->dev->image_storage.id;
+  const dt_iop_dustspot_spot_t *first_sp = &p->spot[first];
+  const dt_dev_pixelpipe_t *pp = self->dev->preview_pipe;
+  const float iw = (pp && pp->iwidth > 0) ? (float)pp->iwidth : _ds_full_width(self);
+  const float ih = (pp && pp->iheight > 0) ? (float)pp->iheight : iw;
+  const float r_px = fmaxf(first_sp->r * iw, 2.0f);
+
+  if(n >= 2)
+  {
+    const float tx = (p->spot[first + n - 1].x - first_sp->x) * iw;
+    const float ty = (p->spot[first + n - 1].y - first_sp->y) * ih;
+    const float len = hypotf(tx, ty);
+    const float nx = (len > 1e-6f) ? -ty / len : 1.0f;
+    const float ny = (len > 1e-6f) ? tx / len : 0.0f;
+    const float off = 2.5f * r_px;
+    const float cand_dx = (off * nx) / iw;
+    const float cand_dy = (off * ny) / ih;
+    if(first_sp->x + cand_dx >= 0.02f && first_sp->x + cand_dx <= 0.98f
+       && first_sp->y + cand_dy >= 0.02f && first_sp->y + cand_dy <= 0.98f)
+    {
+      *out_dx = cand_dx;
+      *out_dy = cand_dy;
+    }
+    else
+    {
+      *out_dx = -cand_dx;
+      *out_dy = -cand_dy;
+    }
+  }
+  else
+  {
+    const float cand_dx = (2.5f * r_px) / iw;
+    *out_dx = (first_sp->x + cand_dx < 0.98f) ? cand_dx : -cand_dx;
+    *out_dy = 0.0f;
+  }
+  if(!g || n <= 0) return;
+
+  ds_snap_t cand_snaps[2] = { { 0 }, { 0 } };
+  float *copies[2] = { NULL, NULL };
+
+  dt_iop_gui_enter_critical_section(self);
+  const ds_snap_t *choices[2] = { &g->snap_full, &g->snap_prev };
+  for(int k = 0; k < 2; k++)
+  {
+    const ds_snap_t *cs = choices[k];
+    if(!cs->buf || cs->w < 8 || cs->h < 8 || cs->imgid != imgid) continue;
+    const size_t nf = (size_t)cs->w * cs->h * 4;
+    copies[k] = (float *)malloc(nf * sizeof(float));
+    if(copies[k])
+    {
+      memcpy(copies[k], cs->buf, nf * sizeof(float));
+      cand_snaps[k] = *cs;
+      cand_snaps[k].buf = copies[k];
+    }
+  }
+  dt_iop_gui_leave_critical_section(self);
+
+  gboolean ok = FALSE;
+  for(int k = 0; k < 2 && !ok; k++)
+  {
+    if(!cand_snaps[k].buf) continue;
+    dt_dev_pixelpipe_t *snap_pipe = cand_snaps[k].is_preview ? self->dev->preview_pipe : self->dev->full.pipe;
+    ok = _ds_search_snapshot_source(self, &cand_snaps[k], snap_pipe, FALSE, p, first, n, out_dx, out_dy);
+  }
+  free(copies[0]);
+  free(copies[1]);
+  if(ok) return;
+
+  if(self->dev->image_storage.buf_dsc.filters == 0u
+     && self->dev->image_storage.buf_dsc.channels == 4
+     && self->dev->image_storage.buf_dsc.datatype == TYPE_FLOAT)
+  {
+    dt_mipmap_buffer_t fbuf = { .size = DT_MIPMAP_NONE };
+    dt_mipmap_cache_get(&fbuf, imgid, DT_MIPMAP_FULL, DT_MIPMAP_TESTLOCK, 'r');
+    if(fbuf.buf && fbuf.width >= 8 && fbuf.height >= 8)
+    {
+      ds_snap_t local = { 0 };
+      local.imgid = imgid;
+      local.iwidth = fbuf.width;
+      local.iheight = fbuf.height;
+      local.roi.x = 0;
+      local.roi.y = 0;
+      local.roi.width = fbuf.width;
+      local.roi.height = fbuf.height;
+      local.roi.scale = 1.0f;
+      local.w = fbuf.width;
+      local.h = fbuf.height;
+      local.buf = (float *)fbuf.buf;
+      ok = _ds_search_snapshot_source(self, &local, NULL, TRUE, p, first, n, out_dx, out_dy);
+    }
+    dt_mipmap_cache_release(&fbuf);
+    if(ok) return;
+  }
+
+  dt_mipmap_buffer_t mbuf = { .size = DT_MIPMAP_NONE };
+  dt_mipmap_cache_get(&mbuf, imgid, DT_MIPMAP_F, DT_MIPMAP_TESTLOCK, 'r');
+  if(mbuf.buf && mbuf.width >= 8 && mbuf.height >= 8)
+  {
+    ds_snap_t local = { 0 };
+    local.imgid = imgid;
+    local.iwidth = mbuf.width;
+    local.iheight = mbuf.height;
+    local.roi.x = 0;
+    local.roi.y = 0;
+    local.roi.width = mbuf.width;
+    local.roi.height = mbuf.height;
+    local.roi.scale = 1.0f;
+    local.w = mbuf.width;
+    local.h = mbuf.height;
+    local.buf = (float *)mbuf.buf;
+    _ds_search_snapshot_source(self, &local, NULL, TRUE, p, first, n, out_dx, out_dy);
   }
   dt_mipmap_cache_release(&mbuf);
-  free(copy);
 }
 
 /* ------------------------------------------------------------------------------------------
@@ -1674,15 +1970,31 @@ int mouse_moved(dt_iop_module_t *self,
         }
         resize_ratio = (d0 > 1e-4f) ? d1 / d0 : 1.0f;
       }
+      float eff_ddx = ddx, eff_ddy = ddy;
+      if(g->drag == DS_DRAG_MOVE)
+      {
+        float min_ddx = -1e9f, max_ddx = 1e9f;
+        float min_ddy = -1e9f, max_ddy = 1e9f;
+        for(int i = 0; i < pp->num_spots && i < p->num_spots; i++)
+        {
+          if(pp->spot[i].group != grp) continue;
+          min_ddx = fmaxf(min_ddx, -pp->spot[i].x);
+          max_ddx = fminf(max_ddx, 1.0f - pp->spot[i].x);
+          min_ddy = fmaxf(min_ddy, -pp->spot[i].y);
+          max_ddy = fminf(max_ddy, 1.0f - pp->spot[i].y);
+        }
+        eff_ddx = CLAMP(ddx, min_ddx, max_ddx);
+        eff_ddy = CLAMP(ddy, min_ddy, max_ddy);
+      }
       for(int i = 0; i < pp->num_spots && i < p->num_spots; i++)
       {
         if(pp->spot[i].group != grp) continue;
         if(g->drag == DS_DRAG_MOVE)
         {
-          p->spot[i].x = CLAMP(pp->spot[i].x + ddx, 0.0f, 1.0f);
-          p->spot[i].y = CLAMP(pp->spot[i].y + ddy, 0.0f, 1.0f);
-          p->spot[i].dx = pp->spot[i].dx - (p->spot[i].x - pp->spot[i].x);
-          p->spot[i].dy = pp->spot[i].dy - (p->spot[i].y - pp->spot[i].y);
+          p->spot[i].x = pp->spot[i].x + eff_ddx;
+          p->spot[i].y = pp->spot[i].y + eff_ddy;
+          p->spot[i].dx = pp->spot[i].dx - eff_ddx;
+          p->spot[i].dy = pp->spot[i].dy - eff_ddy;
         }
         else if(g->drag == DS_DRAG_SOURCE)
         {
@@ -2291,20 +2603,26 @@ void gui_post_expose(dt_iop_module_t *self,
   if(g->drag == DS_DRAG_STROKE && g->n_stroke > 0)
   {
     const float iw = self->dev->preview_pipe->iwidth, ih = self->dev->preview_pipe->iheight;
-    float pts[2 * DS_STROKE_MAX];
-    for(int i = 0; i < g->n_stroke; i++)
+    const float b_norm = _ds_brush_norm(self);
+    const float dr = fmaxf(b_norm, 1e-6f);
+    float *pts = dt_alloc_align_float(2 * ((size_t)g->n_stroke + 1));
+    if(pts)
     {
-      pts[2 * i] = g->stroke[i].x * iw;
-      pts[2 * i + 1] = g->stroke[i].y * ih;
-    }
-    float rp[2] = { (g->stroke[0].x + _ds_brush_norm(self)) * iw, g->stroke[0].y * ih };
-    if(dt_dev_distort_transform_plus(self->dev, self->dev->preview_pipe, self->iop_order,
-                                     DT_DEV_TRANSFORM_DIR_FORW_INCL, pts, g->n_stroke)
-       && dt_dev_distort_transform_plus(self->dev, self->dev->preview_pipe, self->iop_order,
-                                        DT_DEV_TRANSFORM_DIR_FORW_INCL, rp, 1))
-    {
-      const float R = hypotf(rp[0] - pts[0], rp[1] - pts[1]);
-      _ds_draw_capsule(cr, pts, g->n_stroke, R, lw * 1.2, 1.0, 0.62, 0.12, FALSE);
+      for(int i = 0; i < g->n_stroke; i++)
+      {
+        pts[2 * i] = g->stroke[i].x * iw;
+        pts[2 * i + 1] = g->stroke[i].y * ih;
+      }
+      pts[2 * g->n_stroke] = (g->stroke[0].x + dr) * iw;
+      pts[2 * g->n_stroke + 1] = g->stroke[0].y * ih;
+      if(dt_dev_distort_transform_plus(self->dev, self->dev->preview_pipe, 0.0,
+                                       DT_DEV_TRANSFORM_DIR_ALL, pts, (size_t)g->n_stroke + 1))
+      {
+        const float R = hypotf(pts[2 * g->n_stroke] - pts[0], pts[2 * g->n_stroke + 1] - pts[1])
+                        * (b_norm / dr);
+        _ds_draw_capsule(cr, pts, g->n_stroke, R, lw * 1.2, 1.0, 0.62, 0.12, FALSE);
+      }
+      dt_free_align(pts);
     }
   }
   else if(g->drag == DS_DRAG_NONE && g->cur_valid && g->hover_idx < 0
@@ -2314,12 +2632,16 @@ void gui_post_expose(dt_iop_module_t *self,
     float nx = 0.0f, ny = 0.0f;
     if(_ds_ptr_to_norm(self, g->cur_px, g->cur_py, &nx, &ny))
     {
-      float rp[4] = { nx * pp->iwidth, ny * pp->iheight, (nx + _ds_brush_norm(self)) * pp->iwidth,
-                      ny * pp->iheight };
-      if(dt_dev_distort_transform_plus(self->dev, self->dev->preview_pipe, self->iop_order,
-                                       DT_DEV_TRANSFORM_DIR_FORW_INCL, rp, 2))
+      const float b_norm = _ds_brush_norm(self);
+      const float dr = fmaxf(b_norm, 1e-6f);
+      float DT_ALIGNED_ARRAY rp[4] = {
+        nx * pp->iwidth, ny * pp->iheight,
+        (nx + dr) * pp->iwidth, ny * pp->iheight
+      };
+      if(dt_dev_distort_transform_plus(self->dev, self->dev->preview_pipe, 0.0,
+                                       DT_DEV_TRANSFORM_DIR_ALL, rp, 2))
       {
-        const float R_cur = hypotf(rp[2] - rp[0], rp[3] - rp[1]);
+        const float R_cur = hypotf(rp[2] - rp[0], rp[3] - rp[1]) * (b_norm / dr);
         const double circ = 2.0 * M_PI * fmax((double)R_cur, 0.35 * lw);
         const double dlen = fmin(3.0 * lw, fmax(circ / 8.0, 0.45 * lw));
         double dash[2] = { dlen, dlen };

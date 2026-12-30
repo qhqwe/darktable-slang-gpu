@@ -23,6 +23,7 @@
 #include "common/darktable.h"
 #include "common/debug.h"
 #include "common/exif.h"
+#include "common/file_location.h"
 #include "common/film.h"
 #include "common/grouping.h"
 #include "common/history.h"
@@ -38,12 +39,84 @@
 #include "develop/pixelpipe_hb.h"
 #include "imageio/imageio_dng.h"
 
+#include <gio/gio.h>
 #include <glib/gstdio.h>
 #include <math.h>
 #include <sqlite3.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <tiffio.h>
+
+typedef struct _stitch_disk_tile_t
+{
+  FILE *fp;
+  char *path;
+  int width;
+  int height;
+} _stitch_disk_tile_t;
+
+static inline int _stitch_fseek64(FILE *fp, const uint64_t off)
+{
+#ifdef _WIN32
+  return _fseeki64(fp, (__int64)off, SEEK_SET);
+#else
+  return fseeko(fp, (off_t)off, SEEK_SET);
+#endif
+}
+
+static int _disk_read_rows(void *ctx, int y0, int num_rows, float *dst)
+{
+  const _stitch_disk_tile_t *dt = (const _stitch_disk_tile_t *)ctx;
+  if(!dt || !dt->fp || !dst || y0 < 0 || num_rows <= 0 || y0 + num_rows > dt->height)
+    return 1;
+  const uint64_t off = (uint64_t)y0 * (uint64_t)dt->width * 3ULL * (uint64_t)sizeof(float);
+  if(_stitch_fseek64(dt->fp, off) != 0)
+    return 1;
+  const size_t nfloats = (size_t)num_rows * (size_t)dt->width * 3u;
+  return (fread(dst, sizeof(float), nfloats, dt->fp) == nfloats) ? 0 : 1;
+}
+
+static int _disk_read_subrect(void *ctx, int x0, int y0, int sub_w, int sub_h, float *dst)
+{
+  const _stitch_disk_tile_t *dt = (const _stitch_disk_tile_t *)ctx;
+  if(!dt || !dt->fp || !dst || x0 < 0 || y0 < 0 || sub_w <= 0 || sub_h <= 0
+     || x0 + sub_w > dt->width || y0 + sub_h > dt->height)
+    return 1;
+
+  if(x0 == 0 && sub_w == dt->width)
+    return _disk_read_rows(ctx, y0, sub_h, dst);
+
+  const size_t row_floats = (size_t)sub_w * 3u;
+  for(int dy = 0; dy < sub_h; dy++)
+  {
+    const uint64_t off = ((uint64_t)(y0 + dy) * (uint64_t)dt->width + (uint64_t)x0)
+                         * 3ULL * (uint64_t)sizeof(float);
+    if(_stitch_fseek64(dt->fp, off) != 0)
+      return 1;
+    if(fread(dst + (size_t)dy * row_floats, sizeof(float), row_floats, dt->fp) != row_floats)
+      return 1;
+  }
+  return 0;
+}
+
+static void _disk_tile_cleanup(_stitch_disk_tile_t *dt)
+{
+  if(!dt) return;
+  if(dt->fp)
+  {
+    fclose(dt->fp);
+    dt->fp = NULL;
+  }
+  if(dt->path)
+  {
+    g_unlink(dt->path);
+    g_free(dt->path);
+    dt->path = NULL;
+  }
+  dt->width = 0;
+  dt->height = 0;
+}
 
 #define STITCH_MAX_TILES 12
 
@@ -257,11 +330,13 @@ static float _read_tile_dpi(const char *path)
   return (xres >= 50.0f && xres <= 20000.0f) ? xres : 0.0f;
 }
 
-static int _load_tile_linear(const dt_imgid_t imgid,
-                             const double scale,
-                             float **out_rgb,
-                             int *out_w,
-                             int *out_h)
+static int _load_tile_source(const dt_imgid_t imgid,
+                              const double scale,
+                              const gboolean disk_backed,
+                              float **out_rgb,
+                              _stitch_disk_tile_t *out_disk,
+                              int *out_w,
+                              int *out_h)
 {
   dt_develop_t dev;
   dt_dev_init(&dev, FALSE);
@@ -347,72 +422,212 @@ static int _load_tile_linear(const dt_imgid_t imgid,
 
   if(scale >= 0.999)
   {
-    float *rgb = (float *)malloc((size_t)bw * bh * 3 * sizeof(float));
-    if(!rgb)
+    if(!disk_backed)
     {
-      dt_dev_pixelpipe_cleanup(&pipe);
-      dt_mipmap_cache_release(&mbuf);
-      dt_dev_cleanup(&dev);
-      return 3;
+      float *rgb = (float *)malloc((size_t)bw * bh * 3 * sizeof(float));
+      if(!rgb)
+      {
+        dt_dev_pixelpipe_cleanup(&pipe);
+        dt_mipmap_cache_release(&mbuf);
+        dt_dev_cleanup(&dev);
+        return 3;
+      }
+      const size_t total = (size_t)bw * bh;
+      for(size_t k = 0; k < total; k++)
+      {
+        rgb[3 * k] = rgba[4 * k];
+        rgb[3 * k + 1] = rgba[4 * k + 1];
+        rgb[3 * k + 2] = rgba[4 * k + 2];
+      }
+      *out_rgb = rgb;
+      *out_w = bw;
+      *out_h = bh;
     }
-    const size_t total = (size_t)bw * bh;
-    for(size_t k = 0; k < total; k++)
+    else
     {
-      rgb[3 * k] = rgba[4 * k];
-      rgb[3 * k + 1] = rgba[4 * k + 1];
-      rgb[3 * k + 2] = rgba[4 * k + 2];
+      char tmpdir[PATH_MAX] = { 0 };
+      dt_loc_get_tmp_dir(tmpdir, sizeof(tmpdir));
+      char *tpath = g_strdup_printf("%s" G_DIR_SEPARATOR_S "dt_stitch_%d_%llu.bin",
+                                    tmpdir, (int)imgid,
+                                    (unsigned long long)g_get_monotonic_time());
+      FILE *fp = tpath ? g_fopen(tpath, "w+b") : NULL;
+      const int strip_h = 64;
+      float *strip = (float *)malloc((size_t)strip_h * (size_t)bw * 3u * sizeof(float));
+      if(!fp || !strip)
+      {
+        free(strip);
+        if(fp) fclose(fp);
+        if(tpath) g_unlink(tpath);
+        g_free(tpath);
+        dt_dev_pixelpipe_cleanup(&pipe);
+        dt_mipmap_cache_release(&mbuf);
+        dt_dev_cleanup(&dev);
+        return 3;
+      }
+      int io_ok = 1;
+      for(int y0 = 0; y0 < bh && io_ok; y0 += strip_h)
+      {
+        const int nh = (y0 + strip_h <= bh) ? strip_h : (bh - y0);
+        const size_t px_cnt = (size_t)nh * (size_t)bw;
+        const float *src_p = rgba + (size_t)y0 * (size_t)bw * 4u;
+        for(size_t k = 0; k < px_cnt; k++)
+        {
+          strip[3 * k] = src_p[4 * k];
+          strip[3 * k + 1] = src_p[4 * k + 1];
+          strip[3 * k + 2] = src_p[4 * k + 2];
+        }
+        if(fwrite(strip, sizeof(float), px_cnt * 3u, fp) != px_cnt * 3u)
+          io_ok = 0;
+      }
+      free(strip);
+      if(!io_ok || fflush(fp) != 0)
+      {
+        fclose(fp);
+        g_unlink(tpath);
+        g_free(tpath);
+        dt_dev_pixelpipe_cleanup(&pipe);
+        dt_mipmap_cache_release(&mbuf);
+        dt_dev_cleanup(&dev);
+        return 1;
+      }
+      out_disk->fp = fp;
+      out_disk->path = tpath;
+      out_disk->width = bw;
+      out_disk->height = bh;
+      *out_rgb = NULL;
+      *out_w = bw;
+      *out_h = bh;
     }
-    *out_rgb = rgb;
-    *out_w = bw;
-    *out_h = bh;
   }
   else
   {
     const int dw = MAX(16, (int)lround((double)bw * scale));
     const int dh = MAX(16, (int)lround((double)bh * scale));
-    float *rgb = (float *)malloc((size_t)dw * dh * 3 * sizeof(float));
-    if(!rgb)
-    {
-      dt_dev_pixelpipe_cleanup(&pipe);
-      dt_mipmap_cache_release(&mbuf);
-      dt_dev_cleanup(&dev);
-      return 3;
-    }
     const double sx_ratio = (double)bw / (double)dw;
     const double sy_ratio = (double)bh / (double)dh;
-    DT_OMP_FOR()
-    for(int y = 0; y < dh; y++)
+    if(!disk_backed)
     {
-      const int sy0 = CLAMP((int)floor((double)y * sy_ratio), 0, bh - 1);
-      const int sy1 = CLAMP((int)ceil((double)(y + 1) * sy_ratio), sy0 + 1, bh);
-      for(int x = 0; x < dw; x++)
+      float *rgb = (float *)malloc((size_t)dw * dh * 3 * sizeof(float));
+      if(!rgb)
       {
-        const int sx0 = CLAMP((int)floor((double)x * sx_ratio), 0, bw - 1);
-        const int sx1 = CLAMP((int)ceil((double)(x + 1) * sx_ratio), sx0 + 1, bw);
-        double acc[3] = { 0.0, 0.0, 0.0 };
-        int cnt = 0;
-        for(int sy = sy0; sy < sy1; sy++)
+        dt_dev_pixelpipe_cleanup(&pipe);
+        dt_mipmap_cache_release(&mbuf);
+        dt_dev_cleanup(&dev);
+        return 3;
+      }
+      DT_OMP_FOR()
+      for(int y = 0; y < dh; y++)
+      {
+        const int sy0 = CLAMP((int)floor((double)y * sy_ratio), 0, bh - 1);
+        const int sy1 = CLAMP((int)ceil((double)(y + 1) * sy_ratio), sy0 + 1, bh);
+        for(int x = 0; x < dw; x++)
         {
-          const float *row = rgba + ((size_t)sy * bw + sx0) * 4;
-          for(int sx = sx0; sx < sx1; sx++)
+          const int sx0 = CLAMP((int)floor((double)x * sx_ratio), 0, bw - 1);
+          const int sx1 = CLAMP((int)ceil((double)(x + 1) * sx_ratio), sx0 + 1, bw);
+          double acc[3] = { 0.0, 0.0, 0.0 };
+          int cnt = 0;
+          for(int sy = sy0; sy < sy1; sy++)
           {
-            acc[0] += row[0];
-            acc[1] += row[1];
-            acc[2] += row[2];
-            row += 4;
-            cnt++;
+            const float *row = rgba + ((size_t)sy * bw + sx0) * 4;
+            for(int sx = sx0; sx < sx1; sx++)
+            {
+              acc[0] += row[0];
+              acc[1] += row[1];
+              acc[2] += row[2];
+              row += 4;
+              cnt++;
+            }
+          }
+          const float inv = cnt > 0 ? 1.0f / (float)cnt : 0.0f;
+          float *dst = rgb + ((size_t)y * dw + x) * 3;
+          dst[0] = (float)acc[0] * inv;
+          dst[1] = (float)acc[1] * inv;
+          dst[2] = (float)acc[2] * inv;
+        }
+      }
+      *out_rgb = rgb;
+      *out_w = dw;
+      *out_h = dh;
+    }
+    else
+    {
+      char tmpdir[PATH_MAX] = { 0 };
+      dt_loc_get_tmp_dir(tmpdir, sizeof(tmpdir));
+      char *tpath = g_strdup_printf("%s" G_DIR_SEPARATOR_S "dt_stitch_%d_%llu.bin",
+                                    tmpdir, (int)imgid,
+                                    (unsigned long long)g_get_monotonic_time());
+      FILE *fp = tpath ? g_fopen(tpath, "w+b") : NULL;
+      const int strip_h = 64;
+      float *strip = (float *)malloc((size_t)strip_h * (size_t)dw * 3u * sizeof(float));
+      if(!fp || !strip)
+      {
+        free(strip);
+        if(fp) fclose(fp);
+        if(tpath) g_unlink(tpath);
+        g_free(tpath);
+        dt_dev_pixelpipe_cleanup(&pipe);
+        dt_mipmap_cache_release(&mbuf);
+        dt_dev_cleanup(&dev);
+        return 3;
+      }
+      int io_ok = 1;
+      for(int y0 = 0; y0 < dh && io_ok; y0 += strip_h)
+      {
+        const int nh = (y0 + strip_h <= dh) ? strip_h : (dh - y0);
+        DT_OMP_FOR()
+        for(int dy = 0; dy < nh; dy++)
+        {
+          const int y = y0 + dy;
+          const int sy0 = CLAMP((int)floor((double)y * sy_ratio), 0, bh - 1);
+          const int sy1 = CLAMP((int)ceil((double)(y + 1) * sy_ratio), sy0 + 1, bh);
+          for(int x = 0; x < dw; x++)
+          {
+            const int sx0 = CLAMP((int)floor((double)x * sx_ratio), 0, bw - 1);
+            const int sx1 = CLAMP((int)ceil((double)(x + 1) * sx_ratio), sx0 + 1, bw);
+            double acc[3] = { 0.0, 0.0, 0.0 };
+            int cnt = 0;
+            for(int sy = sy0; sy < sy1; sy++)
+            {
+              const float *row = rgba + ((size_t)sy * bw + sx0) * 4;
+              for(int sx = sx0; sx < sx1; sx++)
+              {
+                acc[0] += row[0];
+                acc[1] += row[1];
+                acc[2] += row[2];
+                row += 4;
+                cnt++;
+              }
+            }
+            const float inv = cnt > 0 ? 1.0f / (float)cnt : 0.0f;
+            float *dst = strip + ((size_t)dy * dw + x) * 3;
+            dst[0] = (float)acc[0] * inv;
+            dst[1] = (float)acc[1] * inv;
+            dst[2] = (float)acc[2] * inv;
           }
         }
-        const float inv = cnt > 0 ? 1.0f / (float)cnt : 0.0f;
-        float *dst = rgb + ((size_t)y * dw + x) * 3;
-        dst[0] = (float)acc[0] * inv;
-        dst[1] = (float)acc[1] * inv;
-        dst[2] = (float)acc[2] * inv;
+        const size_t nfloats = (size_t)nh * (size_t)dw * 3u;
+        if(fwrite(strip, sizeof(float), nfloats, fp) != nfloats)
+          io_ok = 0;
       }
+      free(strip);
+      if(!io_ok || fflush(fp) != 0)
+      {
+        fclose(fp);
+        g_unlink(tpath);
+        g_free(tpath);
+        dt_dev_pixelpipe_cleanup(&pipe);
+        dt_mipmap_cache_release(&mbuf);
+        dt_dev_cleanup(&dev);
+        return 1;
+      }
+      out_disk->fp = fp;
+      out_disk->path = tpath;
+      out_disk->width = dw;
+      out_disk->height = dh;
+      *out_rgb = NULL;
+      *out_w = dw;
+      *out_h = dh;
     }
-    *out_rgb = rgb;
-    *out_w = dw;
-    *out_h = dh;
   }
 
   dt_dev_pixelpipe_cleanup(&pipe);
@@ -422,19 +637,90 @@ static int _load_tile_linear(const dt_imgid_t imgid,
   return 0;
 }
 
-static int _write_stitched_tiff(const char *filename,
-                                const float *rgb,
-                                const int w,
-                                const int h,
-                                const dt_image_t *ref_img,
-                                const float out_dpi,
-                                const void *exif_blob,
-                                const int exif_len)
+typedef struct _tiff_stream_ctx_t
 {
+  TIFF *tif;
+  uint16_t *row16;
+  int w;
+  int h;
+  gboolean is_hdr;
+} _tiff_stream_ctx_t;
+
+static int _tiff_stream_write_band(void *wctx,
+                                   int y0,
+                                   int num_rows,
+                                   const float *rgb_rows)
+{
+  _tiff_stream_ctx_t *t = (_tiff_stream_ctx_t *)wctx;
+  if(!t || !t->tif || !rgb_rows) return 1;
+  for(int dy = 0; dy < num_rows; dy++)
+  {
+    const int y = y0 + dy;
+    if(y < 0 || y >= t->h) continue;
+    const float *src = rgb_rows + (size_t)dy * (size_t)t->w * 3u;
+    if(t->is_hdr)
+    {
+      if(TIFFWriteScanline(t->tif, (tdata_t)src, (uint32_t)y, 0) < 0)
+        return 1;
+    }
+    else
+    {
+      const int nvals = t->w * 3;
+      for(int k = 0; k < nvals; k++)
+      {
+        const float v = CLAMP(src[k], 0.0f, 1.0f);
+        t->row16[k] = (uint16_t)lroundf(v * 65535.0f);
+      }
+      if(TIFFWriteScanline(t->tif, t->row16, (uint32_t)y, 0) < 0)
+        return 1;
+    }
+  }
+  return 0;
+}
+
+typedef struct _dng_stream_produce_ctx_t
+{
+  const dt_stitch_tile_t *tiles;
+  int n;
+  const dt_stitch_xform_t *xforms;
+  int *ow;
+  int *oh;
+  _stitch_cb_ctx_t *cb_ctx;
+  int compose_rc;
+} _dng_stream_produce_ctx_t;
+
+static int _dng_stream_producer(void *pctx,
+                                dt_imageio_dng_write_band_fn write_band,
+                                void *wctx)
+{
+  _dng_stream_produce_ctx_t *d = (_dng_stream_produce_ctx_t *)pctx;
+  d->compose_rc = dt_stitch_compose_stream(d->tiles, d->n, d->xforms,
+                                           d->ow, d->oh,
+                                           (dt_stitch_write_rows_cb)write_band, wctx,
+                                           _stitch_cancel_cb, _stitch_progress_cb, d->cb_ctx);
+  return (d->compose_rc == 0) ? 0 : 1;
+}
+
+static int _write_stitched_tiff_stream(const char *filename,
+                                       const dt_stitch_tile_t *tiles,
+                                       const int n,
+                                       const dt_stitch_xform_t *xforms,
+                                       int *ow,
+                                       int *oh,
+                                       const dt_image_t *ref_img,
+                                       const float out_dpi,
+                                       const void *exif_blob,
+                                       const int exif_len,
+                                       _stitch_cb_ctx_t *cb_ctx,
+                                       int *out_compose_rc)
+{
+  const int w = *ow;
+  const int h = *oh;
   const gboolean is_hdr = ref_img && ((ref_img->flags & DT_IMAGE_HDR) != 0);
   const uint16_t bps = is_hdr ? 32 : 16;
   const uint64_t est_bytes = (uint64_t)w * (uint64_t)h * 3ULL * (uint64_t)(bps / 8);
-  const char *open_mode = (est_bytes > 3500000000ULL) ? "wb8" : "wb";
+  const gboolean is_bigtiff = (est_bytes > 3500000000ULL);
+  const char *open_mode = is_bigtiff ? "wb8" : "wb";
 
 #ifdef _WIN32
   wchar_t *wfilename = g_utf8_to_utf16(filename, -1, NULL, NULL, NULL);
@@ -462,52 +748,33 @@ static int _write_stitched_tiff(const char *filename,
     TIFFSetField(tif, TIFFTAG_RESOLUTIONUNIT, (uint16_t)RESUNIT_INCH);
   }
 
+  if(ref_img && ref_img->camera_maker[0])
+    TIFFSetField(tif, TIFFTAG_MAKE, ref_img->camera_maker);
+  if(ref_img && ref_img->camera_model[0])
+    TIFFSetField(tif, TIFFTAG_MODEL, ref_img->camera_model);
+
   if(ref_img && ref_img->profile && ref_img->profile_size > 0)
     TIFFSetField(tif, TIFFTAG_ICCPROFILE, (uint32_t)ref_img->profile_size, ref_img->profile);
 
-  int rc = 0;
-  if(is_hdr)
+  uint16_t *row16 = is_hdr ? NULL : (uint16_t *)malloc((size_t)w * 3 * sizeof(uint16_t));
+  if(!is_hdr && !row16)
   {
-    for(int y = 0; y < h; y++)
-    {
-      if(TIFFWriteScanline(tif, (tdata_t)(rgb + (size_t)y * w * 3), (uint32_t)y, 0) < 0)
-      {
-        rc = 1;
-        break;
-      }
-    }
-  }
-  else
-  {
-    uint16_t *row16 = (uint16_t *)malloc((size_t)w * 3 * sizeof(uint16_t));
-    if(!row16)
-    {
-      TIFFClose(tif);
-      return 1;
-    }
-    for(int y = 0; y < h; y++)
-    {
-      const float *src = rgb + (size_t)y * w * 3;
-      for(int k = 0; k < w * 3; k++)
-      {
-        const float v = CLAMP(src[k], 0.0f, 1.0f);
-        row16[k] = (uint16_t)lroundf(v * 65535.0f);
-      }
-      if(TIFFWriteScanline(tif, row16, (uint32_t)y, 0) < 0)
-      {
-        rc = 1;
-        break;
-      }
-    }
-    free(row16);
+    TIFFClose(tif);
+    return 1;
   }
 
+  _tiff_stream_ctx_t tctx = { tif, row16, w, h, is_hdr };
+  const int cmp_rc = dt_stitch_compose_stream(tiles, n, xforms, ow, oh,
+                                              _tiff_stream_write_band, &tctx,
+                                              _stitch_cancel_cb, _stitch_progress_cb, cb_ctx);
+  if(out_compose_rc) *out_compose_rc = cmp_rc;
+  free(row16);
   TIFFClose(tif);
 
-  if(rc == 0 && exif_blob && exif_len > 0)
+  if(cmp_rc == 0 && !is_bigtiff && exif_blob && exif_len > 0)
     dt_exif_write_blob((uint8_t *)exif_blob, (uint32_t)exif_len, filename, 1);
 
-  return rc;
+  return (cmp_rc == 0) ? 0 : 1;
 }
 
 static void _copy_ref_history_to_stitched(const dt_imgid_t ref_id, const dt_imgid_t new_id)
@@ -612,7 +879,7 @@ int32_t dt_film_stitch_execute(struct _dt_job_t *job,
     out_dpi = min_dpi * (float)scale;
   }
 
-  /* Pre-load memory estimate */
+  /* Pre-load tile byte estimate: use disk-backed streaming tiles when > 256 MB */
   size_t est_tile_bytes = 0;
   gboolean is_raw = FALSE;
   for(int i = 0; i < n; i++)
@@ -629,16 +896,40 @@ int32_t dt_film_stitch_execute(struct _dt_job_t *job,
       dt_image_cache_read_release(im);
     }
   }
-  const size_t avail_mem = dt_get_available_mem();
-  const size_t est_total = est_tile_bytes * 2u + (size_t)512u * 1024u * 1024u;
-  if(avail_mem > 0 && est_total > avail_mem)
+
+  const gboolean use_disk = (est_tile_bytes > (size_t)256u * 1024u * 1024u);
+  if(use_disk)
   {
-    dt_control_log(_("not enough memory to stitch, choose a smaller output size"));
-    return 1;
+    char tmpdir[PATH_MAX] = { 0 };
+    dt_loc_get_tmp_dir(tmpdir, sizeof(tmpdir));
+    GFile *tf = g_file_new_for_path(tmpdir);
+    if(tf)
+    {
+      GFileInfo *fi = g_file_query_filesystem_info(tf, G_FILE_ATTRIBUTE_FILESYSTEM_FREE, NULL, NULL);
+      if(fi)
+      {
+        if(g_file_info_has_attribute(fi, G_FILE_ATTRIBUTE_FILESYSTEM_FREE))
+        {
+          const guint64 free_bytes = g_file_info_get_attribute_uint64(fi, G_FILE_ATTRIBUTE_FILESYSTEM_FREE);
+          const guint64 need_bytes = (guint64)est_tile_bytes + 512ULL * 1024ULL * 1024ULL;
+          if(free_bytes < need_bytes)
+          {
+            g_object_unref(fi);
+            g_object_unref(tf);
+            dt_control_log(_("not enough temporary disk space to stitch"));
+            return 1;
+          }
+        }
+        g_object_unref(fi);
+      }
+      g_object_unref(tf);
+    }
   }
 
   float *tile_bufs[STITCH_MAX_TILES] = { NULL };
+  _stitch_disk_tile_t disk_tiles[STITCH_MAX_TILES];
   dt_stitch_tile_t tiles[STITCH_MAX_TILES];
+  memset(disk_tiles, 0, sizeof(disk_tiles));
   memset(tiles, 0, sizeof(tiles));
 
   for(int i = 0; i < n; i++)
@@ -647,8 +938,9 @@ int32_t dt_film_stitch_execute(struct _dt_job_t *job,
       goto cleanup;
 
     int tw = 0, th = 0;
-    const int rc = _load_tile_linear(ids[i], tile_scale[i], &tile_bufs[i], &tw, &th);
-    if(rc != 0 || !tile_bufs[i])
+    const int rc = _load_tile_source(ids[i], tile_scale[i], use_disk,
+                                     &tile_bufs[i], &disk_tiles[i], &tw, &th);
+    if(rc != 0 || (!use_disk && !tile_bufs[i]) || (use_disk && !disk_tiles[i].fp))
     {
       if(rc == 3)
         dt_control_log(_("not enough memory to stitch, choose a smaller output size"));
@@ -659,6 +951,12 @@ int32_t dt_film_stitch_execute(struct _dt_job_t *job,
     tiles[i].rgb = tile_bufs[i];
     tiles[i].width = tw;
     tiles[i].height = th;
+    if(use_disk)
+    {
+      tiles[i].read_rows = _disk_read_rows;
+      tiles[i].read_subrect = _disk_read_subrect;
+      tiles[i].row_ctx = &disk_tiles[i];
+    }
     if(job) dt_control_job_set_progress(job, 0.5 * ((double)(i + 1) / (double)n));
   }
 
@@ -682,37 +980,8 @@ int32_t dt_film_stitch_execute(struct _dt_job_t *job,
     goto cleanup;
   }
 
-  int cw = 0, ch = 0;
-  dt_stitch_canvas_size(tiles, n, xforms, &cw, &ch);
-  size_t exact_tiles_bytes = 0;
-  for(int i = 0; i < n; i++)
-    exact_tiles_bytes += (size_t)tiles[i].width * (size_t)tiles[i].height * 12u;
-  const size_t exact_canvas_bytes = (size_t)cw * (size_t)ch * 12u;
-  if(avail_mem > 0 && exact_tiles_bytes + exact_canvas_bytes + (size_t)256u * 1024u * 1024u > avail_mem)
-  {
-    dt_control_log(_("not enough memory to stitch, choose a smaller output size"));
-    goto cleanup;
-  }
-
-  float *out_rgb = NULL;
   int ow = 0, oh = 0;
-  cb_ctx.base = 0.7;
-  cb_ctx.span = 0.25;
-  const int cmp_rc = dt_stitch_compose(tiles, n, xforms, &out_rgb, &ow, &oh,
-                                       _stitch_cancel_cb, _stitch_progress_cb, &cb_ctx);
-  for(int i = 0; i < n; i++)
-  {
-    free(tile_bufs[i]);
-    tile_bufs[i] = NULL;
-  }
-
-  if(cmp_rc != 0 || !out_rgb)
-  {
-    if(cmp_rc == 3)
-      dt_control_log(_("not enough memory to stitch, choose a smaller output size"));
-    free(out_rgb);
-    goto cleanup;
-  }
+  dt_stitch_canvas_size(tiles, n, xforms, &ow, &oh);
 
   /* Build output path next to first tile */
   char out_path[PATH_MAX] = { 0 };
@@ -743,23 +1012,45 @@ int32_t dt_film_stitch_execute(struct _dt_job_t *job,
   uint8_t *exif_blob = NULL;
   const int exif_len = dt_exif_read_blob(&exif_blob, ref_path, ref_id, FALSE, ow, oh, is_raw);
 
+  cb_ctx.base = 0.7;
+  cb_ctx.span = 0.25;
+
   const dt_image_t *ref_img = dt_image_cache_get(ref_id, 'r');
   int write_rc = 1;
+  int cmp_rc = 0;
   if(ref_img)
   {
     if(is_raw)
-      write_rc = dt_imageio_dng_write_linear(out_path, out_rgb, ow, oh, ref_img, exif_blob, exif_len, NULL);
+    {
+      _dng_stream_produce_ctx_t pctx = { tiles, n, xforms, &ow, &oh, &cb_ctx, 0 };
+      write_rc = dt_imageio_dng_write_linear_stream(out_path, ow, oh, ref_img, exif_blob, exif_len,
+                                                    _dng_stream_producer, &pctx);
+      cmp_rc = pctx.compose_rc;
+    }
     else
-      write_rc = _write_stitched_tiff(out_path, out_rgb, ow, oh, ref_img, out_dpi, exif_blob, exif_len);
+    {
+      write_rc = _write_stitched_tiff_stream(out_path, tiles, n, xforms, &ow, &oh,
+                                             ref_img, out_dpi, exif_blob, exif_len,
+                                             &cb_ctx, &cmp_rc);
+    }
     dt_image_cache_read_release(ref_img);
   }
   free(exif_blob);
-  free(out_rgb);
+
+  for(int i = 0; i < n; i++)
+  {
+    free(tile_bufs[i]);
+    tile_bufs[i] = NULL;
+    _disk_tile_cleanup(&disk_tiles[i]);
+  }
 
   if(write_rc != 0)
   {
     g_unlink(out_path);
-    dt_control_log(_("could not write stitched image"));
+    if(cmp_rc == 3)
+      dt_control_log(_("not enough memory to stitch, choose a smaller output size"));
+    else if(cmp_rc != 1)
+      dt_control_log(_("could not write stitched image"));
     goto cleanup;
   }
 
@@ -789,6 +1080,9 @@ int32_t dt_film_stitch_execute(struct _dt_job_t *job,
 
 cleanup:
   for(int i = 0; i < n; i++)
+  {
     free(tile_bufs[i]);
+    _disk_tile_cleanup(&disk_tiles[i]);
+  }
   return 0;
 }

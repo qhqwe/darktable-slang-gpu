@@ -474,11 +474,13 @@ typedef struct _dt_screen_frame_slot_t
 
 static _dt_screen_frame_slot_t _g_screen_cache[DT_SCREEN_FRAME_CACHE_SLOTS] = { { 0 } };
 static uint64_t _g_screen_cache_clock = 0;
+static uint64_t _g_screen_cache_epoch = 1;
 static GMutex _g_screen_cache_mutex;
 
 void dt_dev_pixelpipe_screen_cache_clear(const dt_imgid_t imgid)
 {
   g_mutex_lock(&_g_screen_cache_mutex);
+  ++_g_screen_cache_epoch;
   for(int s = 0; s < DT_SCREEN_FRAME_CACHE_SLOTS; s++)
   {
     if(_g_screen_cache[s].frame
@@ -489,6 +491,37 @@ void dt_dev_pixelpipe_screen_cache_clear(const dt_imgid_t imgid)
     }
   }
   g_mutex_unlock(&_g_screen_cache_mutex);
+}
+
+static dt_hash_t _screen_cache_display_hash(const dt_dev_pixelpipe_t *pipe,
+                                            const dt_develop_t *dev)
+{
+  dt_hash_t h = DT_INITHASH;
+  (void)pipe;
+  if(dev)
+  {
+    h = dt_hash(h, &dev->overexposed.enabled, sizeof(dev->overexposed.enabled));
+    h = dt_hash(h, &dev->overexposed.colorscheme, sizeof(dev->overexposed.colorscheme));
+    h = dt_hash(h, &dev->overexposed.lower, sizeof(dev->overexposed.lower));
+    h = dt_hash(h, &dev->overexposed.upper, sizeof(dev->overexposed.upper));
+    h = dt_hash(h, &dev->overexposed.mode, sizeof(dev->overexposed.mode));
+    h = dt_hash(h, &dev->rawoverexposed.enabled, sizeof(dev->rawoverexposed.enabled));
+    h = dt_hash(h, &dev->rawoverexposed.mode, sizeof(dev->rawoverexposed.mode));
+    h = dt_hash(h, &dev->rawoverexposed.colorscheme, sizeof(dev->rawoverexposed.colorscheme));
+    h = dt_hash(h, &dev->rawoverexposed.threshold, sizeof(dev->rawoverexposed.threshold));
+    h = dt_hash(h, &dev->full.color_assessment, sizeof(dev->full.color_assessment));
+    if(dev->full.color_assessment)
+    {
+      const float wr = dt_conf_get_float("darkroom/ui/color_assessment_border_white_ratio");
+      h = dt_hash(h, &wr, sizeof(wr));
+    }
+  }
+  if(darktable.color_profiles)
+  {
+    h = dt_hash(h, &darktable.color_profiles->mode, sizeof(darktable.color_profiles->mode));
+    h = dt_hash(h, &darktable.color_profiles->softproof_intent, sizeof(darktable.color_profiles->softproof_intent));
+  }
+  return h;
 }
 
 dt_frame_t *dt_dev_pixelpipe_screen_cache_best_fallback(const dt_imgid_t imgid,
@@ -4094,7 +4127,15 @@ gboolean dt_dev_pixelpipe_process(dt_dev_pixelpipe_t *pipe,
   //  go through list of modules from the end:
   const guint pos = g_list_length(pipe->iop);
 
+  // Flush any pending obsolete cachelines BEFORE checking _g_screen_cache
+  if(pipe->cache_obsolete_order != INT_MAX)
+  {
+    dt_dev_pixelpipe_cache_invalidate_later(pipe, pipe->cache_obsolete_order, "pre pixelpipe run");
+    pipe->cache_obsolete_order = INT_MAX;
+  }
+
   dt_hash_t content_hash = 0;
+  uint64_t screen_cache_epoch_snap = 0;
   if(darktable.gui
      && (pipe->type & DT_DEV_PIXELPIPE_FULL)
      && dt_pipe_is_screen(pipe)
@@ -4103,8 +4144,9 @@ gboolean dt_dev_pixelpipe_process(dt_dev_pixelpipe_t *pipe,
   {
     _resolve_output_encoding(pipe, dev);
     const dt_iop_roi_t dummy_roi = { 0, 0, 1, 1, 1.0f };
-    content_hash = dt_dev_pixelpipe_cache_hash(&dummy_roi, pipe, pos);
-    const dt_hash_t req_hash = dt_dev_pixelpipe_cache_hash(&roi, pipe, pos);
+    const dt_hash_t dhash = _screen_cache_display_hash(pipe, dev);
+    content_hash = dt_hash(dt_dev_pixelpipe_cache_hash(&dummy_roi, pipe, pos), &dhash, sizeof(dhash));
+    const dt_hash_t req_hash = dt_hash(dt_dev_pixelpipe_cache_hash(&roi, pipe, pos), &dhash, sizeof(dhash));
     dt_frame_t *hit = NULL;
     dt_hash_t hit_hash = req_hash;
     int hit_w = width, hit_h = height;
@@ -4114,6 +4156,7 @@ gboolean dt_dev_pixelpipe_process(dt_dev_pixelpipe_t *pipe,
     const double req_y1 = (scale > 0.0f) ? ((double)(y + height) / (double)scale) : 0.0;
 
     g_mutex_lock(&_g_screen_cache_mutex);
+    screen_cache_epoch_snap = _g_screen_cache_epoch;
     /* Pass 1: exact ROI match */
     for(int s = 0; s < DT_SCREEN_FRAME_CACHE_SLOTS; s++)
     {
@@ -4338,53 +4381,60 @@ restart:
        && (pipe->type & DT_DEV_PIXELPIPE_FULL)
        && dt_pipe_is_screen(pipe)
        && dev
-       && dev->full.pipe == pipe)
+       && dev->full.pipe == pipe
+       && dt_pipe_no_mask_display(pipe)
+       && dt_atomic_get_int(&pipe->shutdown) == DT_DEV_PIXELPIPE_PROCESSING)
     {
+      const dt_hash_t dhash = _screen_cache_display_hash(pipe, dev);
+      const dt_hash_t store_hash = dt_hash(pipe->backbuf_hash, &dhash, sizeof(dhash));
       g_mutex_lock(&_g_screen_cache_mutex);
-      int slot = -1;
-      int free_slot = -1;
-      int lru_slot = 0;
-      uint64_t oldest_use = UINT64_MAX;
-      for(int s = 0; s < DT_SCREEN_FRAME_CACHE_SLOTS; s++)
+      if(_g_screen_cache_epoch == screen_cache_epoch_snap)
       {
-        if(_g_screen_cache[s].frame
-           && _g_screen_cache[s].imgid == pipe->image.id
-           && _g_screen_cache[s].content_hash != content_hash)
+        int slot = -1;
+        int free_slot = -1;
+        int lru_slot = 0;
+        uint64_t oldest_use = UINT64_MAX;
+        for(int s = 0; s < DT_SCREEN_FRAME_CACHE_SLOTS; s++)
         {
-          /* Image was edited: immediately reclaim stale frames for this image */
-          dt_frame_unref(_g_screen_cache[s].frame);
-          memset(&_g_screen_cache[s], 0, sizeof(_g_screen_cache[s]));
+          if(_g_screen_cache[s].frame
+             && _g_screen_cache[s].imgid == pipe->image.id
+             && _g_screen_cache[s].content_hash != content_hash)
+          {
+            /* Image was edited: immediately reclaim stale frames for this image */
+            dt_frame_unref(_g_screen_cache[s].frame);
+            memset(&_g_screen_cache[s], 0, sizeof(_g_screen_cache[s]));
+          }
+          if(!_g_screen_cache[s].frame)
+          {
+            if(free_slot < 0) free_slot = s;
+          }
+          else if(_g_screen_cache[s].imgid == pipe->image.id
+                  && _g_screen_cache[s].hash == store_hash)
+          {
+            slot = s;
+          }
+          else if(_g_screen_cache[s].last_used < oldest_use)
+          {
+            oldest_use = _g_screen_cache[s].last_used;
+            lru_slot = s;
+          }
         }
-        if(!_g_screen_cache[s].frame)
-        {
-          if(free_slot < 0) free_slot = s;
-        }
-        else if(_g_screen_cache[s].imgid == pipe->image.id
-                && _g_screen_cache[s].hash == pipe->backbuf_hash)
-        {
-          slot = s;
-        }
-        else if(_g_screen_cache[s].last_used < oldest_use)
-        {
-          oldest_use = _g_screen_cache[s].last_used;
-          lru_slot = s;
-        }
+        if(slot < 0)
+          slot = (free_slot >= 0) ? free_slot : lru_slot;
+        if(_g_screen_cache[slot].frame)
+          dt_frame_unref(_g_screen_cache[slot].frame);
+        _g_screen_cache[slot].imgid = pipe->image.id;
+        _g_screen_cache[slot].hash = store_hash;
+        _g_screen_cache[slot].content_hash = content_hash;
+        _g_screen_cache[slot].roi_x = x;
+        _g_screen_cache[slot].roi_y = y;
+        _g_screen_cache[slot].width = width;
+        _g_screen_cache[slot].height = height;
+        _g_screen_cache[slot].scale = scale;
+        _g_screen_cache[slot].iscale = (pipe->iscale > 0.0f) ? pipe->iscale : 1.0f;
+        _g_screen_cache[slot].last_used = ++_g_screen_cache_clock;
+        _g_screen_cache[slot].frame = dt_frame_ref(frame);
       }
-      if(slot < 0)
-        slot = (free_slot >= 0) ? free_slot : lru_slot;
-      if(_g_screen_cache[slot].frame)
-        dt_frame_unref(_g_screen_cache[slot].frame);
-      _g_screen_cache[slot].imgid = pipe->image.id;
-      _g_screen_cache[slot].hash = pipe->backbuf_hash;
-      _g_screen_cache[slot].content_hash = content_hash;
-      _g_screen_cache[slot].roi_x = x;
-      _g_screen_cache[slot].roi_y = y;
-      _g_screen_cache[slot].width = width;
-      _g_screen_cache[slot].height = height;
-      _g_screen_cache[slot].scale = scale;
-      _g_screen_cache[slot].iscale = (pipe->iscale > 0.0f) ? pipe->iscale : 1.0f;
-      _g_screen_cache[slot].last_used = ++_g_screen_cache_clock;
-      _g_screen_cache[slot].frame = dt_frame_ref(frame);
       g_mutex_unlock(&_g_screen_cache_mutex);
     }
     dt_frame_t *old = pipe->frame;
