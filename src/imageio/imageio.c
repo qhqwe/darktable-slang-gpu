@@ -2435,19 +2435,28 @@ gboolean dt_imageio_export_with_flags(const dt_imgid_t imgid,
   dt_show_times(&start, "[export] creating pixelpipe");
 
   // find output color profile for this image:
+  dt_colorspaces_color_profile_type_t eff_icc_type = icc_type;
+  const char *eff_icc_filename = icc_filename ? icc_filename : "";
   gboolean sRGB = TRUE;
   if(icc_type == DT_COLORSPACE_SRGB) { }
   else if(icc_type == DT_COLORSPACE_NONE)
   {
-    dt_iop_module_t *colorout = NULL;
+    eff_icc_type = DT_COLORSPACE_SRGB;
+    eff_icc_filename = "";
     for(GList *modules = dev.iop; modules; modules = g_list_next(modules))
     {
-      colorout = (dt_iop_module_t *)modules->data;
+      dt_iop_module_t *colorout = (dt_iop_module_t *)modules->data;
       if(colorout->get_p && dt_iop_module_is(colorout, "colorout"))
       {
         const dt_colorspaces_color_profile_type_t *type =
           colorout->get_p(colorout->params, "type");
-        sRGB = (!type || *type == DT_COLORSPACE_SRGB);
+        const char *fname = colorout->get_p(colorout->params, "filename");
+        if(type && *type != DT_COLORSPACE_NONE)
+        {
+          eff_icc_type = *type;
+          eff_icc_filename = fname ? fname : "";
+        }
+        sRGB = (eff_icc_type == DT_COLORSPACE_SRGB);
         break; // colorout can't have > 1 instance
       }
     }
@@ -2788,16 +2797,16 @@ gboolean dt_imageio_export_with_flags(const dt_imgid_t imgid,
     const int length = dt_exif_read_blob(&exif_profile, pathname, imgid, sRGB,
                                          processed_width, processed_height, FALSE);
 
-    res = (format->write_image(format_params, filename, outbuf, icc_type,
-                              icc_filename, exif_profile, length, imgid,
+    res = (format->write_image(format_params, filename, outbuf, eff_icc_type,
+                              eff_icc_filename, exif_profile, length, imgid,
                               num, total, &pipe, export_masks)) != 0;
 
     free(exif_profile);
   }
   else
   {
-    res = (format->write_image(format_params, filename, outbuf, icc_type,
-                              icc_filename, NULL, 0, imgid, num, total,
+    res = (format->write_image(format_params, filename, outbuf, eff_icc_type,
+                              eff_icc_filename, NULL, 0, imgid, num, total,
                               &pipe, export_masks)) != 0;
   }
   dt_free_align(buf8);

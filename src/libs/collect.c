@@ -1296,7 +1296,24 @@ static gboolean list_select(GtkTreeModel *model,
   gchar *haystack = g_utf8_strdown(str, -1);
   gchar *needle = g_utf8_strdown(gtk_entry_get_text(GTK_ENTRY(dr->text)), -1);
 
-  if(strcmp(haystack, needle) == 0)
+  if(strstr(needle, "||") != NULL)
+  {
+    gchar **parts = g_strsplit(needle, "||", -1);
+    for(int pi = 0; parts && parts[pi]; pi++)
+    {
+      if(parts[pi][0] && strcmp(haystack, parts[pi]) == 0)
+      {
+        GtkTreeSelection *sel = gtk_tree_view_get_selection(d->view);
+        const gboolean first = (gtk_tree_selection_count_selected_rows(sel) == 0);
+        gtk_tree_selection_select_path(sel, path);
+        if(first)
+          _scroll_to_position(d->view, path, NULL, FALSE, 0.2, 0);
+        break;
+      }
+    }
+    g_strfreev(parts);
+  }
+  else if(strcmp(haystack, needle) == 0)
   {
     gtk_tree_selection_select_path(gtk_tree_view_get_selection(d->view), path);
     _scroll_to_position(d->view, path, NULL, FALSE, 0.2, 0);
@@ -4716,6 +4733,7 @@ GtkWidget *gui_tool_box(dt_lib_module_t *self)
 static gboolean _is_typed_search(const char *text)
 {
   if(!text) return FALSE;
+  if(strstr(text, "||")) return FALSE;
   size_t len = strlen(text);
   if(g_str_has_suffix(text, "|%")) len -= 2;
   return memchr(text, '%', len) != NULL;

@@ -1398,7 +1398,26 @@ static gchar *get_query_string(const dt_collection_properties_t property, const 
   switch(property)
   {
     case DT_COLLECTION_PROP_FILMROLL: // film roll
-      if(!(*escaped_text))
+      if(strstr(text, "||") != NULL)
+      {
+        gchar **parts = g_strsplit(text, "||", -1);
+        GString *clauses = g_string_new(NULL);
+        for(int pi = 0; parts && parts[pi]; pi++)
+        {
+          if(!parts[pi][0]) continue;
+          char *part_esc = sqlite3_mprintf("%q", parts[pi]);
+          if(clauses->len > 0) g_string_append(clauses, " OR ");
+          g_string_append_printf(clauses, "folder LIKE '%s'", part_esc);
+          sqlite3_free(part_esc);
+        }
+        g_strfreev(parts);
+        if(clauses->len > 0)
+          query = g_strdup_printf("(film_id IN (SELECT id FROM main.film_rolls WHERE %s))", clauses->str);
+        else
+          query = g_strdup("1=1");
+        g_string_free(clauses, TRUE);
+      }
+      else if(!(*escaped_text))
         // clang-format off
         query = g_strdup_printf
           ("(film_id IN (SELECT id FROM main.film_rolls WHERE folder LIKE '%s%%'))",
@@ -1414,8 +1433,36 @@ static gchar *get_query_string(const dt_collection_properties_t property, const 
 
     case DT_COLLECTION_PROP_FOLDERS: // folders
       {
+        if(strstr(text, "||") != NULL)
+        {
+          gchar **parts = g_strsplit(text, "||", -1);
+          GString *clauses = g_string_new(NULL);
+          for(int pi = 0; parts && parts[pi]; pi++)
+          {
+            if(!parts[pi][0]) continue;
+            char *part_esc = sqlite3_mprintf("%q", parts[pi]);
+            const size_t plen = strlen(part_esc);
+            if(clauses->len > 0) g_string_append(clauses, " OR ");
+            if(plen > 0 && part_esc[plen - 1] == '*')
+            {
+              part_esc[plen - 1] = '\0';
+              g_string_append_printf(clauses,
+                "(folder LIKE '%s' OR folder LIKE '%s" G_DIR_SEPARATOR_S "%%')",
+                part_esc, part_esc);
+            }
+            else
+              g_string_append_printf(clauses, "folder LIKE '%s'", part_esc);
+            sqlite3_free(part_esc);
+          }
+          g_strfreev(parts);
+          if(clauses->len > 0)
+            query = g_strdup_printf("(film_id IN (SELECT id FROM main.film_rolls WHERE %s))", clauses->str);
+          else
+            query = g_strdup("1=1");
+          g_string_free(clauses, TRUE);
+        }
         // replace * at the end with OR-clause to include subfolders
-        if((escaped_length > 0) && (escaped_text[escaped_length - 1] == '*'))
+        else if((escaped_length > 0) && (escaped_text[escaped_length - 1] == '*'))
         {
           escaped_text[escaped_length - 1] = '\0';
           // clang-format off

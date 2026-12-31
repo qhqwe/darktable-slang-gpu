@@ -32,6 +32,8 @@ const char formula_keyword[] = "plugins/lighttable/export/metadata_formula";
 uint32_t dt_lib_export_metadata_get_conf_flags(void)
 {
   const char *metadata_flags = dt_conf_get_string_const(flags_keyword);
+  if(!metadata_flags || !metadata_flags[0])
+    return dt_lib_export_metadata_default_flags();
   const int32_t flags = strtol(metadata_flags, NULL, 16);
   return flags;
 }
@@ -42,6 +44,11 @@ char *dt_lib_export_metadata_get_conf(void)
   if(dt_conf_key_exists(flags_keyword))
   {
     metadata_presets = dt_conf_get_string(flags_keyword);
+    if(!metadata_presets || !metadata_presets[0])
+    {
+      g_free(metadata_presets);
+      metadata_presets = g_strdup_printf("%x", dt_lib_export_metadata_default_flags());
+    }
     int i = 0;
     char *conf_keyword = g_strdup_printf("%s%d", formula_keyword, i);
     while(dt_conf_key_exists(conf_keyword))

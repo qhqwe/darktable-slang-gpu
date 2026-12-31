@@ -810,10 +810,14 @@ const dt_colorspaces_color_profile_t *dt_colorspaces_get_work_profile
     // clang-format off
     DT_DEBUG_SQLITE3_PREPARE_V2(
       dt_database_get(darktable.db),
-      "SELECT op_params"
-      " FROM main.history"
-      " WHERE imgid=?1 AND operation='colorin'"
-      " ORDER BY num"
+      "SELECT h.op_params"
+      " FROM main.history AS h"
+      " JOIN main.images AS i ON i.id = h.imgid"
+      " WHERE h.imgid=?1"
+      "   AND h.operation='colorin'"
+      "   AND h.num < IFNULL(i.history_end, 0)"
+      "   AND h.enabled = 1"
+      " ORDER BY h.num"
       " DESC LIMIT 1", -1,
       &stmt, NULL);
     // clang-format on
@@ -885,10 +889,14 @@ const dt_colorspaces_color_profile_t *dt_colorspaces_get_output_profile
     // clang-format off
     DT_DEBUG_SQLITE3_PREPARE_V2(
       dt_database_get(darktable.db),
-      "SELECT op_params"
-      " FROM main.history"
-      " WHERE imgid=?1 AND operation='colorout'"
-      " ORDER BY num"
+      "SELECT h.op_params"
+      " FROM main.history AS h"
+      " JOIN main.images AS i ON i.id = h.imgid"
+      " WHERE h.imgid=?1"
+      "   AND h.operation='colorout'"
+      "   AND h.num < IFNULL(i.history_end, 0)"
+      "   AND h.enabled = 1"
+      " ORDER BY h.num"
       " DESC LIMIT 1", -1,
       &stmt, NULL);
     // clang-format on

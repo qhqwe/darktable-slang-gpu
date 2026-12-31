@@ -45376,3 +45376,16 @@ msgstr "请先在底部胶片栏中按住 Ctrl/Cmd 选中至少两张扫描件�
 
 msgid "select at least two scans in the filmstrip (Ctrl/Cmd+click)"
 msgstr "请先在底部胶片栏中按住 Ctrl/Cmd 选中至少两张扫描件"
+
+msgid "select one or more folders (Cmd/Ctrl+click or Shift+click for multiple)"
+msgstr "选择一个或多个文件夹查看内容（按住 Cmd/Ctrl 点击可多选，Shift 点击可连续多选）"
+
+msgid "browse and select one or more folders on disk"
+msgstr "浏览并选择磁盘上的一个或多个文件夹"
+
+msgctxt "import_folders"
+msgid "%d selected"
+msgstr "已选 %d 个"
+
+msgid "no supported photos in selected folders"
+msgstr "所选文件夹中没有受支持的照片"

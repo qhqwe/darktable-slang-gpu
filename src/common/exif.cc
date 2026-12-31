@@ -3859,6 +3859,29 @@ int dt_exif_read_blob(uint8_t **buf,
     static const guint n_dngkeys = G_N_ELEMENTS(dngkeys);
     _remove_exif_keys(exifData, dngkeys, n_dngkeys);
 
+    if(!dng_mode)
+    {
+      static const char *raw_only_keys[] = {
+        "Exif.Image.NewSubfileType",
+        "Exif.Image.SubfileType",
+        "Exif.Image.PageName",
+        "Exif.Image.UniqueCameraModel",
+        "Exif.Image.LocalizedCameraModel",
+        "Exif.Image.LinearizationTable",
+        "Exif.Image.BlackLevelRepeatDim",
+        "Exif.Image.BlackLevel",
+        "Exif.Image.BlackLevelDeltaH",
+        "Exif.Image.BlackLevelDeltaV",
+        "Exif.Image.WhiteLevel",
+        "Exif.Image.DefaultScale",
+        "Exif.Image.BestQualityScale",
+        "Exif.Image.DefaultUserCrop",
+        "Exif.Image.AntiAliasStrength",
+        "Exif.Image.MakerNoteSafety"
+      };
+      _remove_exif_keys(exifData, raw_only_keys, G_N_ELEMENTS(raw_only_keys));
+    }
+
     // Write appropriate color space tag if using sRGB output.
     if(sRGB)
       exifData["Exif.Photo.ColorSpace"] = uint16_t(1); // sRGB
@@ -6786,15 +6809,26 @@ gboolean dt_exif_xmp_attach_export(const dt_imgid_t imgid,
 
     _remove_known_keys(xmpData); // is this needed?
 
+    // Strip Adobe Camera Raw settings and stale color profile/space tags
+    // inherited from source DNG/TIFF/sidecar so Photoshop respects the
+    // exported ICC profile instead of opening via ACR in ProPhoto RGB.
+    _remove_xmp_keys(xmpData, "Xmp.crs.");
+
     {
       // We also want to make sure to not have some tags that might
       // have come in from XMP files created by digikam or similar.
       static const char *keys[] = {
-        "Xmp.tiff.Orientation"
+        "Xmp.tiff.Orientation",
+        "Xmp.photoshop.ICCProfile",
+        "Xmp.photoshop.ColorMode",
+        "Xmp.exif.ColorSpace",
+        "Xmp.exifEX.ColorSpace",
+        "Xmp.exifEX.InteroperabilityIndex"
       };
       static const guint n_keys = G_N_ELEMENTS(keys);
       _remove_xmp_keys(xmpData, keys, n_keys);
     }
+    xmpData.usePacket(false);
 
     // Last but not least, attach what we have in DB to the XMP. In theory that should be
     // the same as what we just copied over from the sidecar file, but you never know ...
@@ -6812,6 +6846,10 @@ gboolean dt_exif_xmp_attach_export(const dt_imgid_t imgid,
           exifOldData[i->key()] = i->value();
         }
         img->clearExifData();
+        Exiv2::ExifData::const_iterator cs_pos =
+          exifOldData.findKey(Exiv2::ExifKey("Exif.Photo.ColorSpace"));
+        if(cs_pos != exifOldData.end())
+          exifData["Exif.Photo.ColorSpace"] = cs_pos->value();
       }
 
       _exif_xmp_read_data_export(xmpData, imgid, m);

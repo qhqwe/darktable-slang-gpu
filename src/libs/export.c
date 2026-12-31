@@ -555,10 +555,14 @@ static void _export_with_current_settings(dt_lib_module_t *self)
     }
   }
 
+  const gboolean profile_visible = d->profile && gtk_widget_get_visible(d->profile);
+  const gboolean intent_visible = d->intent && gtk_widget_get_visible(d->intent);
   const dt_colorspaces_color_profile_type_t icc_type =
-    dt_conf_get_int(CONFIG_PREFIX "icctype");
-  gchar *icc_filename = dt_conf_get_string(CONFIG_PREFIX "iccprofile");
-  const dt_iop_color_intent_t icc_intent = dt_conf_get_int(CONFIG_PREFIX "iccintent");
+    profile_visible ? dt_conf_get_int(CONFIG_PREFIX "icctype") : DT_COLORSPACE_NONE;
+  gchar *icc_filename =
+    profile_visible ? dt_conf_get_string(CONFIG_PREFIX "iccprofile") : g_strdup("");
+  const dt_iop_color_intent_t icc_intent =
+    intent_visible ? dt_conf_get_int(CONFIG_PREFIX "iccintent") : (dt_iop_color_intent_t)-1;
   const int pq_peak_nits = dt_conf_get_int(CONFIG_PREFIX "pq_peak_nits");
 
   const gboolean only_visible = (dt_view_get_current() != DT_VIEW_LIGHTTABLE);
@@ -1920,30 +1924,13 @@ void gui_init(dt_lib_module_t *self)
     dt_imageio_get_index_of_storage(dt_imageio_get_storage_by_name("disk"));
   dt_bauhaus_combobox_set(d->storage, storage_index >= 0 ? storage_index : 0);
 
-  dt_bauhaus_combobox_set(d->intent, dt_conf_get_int(CONFIG_PREFIX "iccintent") + 1);
-
-  // iccprofile
-  const int icctype = dt_conf_get_int(CONFIG_PREFIX "icctype");
-  gchar *iccfilename = dt_conf_get_string(CONFIG_PREFIX "iccprofile");
+  // profile & intent widgets are hidden in streamlined export UI;
+  // always follow each image's colorout module ("image settings")
+  dt_conf_set_int(CONFIG_PREFIX "icctype", DT_COLORSPACE_NONE);
+  dt_conf_set_string(CONFIG_PREFIX "iccprofile", "");
+  dt_conf_set_int(CONFIG_PREFIX "iccintent", -1);
+  dt_bauhaus_combobox_set(d->intent, 0);
   dt_bauhaus_combobox_set(d->profile, 0);
-  if(icctype != DT_COLORSPACE_NONE)
-  {
-    for(GList *profiles = darktable.color_profiles->profiles;
-        profiles;
-        profiles = g_list_next(profiles))
-    {
-      const dt_colorspaces_color_profile_t *pp = profiles->data;
-      if(pp->out_pos > -1
-         && icctype == pp->type
-         && (icctype != DT_COLORSPACE_FILE || !strcmp(iccfilename, pp->filename)))
-      {
-        dt_bauhaus_combobox_set(d->profile, pp->out_pos + 1);
-        break;
-      }
-    }
-  }
-
-  g_free(iccfilename);
   _update_pq_peak_visibility(d);
 
   // style
