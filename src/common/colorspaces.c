@@ -1009,6 +1009,38 @@ static cmsHPROFILE _ensure_rgb_profile(cmsHPROFILE profile)
   if(profile && cmsGetColorSpace(profile) == cmsSigGrayData)
   {
     cmsToneCurve *trc = cmsReadTag(profile, cmsSigGrayTRCTag);
+    cmsToneCurve *owned_trc = NULL;
+    if(!trc)
+    {
+      cmsHPROFILE xyz_prof = cmsCreateXYZProfile();
+      cmsHTRANSFORM xform = xyz_prof
+        ? cmsCreateTransform(profile, TYPE_GRAY_FLT, xyz_prof, TYPE_XYZ_FLT,
+                             INTENT_PERCEPTUAL, cmsFLAGS_NOCACHE)
+        : NULL;
+      if(xform)
+      {
+        const int n_samples = 4096;
+        cmsFloat32Number *vals = malloc((size_t)n_samples * sizeof(cmsFloat32Number));
+        if(vals)
+        {
+          for(int i = 0; i < n_samples; i++)
+          {
+            const cmsFloat32Number g = (cmsFloat32Number)i / (cmsFloat32Number)(n_samples - 1);
+            cmsFloat32Number xyz[3] = { 0.0f, 0.0f, 0.0f };
+            cmsDoTransform(xform, &g, xyz, 1);
+            vals[i] = CLAMP(xyz[1], 0.0f, 1.0f);
+          }
+          owned_trc = cmsBuildTabulatedToneCurveFloat(NULL, n_samples, vals);
+          free(vals);
+        }
+        cmsDeleteTransform(xform);
+      }
+      if(xyz_prof) cmsCloseProfile(xyz_prof);
+      if(!owned_trc)
+        owned_trc = cmsBuildGamma(NULL, 2.2);
+      trc = owned_trc;
+    }
+
     cmsCIEXYZ *wtpt = cmsReadTag(profile, cmsSigMediaWhitePointTag);
     cmsCIEXYZ *bkpt = cmsReadTag(profile, cmsSigMediaBlackPointTag);
     cmsCIEXYZ *chad = cmsReadTag(profile, cmsSigChromaticAdaptationTag);
@@ -1019,19 +1051,25 @@ static cmsHPROFILE _ensure_rgb_profile(cmsHPROFILE profile)
     cmsMLU *dmdd = cmsReadTag(profile, cmsSigDeviceModelDescTag);
 
     cmsHPROFILE rgb_profile = cmsCreateProfilePlaceholder(0);
+    if(!rgb_profile)
+    {
+      if(owned_trc) cmsFreeToneCurve(owned_trc);
+      cmsCloseProfile(profile);
+      return NULL;
+    }
 
     cmsSetDeviceClass(rgb_profile, cmsSigDisplayClass);
     cmsSetColorSpace(rgb_profile, cmsSigRgbData);
     cmsSetPCS(rgb_profile, cmsSigXYZData);
 
-    cmsWriteTag(rgb_profile, cmsSigCopyrightTag, cprt);
-    cmsWriteTag(rgb_profile, cmsSigProfileDescriptionTag, desc);
-    cmsWriteTag(rgb_profile, cmsSigDeviceMfgDescTag, dmnd);
-    cmsWriteTag(rgb_profile, cmsSigDeviceModelDescTag, dmdd);
+    if(cprt) cmsWriteTag(rgb_profile, cmsSigCopyrightTag, cprt);
+    if(desc) cmsWriteTag(rgb_profile, cmsSigProfileDescriptionTag, desc);
+    if(dmnd) cmsWriteTag(rgb_profile, cmsSigDeviceMfgDescTag, dmnd);
+    if(dmdd) cmsWriteTag(rgb_profile, cmsSigDeviceModelDescTag, dmdd);
 
-    cmsWriteTag(rgb_profile, cmsSigMediaBlackPointTag, bkpt);
-    cmsWriteTag(rgb_profile, cmsSigMediaWhitePointTag, wtpt);
-    cmsWriteTag(rgb_profile, cmsSigChromaticAdaptationTag, chad);
+    if(bkpt) cmsWriteTag(rgb_profile, cmsSigMediaBlackPointTag, bkpt);
+    cmsWriteTag(rgb_profile, cmsSigMediaWhitePointTag, wtpt ? wtpt : cmsD50_XYZ());
+    if(chad) cmsWriteTag(rgb_profile, cmsSigChromaticAdaptationTag, chad);
     cmsSetColorSpace(rgb_profile, cmsSigRgbData);
     cmsSetPCS(rgb_profile, cmsSigXYZData);
 
@@ -1045,10 +1083,14 @@ static cmsHPROFILE _ensure_rgb_profile(cmsHPROFILE profile)
     cmsWriteTag(rgb_profile, cmsSigBlueColorantTag,
                 (void *)&Rec709_Primaries_Prequantized.Blue);
 
-    cmsWriteTag(rgb_profile, cmsSigRedTRCTag, (void *)trc);
-    cmsLinkTag(rgb_profile, cmsSigGreenTRCTag, cmsSigRedTRCTag);
-    cmsLinkTag(rgb_profile, cmsSigBlueTRCTag, cmsSigRedTRCTag);
+    if(trc)
+    {
+      cmsWriteTag(rgb_profile, cmsSigRedTRCTag, (void *)trc);
+      cmsLinkTag(rgb_profile, cmsSigGreenTRCTag, cmsSigRedTRCTag);
+      cmsLinkTag(rgb_profile, cmsSigBlueTRCTag, cmsSigRedTRCTag);
+    }
 
+    if(owned_trc) cmsFreeToneCurve(owned_trc);
     cmsCloseProfile(profile);
     profile = rgb_profile;
   }

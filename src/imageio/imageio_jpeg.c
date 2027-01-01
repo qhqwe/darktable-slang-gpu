@@ -160,7 +160,7 @@ static int decompress_jsc(dt_imageio_jpeg_t *jpg, uint8_t *out)
     {
       return 1;
     }
-    tmp += 4 * jpg->width;
+    tmp += (size_t)4 * jpg->width;
   }
   return 0;
 }
@@ -184,7 +184,7 @@ static int decompress_plain(dt_imageio_jpeg_t *jpg, uint8_t *out)
     {
       for(int k = 0; k < 3; k++) tmp[4 * i + k] = row_pointer[0][3 * i + k];
     }
-    tmp += 4 * jpg->width;
+    tmp += (size_t)4 * jpg->width;
   }
   dt_free_align(row_pointer[0]);
   return 0;
@@ -269,7 +269,7 @@ int dt_imageio_jpeg_compress(const uint8_t *in,
   jpg.dest.empty_output_buffer = dt_imageio_jpeg_empty_output_buffer;
   jpg.dest.term_destination = dt_imageio_jpeg_term_destination;
   jpg.dest.next_output_byte = (JOCTET *)out;
-  jpg.dest.free_in_buffer = sizeof(uint8_t) * 4 * width * height;
+  jpg.dest.free_in_buffer = (size_t)4 * width * height;
 
   jpg.cinfo.err = jpeg_std_error(&jerr.pub);
   jerr.pub.error_exit = dt_imageio_jpeg_error_exit;
@@ -295,7 +295,7 @@ int dt_imageio_jpeg_compress(const uint8_t *in,
   while(row && jpg.cinfo.next_scanline < jpg.cinfo.image_height)
   {
     JSAMPROW tmp[1];
-    buf = in + jpg.cinfo.next_scanline * jpg.cinfo.image_width * 4;
+    buf = in + (size_t)jpg.cinfo.next_scanline * (size_t)jpg.cinfo.image_width * 4;
     for(int i = 0; i < width; i++)
       for(int k = 0; k < 3; k++) row[3 * i + k] = buf[4 * i + k];
     tmp[0] = row;
@@ -304,7 +304,7 @@ int dt_imageio_jpeg_compress(const uint8_t *in,
   jpeg_finish_compress(&(jpg.cinfo));
   dt_free_align(row);
   jpeg_destroy_compress(&(jpg.cinfo));
-  return sizeof(uint8_t) * 4 * width * height - jpg.dest.free_in_buffer;
+  return (int)((size_t)4 * width * height - jpg.dest.free_in_buffer);
 }
 
 
@@ -623,7 +623,7 @@ static int read_jsc(dt_imageio_jpeg_t *jpg, uint8_t *out)
     {
       return 1;
     }
-    tmp += 4 * jpg->width;
+    tmp += (size_t)4 * jpg->width;
   }
   return 0;
 }
@@ -647,7 +647,7 @@ static int read_plain(dt_imageio_jpeg_t *jpg, uint8_t *out)
     }
     for(unsigned int i = 0; i < jpg->dinfo.image_width; i++)
       for(int k = 0; k < 3; k++) tmp[4 * i + k] = row_pointer[0][3 * i + k];
-    tmp += 4 * jpg->width;
+    tmp += (size_t)4 * jpg->width;
   }
   dt_free_align(row_pointer[0]);
   return 0;

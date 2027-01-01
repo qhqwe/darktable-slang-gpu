@@ -1380,13 +1380,20 @@ static void _thumb_worker(gpointer data, gpointer user_data)
     GdkPixbuf *pb = _import_get_thumbnail(job->filename);
     if(pb)
     {
-      _thumb_res_t *res = g_new0(_thumb_res_t, 1);
-      res->self = job->self;
-      res->gen = job->gen;
-      res->filename = job->filename;
-      job->filename = NULL;
-      res->pixbuf = pb;
-      g_idle_add(_thumb_result_idle, res);
+      if(g_atomic_int_get(&d->from.thumb_gen) == job->gen)
+      {
+        _thumb_res_t *res = g_new0(_thumb_res_t, 1);
+        res->self = job->self;
+        res->gen = job->gen;
+        res->filename = job->filename;
+        job->filename = NULL;
+        res->pixbuf = pb;
+        g_idle_add(_thumb_result_idle, res);
+      }
+      else
+      {
+        g_object_unref(pb);
+      }
     }
   }
   g_free(job->filename);
@@ -4111,6 +4118,23 @@ static void _import_from_dialog_run(dt_lib_module_t* self)
         }
         dt_gui_preferences_string_reset(d->from.datetime);
       }
+
+      /* Collect parent directories BEFORE handing ownership of `imgs` to
+         dt_control_import() / dt_camera_import_job_create(), because
+         dt_control_import() sorts/mutates `imgs` and for single-image
+         in-place imports frees `imgs` synchronously before returning. */
+      GPtrArray *dirs = NULL;
+      if(d->import_case == DT_IMPORT_INPLACE)
+      {
+        dirs = g_ptr_array_new_with_free_func(g_free);
+        for(GList *l = imgs; l; l = g_list_next(l))
+        {
+          char *dir = dt_util_path_get_dirname((const char *)l->data);
+          _import_add_selected_folder(dirs, dir);
+          g_free(dir);
+        }
+      }
+
 #ifdef HAVE_GPHOTO2
       if(d->import_case == DT_IMPORT_CAMERA)
       {
@@ -4120,18 +4144,12 @@ static void _import_from_dialog_run(dt_lib_module_t* self)
       else
 #endif
         dt_control_import(imgs, datetime_override, d->import_case == DT_IMPORT_INPLACE);
+      imgs = NULL;
 
       if(d->import_case == DT_IMPORT_INPLACE)
       {
         const gboolean recursive = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(d->recursive));
-        GPtrArray *dirs = g_ptr_array_new_with_free_func(g_free);
-        for(GList *l = imgs; l; l = g_list_next(l))
-        {
-          char *dir = dt_util_path_get_dirname((const char *)l->data);
-          _import_add_selected_folder(dirs, dir);
-          g_free(dir);
-        }
-        if(dirs->len > 0)
+        if(dirs && dirs->len > 0)
         {
           GString *coll = g_string_new(NULL);
           for(guint i = 0; i < dirs->len; i++)
@@ -4150,7 +4168,7 @@ static void _import_from_dialog_run(dt_lib_module_t* self)
             dt_util_str_cat(&folder, "%%");
           _import_set_collection(folder);
         }
-        g_ptr_array_free(dirs, TRUE);
+        if(dirs) g_ptr_array_free(dirs, TRUE);
         const dt_imgid_t imgid = dt_conf_get_int("ui_last/import_last_image");
         if(unique && dt_is_valid_imgid(imgid))
         {
@@ -4158,6 +4176,10 @@ static void _import_from_dialog_run(dt_lib_module_t* self)
           if(dt_conf_get_bool("import/open_single_in_darkroom"))
             dt_ctl_switch_mode_to("darkroom");
         }
+      }
+      else if(dirs)
+      {
+        g_ptr_array_free(dirs, TRUE);
       }
     }
     g_free(folder);
@@ -4179,7 +4201,7 @@ static void _import_from_dialog_free(dt_lib_module_t* self)
   }
   if(d->from.thumb_pool)
   {
-    g_thread_pool_free(d->from.thumb_pool, TRUE, FALSE);
+    g_thread_pool_free(d->from.thumb_pool, FALSE, TRUE);
     d->from.thumb_pool = NULL;
   }
   if(d->from.grid_items)
