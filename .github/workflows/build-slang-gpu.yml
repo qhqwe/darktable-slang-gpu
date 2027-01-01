@@ -224,11 +224,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.ver.outputs.tag }}
           TITLE: ${{ steps.ver.outputs.pkg_name }}
+          REPO: ${{ github.repository }}
         run: |
-          gh release view "${TAG}" >/dev/null 2>&1 \
-            || gh release create "${TAG}" --title "${TITLE}" --notes "自动构建版本：${TITLE}" --target "${GITHUB_SHA}" \
+          gh release view "${TAG}" -R "${REPO}" >/dev/null 2>&1 \
+            || gh release create "${TAG}" -R "${REPO}" --title "${TITLE}" --notes "自动构建版本：${TITLE}" --target "${GITHUB_SHA}" \
             || true
-          gh release upload "${TAG}" "${INSTALL_PREFIX}"/*.dmg --clobber
+          gh release upload "${TAG}" "${INSTALL_PREFIX}"/*.dmg -R "${REPO}" --clobber
 
   # ============================================================================
   # 2. Intel macOS 10.15+ (x86_64) -> Native Metal (Discrete Staging DMA) .dmg
@@ -441,11 +442,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.ver.outputs.tag }}
           TITLE: ${{ steps.ver.outputs.pkg_name }}
+          REPO: ${{ github.repository }}
         run: |
-          gh release view "${TAG}" >/dev/null 2>&1 \
-            || gh release create "${TAG}" --title "${TITLE}" --notes "自动构建版本：${TITLE}" --target "${GITHUB_SHA}" \
+          gh release view "${TAG}" -R "${REPO}" >/dev/null 2>&1 \
+            || gh release create "${TAG}" -R "${REPO}" --title "${TITLE}" --notes "自动构建版本：${TITLE}" --target "${GITHUB_SHA}" \
             || true
-          gh release upload "${TAG}" "${INSTALL_PREFIX}"/*.dmg --clobber
+          gh release upload "${TAG}" "${INSTALL_PREFIX}"/*.dmg -R "${REPO}" --clobber
 
   # ============================================================================
   # 3. Windows x64 (MSYS2 UCRT64) -> Native Vulkan (Dynamic vulkan-1.dll) .exe + .zip
@@ -607,15 +609,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.ver.outputs.tag }}
           TITLE: ${{ steps.ver.outputs.pkg_name }}
+          REPO: ${{ github.repository }}
         run: |
           $bld = "${{ env.BUILD_DIR }}"
-          gh release view $env:TAG *> $null
+          gh release view $env:TAG -R $env:REPO *> $null
           if ($LASTEXITCODE -ne 0) {
-            gh release create $env:TAG --title $env:TITLE --notes "自动构建版本：$env:TITLE" --target $env:GITHUB_SHA 2>&1 | Out-Host
+            gh release create $env:TAG -R $env:REPO --title $env:TITLE --notes "自动构建版本：$env:TITLE" --target $env:GITHUB_SHA 2>&1 | Out-Host
           }
           $files = @()
           $files += Get-ChildItem -Path $bld -Filter "*.exe" -File | ForEach-Object { $_.FullName }
           $files += Get-ChildItem -Path $bld -Filter "*-portable.zip" -File | ForEach-Object { $_.FullName }
           if ($files.Count -gt 0) {
-            gh release upload $env:TAG @files --clobber
+            gh release upload $env:TAG @files -R $env:REPO --clobber
           }
