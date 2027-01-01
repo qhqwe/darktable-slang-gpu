@@ -5,6 +5,9 @@ on:
   push:
     branches: [ main, master, slang-gpu ]
 
+permissions:
+  contents: write
+
 env:
   SLANG_VERSION: "2026.24.1"
   MACPORTS_VERSION: "2.12.7"
@@ -192,12 +195,40 @@ jobs:
           PREFIX="/opt/local" MIN_MACOS="${MACOSX_DEPLOYMENT_TARGET}" \
             bash "${SRC_DIR}/packaging/macosx/package_macports_dmg.sh"
 
+      - name: Resolve version & package name (arm64)
+        id: ver
+        run: |
+          VER="$(head -n 1 "${SRC_DIR}/BOLIKING_VERSION" | tr -d '\r\n')"
+          [[ -z "${VER}" ]] && VER="玻璃王魔改版"
+          if [[ "${VER}" == darktable* ]]; then
+            PKG_NAME="${VER}"
+          else
+            PKG_NAME="darktable${VER}"
+          fi
+          SHORT_VER="$(echo "${VER}" | sed -E 's/^[^0-9]*//')"
+          TAG="v${SHORT_VER:-latest}"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "pkg_name=${PKG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Resolved: PKG_NAME=${PKG_NAME}, TAG=${TAG}"
+
       - name: Upload Apple Silicon 13+ DMG
         uses: actions/upload-artifact@v7
         with:
-          name: 玻璃王魔改版1.6.3_test-macos13-arm64
+          name: ${{ steps.ver.outputs.pkg_name }}-macos13-arm64
           path: ${{ env.INSTALL_PREFIX }}/*.dmg
           retention-days: 14
+
+      - name: Upload Apple Silicon 13+ DMG to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          TITLE: ${{ steps.ver.outputs.pkg_name }}
+        run: |
+          gh release view "${TAG}" >/dev/null 2>&1 \
+            || gh release create "${TAG}" --title "${TITLE}" --notes "自动构建版本：${TITLE}" --target "${GITHUB_SHA}" \
+            || true
+          gh release upload "${TAG}" "${INSTALL_PREFIX}"/*.dmg --clobber
 
   # ============================================================================
   # 2. Intel macOS 10.15+ (x86_64) -> Native Metal (Discrete Staging DMA) .dmg
@@ -381,12 +412,40 @@ jobs:
           PREFIX="/opt/local" MIN_MACOS="${MACOSX_DEPLOYMENT_TARGET}" \
             bash "${SRC_DIR}/packaging/macosx/package_macports_dmg.sh"
 
+      - name: Resolve version & package name (x86_64)
+        id: ver
+        run: |
+          VER="$(head -n 1 "${SRC_DIR}/BOLIKING_VERSION" | tr -d '\r\n')"
+          [[ -z "${VER}" ]] && VER="玻璃王魔改版"
+          if [[ "${VER}" == darktable* ]]; then
+            PKG_NAME="${VER}"
+          else
+            PKG_NAME="darktable${VER}"
+          fi
+          SHORT_VER="$(echo "${VER}" | sed -E 's/^[^0-9]*//')"
+          TAG="v${SHORT_VER:-latest}"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "pkg_name=${PKG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Resolved: PKG_NAME=${PKG_NAME}, TAG=${TAG}"
+
       - name: Upload Intel 10.15+ DMG
         uses: actions/upload-artifact@v7
         with:
-          name: 玻璃王魔改版1.6.3_test-macos10.15-intel
+          name: ${{ steps.ver.outputs.pkg_name }}-macos10.15-intel
           path: ${{ env.INSTALL_PREFIX }}/*.dmg
           retention-days: 14
+
+      - name: Upload Intel 10.15+ DMG to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          TITLE: ${{ steps.ver.outputs.pkg_name }}
+        run: |
+          gh release view "${TAG}" >/dev/null 2>&1 \
+            || gh release create "${TAG}" --title "${TITLE}" --notes "自动构建版本：${TITLE}" --target "${GITHUB_SHA}" \
+            || true
+          gh release upload "${TAG}" "${INSTALL_PREFIX}"/*.dmg --clobber
 
   # ============================================================================
   # 3. Windows x64 (MSYS2 UCRT64) -> Native Vulkan (Dynamic vulkan-1.dll) .exe + .zip
@@ -500,14 +559,29 @@ jobs:
           cmake --install "${BLD_U}"
           ls -la "${INS_U}/share/darktable/shaders/"
           magick "${SRC_U}/data/pixmaps/256x256/darktable.png" -define icon:auto-resize="256,128,64,48,32,16" "${INS_U}/dt_logo_multiresolution.ico" || true
+      - name: Resolve version & package name (Windows)
+        id: ver
+        shell: pwsh
+        run: |
+          $src = "${{ env.SRC_DIR }}"
+          $ver = if (Test-Path "$src\BOLIKING_VERSION") { (Get-Content "$src\BOLIKING_VERSION" -TotalCount 1 -Encoding UTF8).Trim() } else { "玻璃王魔改版" }
+          if (-not $ver) { $ver = "玻璃王魔改版" }
+          $pkg = if ($ver.StartsWith("darktable")) { $ver } else { "darktable$ver" }
+          $shortVer = ($ver -replace '^[^0-9]*', '')
+          if (-not $shortVer) { $shortVer = "latest" }
+          $tag = "v$shortVer"
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding UTF8
+          "pkg_name=$pkg" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding UTF8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding UTF8
+          Write-Host "Resolved: PKG_NAME=$pkg, TAG=$tag"
+
       - name: Create Inno Setup Installer (.exe) & Portable ZIP
         shell: pwsh
         run: |
           $ins = "${{ env.INSTALL_PREFIX }}"
           $bld = "${{ env.BUILD_DIR }}"
-          $src = "${{ env.SRC_DIR }}"
-          $ver = if (Test-Path "$src\BOLIKING_VERSION") { (Get-Content "$src\BOLIKING_VERSION" -TotalCount 1 -Encoding UTF8).Trim() } else { "玻璃王魔改版1.6.3_test" }
-          Compress-Archive -Path "$ins\*" -DestinationPath "$bld\$ver-slang-vulkan-windows-x64-portable.zip" -Force
+          $pkg = "${{ steps.ver.outputs.pkg_name }}"
+          Compress-Archive -Path "$ins\*" -DestinationPath "$bld\$pkg-slang-vulkan-windows-x64-portable.zip" -Force
           if (Test-Path "$bld\darktable.iss") {
             choco install innosetup --no-progress -y
             Copy-Item "$bld\darktable.iss" "$ins\"
@@ -521,8 +595,27 @@ jobs:
       - name: Upload Windows Installer & Portable ZIP
         uses: actions/upload-artifact@v7
         with:
-          name: 玻璃王魔改版1.6.3_test-windows-x64
+          name: ${{ steps.ver.outputs.pkg_name }}-windows-x64
           path: |
             ${{ env.BUILD_DIR }}/*.exe
             ${{ env.BUILD_DIR }}/*-portable.zip
           retention-days: 14
+
+      - name: Upload Windows Installer & Portable ZIP to GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          TITLE: ${{ steps.ver.outputs.pkg_name }}
+        run: |
+          $bld = "${{ env.BUILD_DIR }}"
+          gh release view $env:TAG *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $env:TAG --title $env:TITLE --notes "自动构建版本：$env:TITLE" --target $env:GITHUB_SHA 2>&1 | Out-Host
+          }
+          $files = @()
+          $files += Get-ChildItem -Path $bld -Filter "*.exe" -File | ForEach-Object { $_.FullName }
+          $files += Get-ChildItem -Path $bld -Filter "*-portable.zip" -File | ForEach-Object { $_.FullName }
+          if ($files.Count -gt 0) {
+            gh release upload $env:TAG @files --clobber
+          }
