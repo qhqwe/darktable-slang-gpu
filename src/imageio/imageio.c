@@ -2435,6 +2435,9 @@ gboolean dt_imageio_export_with_flags(const dt_imgid_t imgid,
   dt_show_times(&start, "[export] creating pixelpipe");
 
   // find output color profile for this image:
+  // Read directly from the synchronized pixelpipe (colorout::commit_params),
+  // NOT dev.iop's colorout->params which remains at default_params (sRGB)
+  // when history_end == -1 because dt_dev_load_image() doesn't pop history.
   dt_colorspaces_color_profile_type_t eff_icc_type = icc_type;
   const char *eff_icc_filename = icc_filename ? icc_filename : "";
   gboolean sRGB = TRUE;
@@ -2443,23 +2446,18 @@ gboolean dt_imageio_export_with_flags(const dt_imgid_t imgid,
   {
     eff_icc_type = DT_COLORSPACE_SRGB;
     eff_icc_filename = "";
-    for(GList *modules = dev.iop; modules; modules = g_list_next(modules))
+    if(pipe.output_profile_info
+       && pipe.output_profile_info->type != DT_COLORSPACE_NONE)
     {
-      dt_iop_module_t *colorout = (dt_iop_module_t *)modules->data;
-      if(colorout->get_p && dt_iop_module_is(colorout, "colorout"))
-      {
-        const dt_colorspaces_color_profile_type_t *type =
-          colorout->get_p(colorout->params, "type");
-        const char *fname = colorout->get_p(colorout->params, "filename");
-        if(type && *type != DT_COLORSPACE_NONE)
-        {
-          eff_icc_type = *type;
-          eff_icc_filename = fname ? fname : "";
-        }
-        sRGB = (eff_icc_type == DT_COLORSPACE_SRGB);
-        break; // colorout can't have > 1 instance
-      }
+      eff_icc_type = pipe.output_profile_info->type;
+      eff_icc_filename = pipe.output_profile_info->filename;
     }
+    else if(pipe.colorout_encoding.type != DT_COLORSPACE_NONE)
+    {
+      eff_icc_type = pipe.colorout_encoding.type;
+      eff_icc_filename = pipe.colorout_encoding.filename;
+    }
+    sRGB = (eff_icc_type == DT_COLORSPACE_SRGB);
   }
   else
     sRGB = FALSE;
