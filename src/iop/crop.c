@@ -46,6 +46,7 @@
 #include "gui/guides.h"
 #include "gui/presets.h"
 #include "iop/iop_api.h"
+#include "views/view.h"
 
 #include <gdk/gdkkeysyms.h>
 #include <glib/gstdio.h>
@@ -1467,18 +1468,55 @@ typedef struct _dt_split_undo_frame_t
   GArray *color_labels; // int
 } _dt_split_undo_frame_t;
 
+typedef struct _dt_split_shared_flag_t
+{
+  gint refcount;
+  gint popped;
+} _dt_split_shared_flag_t;
+
+static _dt_split_shared_flag_t *_split_shared_flag_new(void)
+{
+  _dt_split_shared_flag_t *f = g_new0(_dt_split_shared_flag_t, 1);
+  f->refcount = 1;
+  return f;
+}
+
+static _dt_split_shared_flag_t *_split_shared_flag_ref(_dt_split_shared_flag_t *f)
+{
+  if(f) g_atomic_int_inc(&f->refcount);
+  return f;
+}
+
+static void _split_shared_flag_unref(_dt_split_shared_flag_t *f)
+{
+  if(f && g_atomic_int_dec_and_test(&f->refcount))
+    g_free(f);
+}
+
 typedef struct _dt_split_undo_snap_t
 {
   dt_imgid_t base_id;
+  dt_imgid_t base_group_id;
+  gboolean base_group_expanded;
   int curr_was_idx;
   int n_frames;
   _dt_split_undo_frame_t *frames;
+  gboolean waiting_switch;
+  dt_imgid_t target_id;
+  dt_imgid_t deferred_del_id;
+  int wait_ticks;
+  _dt_split_shared_flag_t *popped_flag;
 } _dt_split_undo_snap_t;
 
 static void _split_reset_undo_free(gpointer user_data)
 {
   _dt_split_undo_snap_t *snap = (_dt_split_undo_snap_t *)user_data;
   if(!snap) return;
+  if(snap->popped_flag)
+  {
+    _split_shared_flag_unref(snap->popped_flag);
+    snap->popped_flag = NULL;
+  }
   if(snap->frames)
   {
     for(int i = 0; i < snap->n_frames; i++)
@@ -1529,8 +1567,15 @@ static _dt_split_undo_snap_t *_split_undo_snap_clone(const _dt_split_undo_snap_t
   if(!src || src->n_frames <= 0) return NULL;
   _dt_split_undo_snap_t *dst = g_malloc0(sizeof(_dt_split_undo_snap_t));
   dst->base_id = src->base_id;
+  dst->base_group_id = src->base_group_id;
+  dst->base_group_expanded = src->base_group_expanded;
   dst->curr_was_idx = src->curr_was_idx;
   dst->n_frames = src->n_frames;
+  dst->waiting_switch = FALSE;
+  dst->target_id = NO_IMGID;
+  dst->deferred_del_id = NO_IMGID;
+  dst->wait_ticks = 0;
+  dst->popped_flag = NULL;
   dst->frames = g_malloc0((size_t)src->n_frames * sizeof(_dt_split_undo_frame_t));
   for(int i = 0; i < src->n_frames; i++)
   {
@@ -1585,17 +1630,24 @@ static _dt_split_undo_snap_t *_split_snapshot_for_undo(const dt_imgid_t *existin
                                                        const int K,
                                                        const dt_imgid_t curr_id)
 {
-  if(!existing || K < 2) return NULL;
+  if(!existing || K < 1) return NULL;
   _dt_split_undo_snap_t *snap = g_malloc0(sizeof(_dt_split_undo_snap_t));
   snap->base_id = existing[0];
   snap->curr_was_idx = -1;
-  snap->n_frames = K - 1;
+  snap->n_frames = K;
+  snap->target_id = NO_IMGID;
+  snap->deferred_del_id = NO_IMGID;
   snap->frames = g_malloc0((size_t)snap->n_frames * sizeof(_dt_split_undo_frame_t));
+
+  const dt_image_t *bimg = dt_image_cache_get(existing[0], 'r');
+  snap->base_group_id = bimg ? bimg->group_id : existing[0];
+  dt_image_cache_read_release(bimg);
+  snap->base_group_expanded = dt_grouping_is_group_expanded(snap->base_group_id);
 
   sqlite3 *db = dt_database_get(darktable.db);
   for(int i = 0; i < snap->n_frames; i++)
   {
-    const dt_imgid_t fid = existing[i + 1];
+    const dt_imgid_t fid = existing[i];
     if(fid == curr_id)
       snap->curr_was_idx = i;
     _dt_split_undo_frame_t *f = &snap->frames[i];
@@ -1694,6 +1746,157 @@ static _dt_split_undo_snap_t *_split_snapshot_for_undo(const dt_imgid_t *existin
   return snap;
 }
 
+static void _split_restore_single_image_from_frame(const dt_imgid_t tid,
+                                                   const _dt_split_undo_frame_t *f,
+                                                   const gboolean unsplit_base)
+{
+  if(!dt_is_valid_imgid(tid) || !f) return;
+  sqlite3 *db = dt_database_get(darktable.db);
+  sqlite3_stmt *stmt = NULL;
+  dt_database_start_transaction(darktable.db);
+
+  DT_DEBUG_SQLITE3_PREPARE_V2(db, "DELETE FROM main.history WHERE imgid = ?1", -1, &stmt, NULL);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, tid);
+  sqlite3_step(stmt);
+  sqlite3_finalize(stmt);
+
+  for(guint j = 0; f->history && j < f->history->len; j++)
+  {
+    const _dt_split_undo_hist_row_t *hr = &g_array_index(f->history, _dt_split_undo_hist_row_t, j);
+    int hr_enabled = hr->enabled;
+    if(unsplit_base && hr_enabled && g_strcmp0(hr->operation, "crop") == 0
+       && hr->op_params && hr->op_params_len == (int)sizeof(dt_iop_crop_params_t))
+    {
+      const dt_iop_crop_params_t *cp = (const dt_iop_crop_params_t *)hr->op_params;
+      if(cp->cx <= 1e-4f && cp->cy <= 1e-4f && cp->cw >= 0.9999f && cp->ch >= 0.9999f)
+        hr_enabled = 0;
+    }
+    stmt = NULL;
+    DT_DEBUG_SQLITE3_PREPARE_V2(db,
+      "INSERT INTO main.history (imgid, num, module, operation, op_params, enabled, "
+      "blendop_params, blendop_version, multi_priority, multi_name, multi_name_hand_edited) "
+      "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)", -1, &stmt, NULL);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, tid);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, hr->num);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 3, hr->module);
+    DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 4, hr->operation ? hr->operation : "", -1, SQLITE_TRANSIENT);
+    if(hr->op_params && hr->op_params_len > 0)
+    {
+      DT_DEBUG_SQLITE3_BIND_BLOB(stmt, 5, hr->op_params, hr->op_params_len, SQLITE_TRANSIENT);
+    }
+    else
+      sqlite3_bind_null(stmt, 5);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 6, hr_enabled);
+    if(hr->blendop_params && hr->blendop_params_len > 0)
+    {
+      DT_DEBUG_SQLITE3_BIND_BLOB(stmt, 7, hr->blendop_params, hr->blendop_params_len, SQLITE_TRANSIENT);
+    }
+    else
+      sqlite3_bind_null(stmt, 7);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 8, hr->blendop_version);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 9, hr->multi_priority);
+    DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 10, hr->multi_name ? hr->multi_name : "", -1, SQLITE_TRANSIENT);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 11, hr->multi_name_hand_edited);
+    sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+  }
+
+  stmt = NULL;
+  DT_DEBUG_SQLITE3_PREPARE_V2(db, "DELETE FROM main.masks_history WHERE imgid = ?1", -1, &stmt, NULL);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, tid);
+  sqlite3_step(stmt);
+  sqlite3_finalize(stmt);
+
+  for(guint j = 0; f->masks && j < f->masks->len; j++)
+  {
+    const _dt_split_undo_mask_row_t *mr = &g_array_index(f->masks, _dt_split_undo_mask_row_t, j);
+    stmt = NULL;
+    DT_DEBUG_SQLITE3_PREPARE_V2(db,
+      "INSERT INTO main.masks_history (imgid, num, formid, form, name, version, points, points_count, source) "
+      "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)", -1, &stmt, NULL);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, tid);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, mr->num);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 3, mr->formid);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 4, mr->form);
+    DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 5, mr->name ? mr->name : "", -1, SQLITE_TRANSIENT);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 6, mr->version);
+    if(mr->points && mr->points_len > 0)
+    {
+      DT_DEBUG_SQLITE3_BIND_BLOB(stmt, 7, mr->points, mr->points_len, SQLITE_TRANSIENT);
+    }
+    else
+      sqlite3_bind_null(stmt, 7);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 8, mr->points_count);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 9, mr->source);
+    sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+  }
+
+  stmt = NULL;
+  DT_DEBUG_SQLITE3_PREPARE_V2(db, "DELETE FROM main.module_order WHERE imgid = ?1", -1, &stmt, NULL);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, tid);
+  sqlite3_step(stmt);
+  sqlite3_finalize(stmt);
+
+  if(f->has_modord)
+  {
+    stmt = NULL;
+    DT_DEBUG_SQLITE3_PREPARE_V2(db,
+      "INSERT INTO main.module_order (imgid, version, iop_list) VALUES (?1, ?2, ?3)", -1, &stmt, NULL);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, tid);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, f->modord.version);
+    DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 3, f->modord.iop_list ? f->modord.iop_list : "", -1, SQLITE_TRANSIENT);
+    sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+  }
+
+  stmt = NULL;
+  DT_DEBUG_SQLITE3_PREPARE_V2(db, "DELETE FROM main.color_labels WHERE imgid = ?1", -1, &stmt, NULL);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, tid);
+  sqlite3_step(stmt);
+  sqlite3_finalize(stmt);
+
+  for(guint j = 0; f->color_labels && j < f->color_labels->len; j++)
+  {
+    const int col = g_array_index(f->color_labels, int, j);
+    stmt = NULL;
+    DT_DEBUG_SQLITE3_PREPARE_V2(db,
+      "INSERT OR IGNORE INTO main.color_labels (imgid, color) VALUES (?1, ?2)", -1, &stmt, NULL);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, tid);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, col);
+    sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+  }
+
+  stmt = NULL;
+  DT_DEBUG_SQLITE3_PREPARE_V2(db,
+    "UPDATE main.images SET history_end = ?2, flags = (?3 | 512 | 1024), aspect_ratio = 0.0 WHERE id = ?1",
+    -1, &stmt, NULL);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, tid);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, f->history_end);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 3, f->flags);
+  sqlite3_step(stmt);
+  sqlite3_finalize(stmt);
+
+  dt_database_release_transaction(darktable.db);
+
+  dt_image_t *timg = dt_image_cache_get(tid, 'w');
+  if(timg)
+  {
+    timg->aspect_ratio = 0.0f;
+    timg->flags = f->flags | DT_IMAGE_AUTO_PRESETS_APPLIED | DT_IMAGE_NO_LEGACY_PRESETS;
+    dt_image_cache_write_release(timg, DT_IMAGE_CACHE_RELAXED);
+  }
+
+  dt_metadata_set(tid, "Xmp.darktable.version_name", f->version_name ? f->version_name : "", FALSE);
+  dt_history_hash_write_from_history(tid, DT_HISTORY_HASH_CURRENT);
+  dt_dev_pixelpipe_screen_cache_clear(tid);
+  dt_mipmap_cache_remove(tid);
+  dt_image_update_final_size(tid);
+  dt_image_cache_unset_change_timestamp(tid);
+  dt_image_synch_xmp(tid);
+}
+
 static gboolean _split_reset_undo_restore_idle(gpointer user_data)
 {
   _dt_split_undo_snap_t *snap = (_dt_split_undo_snap_t *)user_data;
@@ -1703,165 +1906,178 @@ static gboolean _split_reset_undo_restore_idle(gpointer user_data)
     return G_SOURCE_REMOVE;
   }
 
-  sqlite3 *db = dt_database_get(darktable.db);
-  const dt_imgid_t base_id = snap->base_id;
-  dt_imgid_t *new_ids = g_malloc0((size_t)snap->n_frames * sizeof(dt_imgid_t));
+  const dt_view_t *cv = darktable.view_manager ? dt_view_manager_get_current_view(darktable.view_manager) : NULL;
+  const gboolean in_darkroom = (cv && (cv->view(cv) & DT_VIEW_DARKROOM) && darktable.develop);
 
-  for(int i = 0; i < snap->n_frames; i++)
+  if(snap->waiting_switch)
   {
-    const dt_imgid_t tid = dt_image_duplicate(base_id);
-    new_ids[i] = tid;
-    if(!dt_is_valid_imgid(tid)) continue;
-
-    const _dt_split_undo_frame_t *f = &snap->frames[i];
-    sqlite3_stmt *stmt = NULL;
-    dt_database_start_transaction(darktable.db);
-
-    DT_DEBUG_SQLITE3_PREPARE_V2(db, "DELETE FROM main.history WHERE imgid = ?1", -1, &stmt, NULL);
-    DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, tid);
-    sqlite3_step(stmt);
-    sqlite3_finalize(stmt);
-
-    for(guint j = 0; f->history && j < f->history->len; j++)
+    snap->wait_ticks++;
+    if(in_darkroom && dt_is_valid_imgid(snap->deferred_del_id)
+       && darktable.develop->image_storage.id == snap->deferred_del_id)
     {
-      const _dt_split_undo_hist_row_t *hr = &g_array_index(f->history, _dt_split_undo_hist_row_t, j);
-      stmt = NULL;
-      DT_DEBUG_SQLITE3_PREPARE_V2(db,
-        "INSERT INTO main.history (imgid, num, module, operation, op_params, enabled, "
-        "blendop_params, blendop_version, multi_priority, multi_name, multi_name_hand_edited) "
-        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)", -1, &stmt, NULL);
-      DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, tid);
-      DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, hr->num);
-      DT_DEBUG_SQLITE3_BIND_INT(stmt, 3, hr->module);
-      DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 4, hr->operation ? hr->operation : "", -1, SQLITE_TRANSIENT);
-      if(hr->op_params && hr->op_params_len > 0)
-      {
-        DT_DEBUG_SQLITE3_BIND_BLOB(stmt, 5, hr->op_params, hr->op_params_len, SQLITE_TRANSIENT);
-      }
-      else
-        sqlite3_bind_null(stmt, 5);
-      DT_DEBUG_SQLITE3_BIND_INT(stmt, 6, hr->enabled);
-      if(hr->blendop_params && hr->blendop_params_len > 0)
-      {
-        DT_DEBUG_SQLITE3_BIND_BLOB(stmt, 7, hr->blendop_params, hr->blendop_params_len, SQLITE_TRANSIENT);
-      }
-      else
-        sqlite3_bind_null(stmt, 7);
-      DT_DEBUG_SQLITE3_BIND_INT(stmt, 8, hr->blendop_version);
-      DT_DEBUG_SQLITE3_BIND_INT(stmt, 9, hr->multi_priority);
-      DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 10, hr->multi_name ? hr->multi_name : "", -1, SQLITE_TRANSIENT);
-      DT_DEBUG_SQLITE3_BIND_INT(stmt, 11, hr->multi_name_hand_edited);
-      sqlite3_step(stmt);
-      sqlite3_finalize(stmt);
+      if(snap->wait_ticks < 120)
+        return G_SOURCE_CONTINUE;
+      _split_reset_undo_free(snap);
+      return G_SOURCE_REMOVE;
     }
-
-    stmt = NULL;
-    DT_DEBUG_SQLITE3_PREPARE_V2(db, "DELETE FROM main.masks_history WHERE imgid = ?1", -1, &stmt, NULL);
-    DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, tid);
-    sqlite3_step(stmt);
-    sqlite3_finalize(stmt);
-
-    for(guint j = 0; f->masks && j < f->masks->len; j++)
+    if(dt_is_valid_imgid(snap->deferred_del_id)
+       && (!darktable.develop || darktable.develop->image_storage.id != snap->deferred_del_id))
     {
-      const _dt_split_undo_mask_row_t *mr = &g_array_index(f->masks, _dt_split_undo_mask_row_t, j);
-      stmt = NULL;
-      DT_DEBUG_SQLITE3_PREPARE_V2(db,
-        "INSERT INTO main.masks_history (imgid, num, formid, form, name, version, points, points_count, source) "
-        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)", -1, &stmt, NULL);
-      DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, tid);
-      DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, mr->num);
-      DT_DEBUG_SQLITE3_BIND_INT(stmt, 3, mr->formid);
-      DT_DEBUG_SQLITE3_BIND_INT(stmt, 4, mr->form);
-      DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 5, mr->name ? mr->name : "", -1, SQLITE_TRANSIENT);
-      DT_DEBUG_SQLITE3_BIND_INT(stmt, 6, mr->version);
-      if(mr->points && mr->points_len > 0)
-      {
-        DT_DEBUG_SQLITE3_BIND_BLOB(stmt, 7, mr->points, mr->points_len, SQLITE_TRANSIENT);
-      }
-      else
-        sqlite3_bind_null(stmt, 7);
-      DT_DEBUG_SQLITE3_BIND_INT(stmt, 8, mr->points_count);
-      DT_DEBUG_SQLITE3_BIND_INT(stmt, 9, mr->source);
-      sqlite3_step(stmt);
-      sqlite3_finalize(stmt);
+      _split_delete_copy_with_sidecars(snap->deferred_del_id);
+      snap->deferred_del_id = NO_IMGID;
     }
-
-    stmt = NULL;
-    DT_DEBUG_SQLITE3_PREPARE_V2(db, "DELETE FROM main.module_order WHERE imgid = ?1", -1, &stmt, NULL);
-    DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, tid);
-    sqlite3_step(stmt);
-    sqlite3_finalize(stmt);
-
-    if(f->has_modord)
-    {
-      stmt = NULL;
-      DT_DEBUG_SQLITE3_PREPARE_V2(db,
-        "INSERT INTO main.module_order (imgid, version, iop_list) VALUES (?1, ?2, ?3)", -1, &stmt, NULL);
-      DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, tid);
-      DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, f->modord.version);
-      DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 3, f->modord.iop_list ? f->modord.iop_list : "", -1, SQLITE_TRANSIENT);
-      sqlite3_step(stmt);
-      sqlite3_finalize(stmt);
-    }
-
-    stmt = NULL;
-    DT_DEBUG_SQLITE3_PREPARE_V2(db, "DELETE FROM main.color_labels WHERE imgid = ?1", -1, &stmt, NULL);
-    DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, tid);
-    sqlite3_step(stmt);
-    sqlite3_finalize(stmt);
-
-    for(guint j = 0; f->color_labels && j < f->color_labels->len; j++)
-    {
-      const int col = g_array_index(f->color_labels, int, j);
-      stmt = NULL;
-      DT_DEBUG_SQLITE3_PREPARE_V2(db,
-        "INSERT OR IGNORE INTO main.color_labels (imgid, color) VALUES (?1, ?2)", -1, &stmt, NULL);
-      DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, tid);
-      DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, col);
-      sqlite3_step(stmt);
-      sqlite3_finalize(stmt);
-    }
-
-    stmt = NULL;
-    DT_DEBUG_SQLITE3_PREPARE_V2(db,
-      "UPDATE main.images SET history_end = ?2, flags = (?3 | 512 | 1024), aspect_ratio = 0.0 WHERE id = ?1",
-      -1, &stmt, NULL);
-    DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, tid);
-    DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, f->history_end);
-    DT_DEBUG_SQLITE3_BIND_INT(stmt, 3, f->flags);
-    sqlite3_step(stmt);
-    sqlite3_finalize(stmt);
-
-    dt_database_release_transaction(darktable.db);
-
-    if(f->version_name)
-      dt_metadata_set(tid, "Xmp.darktable.version_name", f->version_name, FALSE);
-    dt_history_hash_write_from_history(tid, DT_HISTORY_HASH_CURRENT);
-    dt_dev_pixelpipe_screen_cache_clear(tid);
-    dt_mipmap_cache_remove(tid);
-    dt_image_update_final_size(tid);
-    dt_image_synch_xmp(tid);
+    DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_METADATA_CHANGED, DT_METADATA_SIGNAL_NEW_VALUE);
+    if(darktable.collection)
+      dt_collection_update_query(darktable.collection, DT_COLLECTION_CHANGE_RELOAD, DT_COLLECTION_PROP_UNDEF, NULL);
+    DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_DEVELOP_MIPMAP_UPDATED, snap->base_id);
+    dt_control_queue_redraw();
+    if(snap->n_frames == 1)
+      dt_toast_log(_("restored image before split"));
+    else
+      dt_toast_log(_("restored split sequence (%d frames)"), snap->n_frames - 1);
+    _split_reset_undo_free(snap);
+    return G_SOURCE_REMOVE;
   }
 
-  dt_metadata_set(base_id, "Xmp.darktable.version_name", _("strip overview"), FALSE);
-  dt_grouping_add_to_group(base_id, base_id);
-  for(int i = 0; i < snap->n_frames; i++)
-    if(dt_is_valid_imgid(new_ids[i]))
-      dt_grouping_add_to_group(base_id, new_ids[i]);
-  dt_grouping_change_representative(base_id);
-  dt_grouping_set_group_expanded(base_id, TRUE);
-  dt_image_synch_xmp(base_id);
+  sqlite3 *db = dt_database_get(darktable.db);
+  const dt_imgid_t base_id = snap->base_id;
+  const dt_imgid_t active_dr_id = in_darkroom ? darktable.develop->image_storage.id : NO_IMGID;
+
+  /* 1. Find all current same-file images */
+  dt_filmid_t film_id = NO_FILMID;
+  char fname[PATH_MAX] = { 0 };
+  sqlite3_stmt *stmt = NULL;
+  DT_DEBUG_SQLITE3_PREPARE_V2(db, "SELECT film_id, filename FROM main.images WHERE id = ?1", -1, &stmt, NULL);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, base_id);
+  if(stmt && sqlite3_step(stmt) == SQLITE_ROW)
+  {
+    film_id = sqlite3_column_int(stmt, 0);
+    const char *fn_txt = (const char *)sqlite3_column_text(stmt, 1);
+    if(fn_txt) g_strlcpy(fname, fn_txt, sizeof(fname));
+  }
+  if(stmt) sqlite3_finalize(stmt);
+
+  dt_imgid_t cur_existing[64];
+  int M_cur = 0;
+  if(dt_is_valid_filmid(film_id) && fname[0])
+  {
+    stmt = NULL;
+    DT_DEBUG_SQLITE3_PREPARE_V2
+      (db,
+       "SELECT id FROM main.images WHERE film_id = ?1 AND filename = ?2 ORDER BY version ASC, id ASC",
+       -1, &stmt, NULL);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, film_id);
+    DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 2, fname, -1, SQLITE_TRANSIENT);
+    while(stmt && sqlite3_step(stmt) == SQLITE_ROW && M_cur < 64)
+      cur_existing[M_cur++] = sqlite3_column_int(stmt, 0);
+    if(stmt) sqlite3_finalize(stmt);
+  }
+
+  /* 2. Restore base_id from snap->frames[0] and delete current virtual copies */
+  _split_restore_single_image_from_frame(base_id, &snap->frames[0], snap->n_frames == 1);
+
+  for(int j = 0; j < M_cur; j++)
+  {
+    const dt_imgid_t cid = cur_existing[j];
+    if(cid == base_id || !dt_is_valid_imgid(cid)) continue;
+    if(in_darkroom && cid == active_dr_id)
+    {
+      dt_grouping_remove_from_group(cid);
+      snap->deferred_del_id = cid;
+    }
+    else
+    {
+      _split_delete_copy_with_sidecars(cid);
+    }
+  }
+
+  /* 3. Either restore unsplit single strip (n_frames == 1) or recreate pre-existing sequence (n_frames >= 2) */
+  if(snap->n_frames >= 2)
+  {
+    const int n_copies = snap->n_frames - 1;
+    dt_imgid_t *new_ids = g_malloc0((size_t)n_copies * sizeof(dt_imgid_t));
+    for(int i = 0; i < n_copies; i++)
+    {
+      if(darktable.undo) dt_undo_disable_next(darktable.undo);
+      const dt_imgid_t tid = dt_image_duplicate(base_id);
+      new_ids[i] = tid;
+      if(dt_is_valid_imgid(tid))
+        _split_restore_single_image_from_frame(tid, &snap->frames[i + 1], FALSE);
+    }
+    dt_metadata_set(base_id, "Xmp.darktable.version_name",
+                    snap->frames[0].version_name ? snap->frames[0].version_name : _("strip overview"), FALSE);
+    dt_grouping_add_to_group(base_id, base_id);
+    for(int i = 0; i < n_copies; i++)
+      if(dt_is_valid_imgid(new_ids[i]))
+        dt_grouping_add_to_group(base_id, new_ids[i]);
+    dt_grouping_change_representative(base_id);
+    dt_grouping_set_group_expanded(base_id, TRUE);
+    dt_image_synch_xmp(base_id);
+
+    snap->target_id = (snap->curr_was_idx >= 1 && snap->curr_was_idx < snap->n_frames
+                       && dt_is_valid_imgid(new_ids[snap->curr_was_idx - 1]))
+                      ? new_ids[snap->curr_was_idx - 1]
+                      : base_id;
+    g_free(new_ids);
+  }
+  else
+  {
+    const dt_imgid_t prev_gid = dt_grouping_remove_from_group(base_id);
+    dt_grouping_set_group_expanded(prev_gid, FALSE);
+    if(dt_is_valid_imgid(snap->base_group_id) && snap->base_group_id != base_id)
+    {
+      dt_grouping_add_to_group(snap->base_group_id, base_id);
+      dt_grouping_set_group_expanded(snap->base_group_id, snap->base_group_expanded);
+    }
+    else
+    {
+      dt_grouping_set_group_expanded(base_id, FALSE);
+    }
+    dt_image_synch_xmp(base_id);
+    snap->target_id = base_id;
+  }
+
+  /* 4. If Darkroom is viewing a different image (e.g. a deleted frame), switch back to target_id first */
+  if(in_darkroom && dt_is_valid_imgid(snap->target_id) && active_dr_id != snap->target_id)
+  {
+    snap->waiting_switch = TRUE;
+    snap->wait_ticks = 0;
+    DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_VIEWMANAGER_THUMBTABLE_ACTIVATE, snap->target_id);
+    return G_SOURCE_CONTINUE;
+  }
+
+  if(in_darkroom && dt_is_valid_imgid(snap->target_id) && active_dr_id == snap->target_id)
+  {
+    dt_develop_t *dev = darktable.develop;
+    if(darktable.undo) dt_undo_disable_next(darktable.undo);
+    dt_pthread_mutex_lock(&dev->history_mutex);
+    while(dev->history)
+    {
+      dt_dev_history_item_t *hist = dev->history->data;
+      dt_dev_free_history_item(hist);
+      dev->history = g_list_delete_link(dev->history, dev->history);
+    }
+    dev->history_end = 0;
+    dt_pthread_mutex_unlock(&dev->history_mutex);
+
+    dt_dev_read_history_ext(dev, snap->target_id, FALSE);
+    dt_dev_pop_history_items(dev, dev->history_end);
+    dt_dev_write_history(dev);
+    dt_dev_zoom_move(&dev->full, DT_ZOOM_FIT, 0.0f, 0, -1.0f, -1.0f, TRUE);
+    dt_dev_pixelpipe_rebuild(dev);
+    dt_dev_invalidate_all(dev);
+  }
 
   DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_METADATA_CHANGED, DT_METADATA_SIGNAL_NEW_VALUE);
   if(darktable.collection)
     dt_collection_update_query(darktable.collection, DT_COLLECTION_CHANGE_RELOAD, DT_COLLECTION_PROP_UNDEF, NULL);
   DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_DEVELOP_MIPMAP_UPDATED, base_id);
+  dt_control_queue_redraw();
 
-  if(snap->curr_was_idx >= 0 && snap->curr_was_idx < snap->n_frames && dt_is_valid_imgid(new_ids[snap->curr_was_idx]))
-    DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_VIEWMANAGER_THUMBTABLE_ACTIVATE, new_ids[snap->curr_was_idx]);
-
-  dt_toast_log(_("restored split sequence (%d frames)"), snap->n_frames);
-  g_free(new_ids);
+  if(snap->n_frames == 1)
+    dt_toast_log(_("restored image before split"));
+  else
+    dt_toast_log(_("restored split sequence (%d frames)"), snap->n_frames - 1);
   _split_reset_undo_free(snap);
   return G_SOURCE_REMOVE;
 }
@@ -1872,11 +2088,63 @@ static void _split_reset_undo_pop(gpointer user_data,
                                   const dt_undo_action_t action,
                                   GList **imgs)
 {
-  if(type != DT_UNDO_DEVELOP || action != DT_ACTION_UNDO) return;
+  if(!(type & DT_UNDO_DEVELOP) && !(type & DT_UNDO_LIGHTTABLE)) return;
+  if(action != DT_ACTION_UNDO) return;
   _dt_split_undo_snap_t *snap = (_dt_split_undo_snap_t *)data;
+  if(snap && snap->popped_flag)
+    g_atomic_int_set(&snap->popped_flag->popped, 1);
   _dt_split_undo_snap_t *clone = _split_undo_snap_clone(snap);
   if(clone)
     g_idle_add(_split_reset_undo_restore_idle, clone);
+}
+
+static void _split_record_undo_item(_dt_split_undo_snap_t *snap)
+{
+  if(!snap || !darktable.undo)
+  {
+    _split_reset_undo_free(snap);
+    return;
+  }
+  dt_undo_start_group(darktable.undo, DT_UNDO_DUPLICATE);
+  dt_undo_record(darktable.undo, NULL, DT_UNDO_DUPLICATE, snap,
+                 _split_reset_undo_pop, _split_reset_undo_free);
+  dt_undo_end_group(darktable.undo);
+}
+
+typedef struct _dt_split_post_switch_undo_t
+{
+  dt_imgid_t target_id;
+  _dt_split_undo_snap_t *undo_snap;
+  _dt_split_shared_flag_t *popped_flag;
+  int ticks;
+} _dt_split_post_switch_undo_t;
+
+static gboolean _split_record_undo_after_switch_idle(gpointer user_data)
+{
+  _dt_split_post_switch_undo_t *ctx = (_dt_split_post_switch_undo_t *)user_data;
+  if(!ctx) return G_SOURCE_REMOVE;
+  if(ctx->popped_flag && g_atomic_int_get(&ctx->popped_flag->popped))
+  {
+    _split_shared_flag_unref(ctx->popped_flag);
+    _split_reset_undo_free(ctx->undo_snap);
+    g_free(ctx);
+    return G_SOURCE_REMOVE;
+  }
+  ctx->ticks++;
+  if(darktable.develop && darktable.develop->image_storage.id != ctx->target_id)
+  {
+    if(ctx->ticks < 120)
+      return G_SOURCE_CONTINUE;
+    if(ctx->popped_flag) _split_shared_flag_unref(ctx->popped_flag);
+    _split_reset_undo_free(ctx->undo_snap);
+    g_free(ctx);
+    return G_SOURCE_REMOVE;
+  }
+  if(ctx->popped_flag) _split_shared_flag_unref(ctx->popped_flag);
+  _split_record_undo_item(ctx->undo_snap);
+  ctx->undo_snap = NULL;
+  g_free(ctx);
+  return G_SOURCE_REMOVE;
 }
 
 typedef struct _dt_crop_deferred_reset_t
@@ -1914,8 +2182,7 @@ static gboolean _crop_deferred_reset_idle(gpointer user_data)
   _split_delete_copy_with_sidecars(ctx->del_id);
   if(ctx->undo_snap)
   {
-    dt_undo_record(darktable.undo, NULL, DT_UNDO_DEVELOP, ctx->undo_snap,
-                   _split_reset_undo_pop, _split_reset_undo_free);
+    _split_record_undo_item(ctx->undo_snap);
     ctx->undo_snap = NULL;
   }
   if(darktable.collection)
@@ -2011,9 +2278,7 @@ void gui_reset(dt_iop_module_t *self)
         }
         else
         {
-          if(undo_snap)
-            dt_undo_record(darktable.undo, NULL, DT_UNDO_DEVELOP, undo_snap,
-                           _split_reset_undo_pop, _split_reset_undo_free);
+          _split_record_undo_item(undo_snap);
           DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_METADATA_CHANGED, DT_METADATA_SIGNAL_NEW_VALUE);
           if(darktable.collection)
             dt_collection_update_query(darktable.collection, DT_COLLECTION_CHANGE_RELOAD, DT_COLLECTION_PROP_UNDEF, NULL);
@@ -4140,6 +4405,8 @@ static void _split_apply_boxes(dt_iop_module_t *self, const gboolean exit_ui)
       existing[K++] = sqlite3_column_int(stmt, 0);
     sqlite3_finalize(stmt);
 
+    _dt_split_undo_snap_t *clear_undo_snap = _split_snapshot_for_undo(existing, K, curr_id);
+
     for(int j = 0; j < K; j++)
       if(existing[j] != curr_id)
         _split_delete_copy_with_sidecars(existing[j]);
@@ -4181,6 +4448,7 @@ static void _split_apply_boxes(dt_iop_module_t *self, const gboolean exit_ui)
     self->dev->history_end = 0;
     dt_pthread_mutex_unlock(&self->dev->history_mutex);
 
+    if(darktable.undo) dt_undo_disable_next(darktable.undo);
     dt_dev_read_history_ext(self->dev, curr_id, FALSE);
     dt_dev_pop_history_items(self->dev, self->dev->history_end);
     dt_dev_write_history(self->dev);
@@ -4196,6 +4464,7 @@ static void _split_apply_boxes(dt_iop_module_t *self, const gboolean exit_ui)
     DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_DEVELOP_MIPMAP_UPDATED, curr_id);
     dt_control_queue_redraw();
     g->split_applying = FALSE;
+    _split_record_undo_item(clear_undo_snap);
     dt_toast_log(_("cleared split frames"));
     return;
   }
@@ -4211,11 +4480,11 @@ static void _split_apply_boxes(dt_iop_module_t *self, const gboolean exit_ui)
   qsort(boxes, (size_t)N, sizeof(dt_crop_split_box_t),
         (wd >= ht) ? _cmp_split_box_horiz : _cmp_split_box_vert);
 
-  /* Snapshot linear strip preview buffer + base negadoctor params before modifying DB */
+  /* Snapshot linear strip preview buffer + live auto checkboxes + base negadoctor params */
   float *lin_buf = NULL;
   int lin_w = 0, lin_h = 0;
   dt_iop_gui_enter_critical_section(self);
-  if(g->preview_buf && g->preview_w >= 8 && g->preview_h >= 8)
+  if(g->preview_buf && !g->preview_inverted_upstream && g->preview_w >= 8 && g->preview_h >= 8)
   {
     lin_w = g->preview_w;
     lin_h = g->preview_h;
@@ -4225,7 +4494,48 @@ static void _split_apply_boxes(dt_iop_module_t *self, const gboolean exit_ui)
   }
   dt_iop_gui_leave_critical_section(self);
 
-  /* Truncate any undone tail items in RAM so dt_dev_write_history writes a clean active stack */
+  if(g->split_auto_dmax_chk && GTK_IS_TOGGLE_BUTTON(g->split_auto_dmax_chk))
+  {
+    g->split_auto_dmax = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g->split_auto_dmax_chk));
+    dt_conf_set_bool("plugins/darkroom/crop/split_auto_dmax", g->split_auto_dmax);
+  }
+  if(g->split_auto_wb_high_chk && GTK_IS_TOGGLE_BUTTON(g->split_auto_wb_high_chk))
+  {
+    g->split_auto_wb_high = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g->split_auto_wb_high_chk));
+    dt_conf_set_bool("plugins/darkroom/crop/split_auto_wb_high", g->split_auto_wb_high);
+  }
+  if(g->split_auto_offset_chk && GTK_IS_TOGGLE_BUTTON(g->split_auto_offset_chk))
+  {
+    g->split_auto_offset = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g->split_auto_offset_chk));
+    dt_conf_set_bool("plugins/darkroom/crop/split_auto_offset", g->split_auto_offset);
+  }
+
+  /* Read current strip base orientation & negadoctor base params before writing history */
+  dt_image_orientation_t base_orient = dt_image_orientation(&self->dev->image_storage);
+  if(self->dev->cropping_ext.flip_module && self->dev->cropping_ext.flip_module->params)
+  {
+    const dt_image_orientation_t fo = *(const dt_image_orientation_t *)self->dev->cropping_ext.flip_module->params;
+    if(fo != ORIENTATION_NULL) base_orient = fo;
+  }
+
+  gboolean has_base_neg = FALSE;
+  int neg_ver = 4;
+  int32_t neg_size = 0;
+  _Alignas(16) unsigned char neg_base_blob[256] = { 0 };
+  for(GList *iter = self->dev->iop; iter; iter = g_list_next(iter))
+  {
+    dt_iop_module_t *mod = (dt_iop_module_t *)iter->data;
+    if(g_strcmp0(mod->op, "negadoctor") == 0 && mod->enabled && mod->params_size <= (int)sizeof(neg_base_blob))
+    {
+      has_base_neg = TRUE;
+      neg_ver = mod->version();
+      neg_size = mod->params_size;
+      memcpy(neg_base_blob, mod->params, (size_t)neg_size);
+      break;
+    }
+  }
+
+  /* Truncate undone tail items & sync live negadoctor params into RAM history before writing SQLite */
   dt_pthread_mutex_lock(&self->dev->history_mutex);
   while(g_list_length(self->dev->history) > (guint)MAX(0, self->dev->history_end))
   {
@@ -4233,6 +4543,19 @@ static void _split_apply_boxes(dt_iop_module_t *self, const gboolean exit_ui)
     dt_dev_history_item_t *hist = last ? last->data : NULL;
     if(hist) dt_dev_free_history_item(hist);
     self->dev->history = g_list_delete_link(self->dev->history, last);
+  }
+  if(has_base_neg && neg_size > 0)
+  {
+    for(GList *l = g_list_last(self->dev->history); l; l = g_list_previous(l))
+    {
+      dt_dev_history_item_t *hist = (dt_dev_history_item_t *)l->data;
+      if(hist && hist->module && g_strcmp0(hist->op_name, "negadoctor") == 0
+         && hist->enabled && hist->params && hist->module->params_size == neg_size)
+      {
+        memcpy(hist->params, neg_base_blob, (size_t)neg_size);
+        break;
+      }
+    }
   }
   dt_pthread_mutex_unlock(&self->dev->history_mutex);
 
@@ -4259,31 +4582,6 @@ static void _split_apply_boxes(dt_iop_module_t *self, const gboolean exit_ui)
   sqlite3_step(stmt);
   sqlite3_finalize(stmt);
 
-  /* Read current strip base orientation & negadoctor base params */
-  dt_image_orientation_t base_orient = dt_image_orientation(&self->dev->image_storage);
-  if(self->dev->cropping_ext.flip_module && self->dev->cropping_ext.flip_module->params)
-  {
-    const dt_image_orientation_t fo = *(const dt_image_orientation_t *)self->dev->cropping_ext.flip_module->params;
-    if(fo != ORIENTATION_NULL) base_orient = fo;
-  }
-
-  gboolean has_base_neg = FALSE;
-  int neg_ver = 4;
-  int32_t neg_size = 0;
-  unsigned char neg_base_blob[256] = { 0 };
-  for(GList *iter = self->dev->iop; iter; iter = g_list_next(iter))
-  {
-    dt_iop_module_t *mod = (dt_iop_module_t *)iter->data;
-    if(g_strcmp0(mod->op, "negadoctor") == 0 && mod->enabled && mod->params_size <= (int)sizeof(neg_base_blob))
-    {
-      has_base_neg = TRUE;
-      neg_ver = mod->version();
-      neg_size = mod->params_size;
-      memcpy(neg_base_blob, mod->params, (size_t)neg_size);
-      break;
-    }
-  }
-
   /* 2. Collect existing same-file virtual copies & snapshot their SQLite state into temp tables */
   dt_imgid_t pool[64];
   int K = 0;
@@ -4298,6 +4596,7 @@ static void _split_apply_boxes(dt_iop_module_t *self, const gboolean exit_ui)
   sqlite3_finalize(stmt);
 
   const gboolean ov_existed = (K >= 2 && dt_grouping_is_strip_overview(pool[0]));
+  _dt_split_undo_snap_t *undo_snap = _split_snapshot_for_undo(pool, K, curr_id);
 
   DT_DEBUG_SQLITE3_EXEC(db, "DROP TABLE IF EXISTS temp.dt_split_hist_bak", NULL, NULL, NULL);
   DT_DEBUG_SQLITE3_EXEC(db, "DROP TABLE IF EXISTS temp.dt_split_masks_bak", NULL, NULL, NULL);
@@ -4367,6 +4666,7 @@ static void _split_apply_boxes(dt_iop_module_t *self, const gboolean exit_ui)
   int M = K;
   for(int i = K; i < N + 1 && M < 64; i++)
   {
+    if(darktable.undo) dt_undo_disable_next(darktable.undo);
     const dt_imgid_t nid = dt_image_duplicate(curr_id);
     if(!dt_is_valid_imgid(nid)) break;
     pool[M++] = nid;
@@ -4555,16 +4855,18 @@ static void _split_apply_boxes(dt_iop_module_t *self, const gboolean exit_ui)
       (g->split_auto_dmax    ? DT_SPLIT_AUTO_DMAX    : 0)
       | (g->split_auto_wb_high ? DT_SPLIT_AUTO_WB_HIGH : 0)
       | (g->split_auto_offset  ? DT_SPLIT_AUTO_OFFSET  : 0);
-    if(!from_existing && auto_flags != DT_SPLIT_AUTO_NONE && has_base_neg && lin_buf && self->dev->cropping_ext.negadoctor_auto_box)
+    const gboolean apply_strip_neg = has_base_neg && (!from_existing || curr_id == overview_id);
+    if(apply_strip_neg)
     {
-      unsigned char neg_copy[256];
+      _Alignas(16) unsigned char neg_copy[256];
       memcpy(neg_copy, neg_base_blob, (size_t)neg_size);
-      if(self->dev->cropping_ext.negadoctor_auto_box(&self->dev->image_storage, lin_buf, lin_w, lin_h,
-                                                     b->x, b->y, b->x + b->w, b->y + b->h,
-                                                     neg_copy, neg_size, auto_flags))
+      if(auto_flags != DT_SPLIT_AUTO_NONE && self->dev->cropping_ext.negadoctor_auto_box)
       {
-        _upsert_image_history_op(tid, "negadoctor", neg_ver, neg_copy, neg_size, 1);
+        self->dev->cropping_ext.negadoctor_auto_box(&self->dev->image_storage, lin_buf, lin_w, lin_h,
+                                                    b->x, b->y, b->x + b->w, b->y + b->h,
+                                                    neg_copy, neg_size, auto_flags);
       }
+      _upsert_image_history_op(tid, "negadoctor", neg_ver, neg_copy, neg_size, 1);
     }
 
     DT_DEBUG_SQLITE3_PREPARE_V2
@@ -4662,6 +4964,8 @@ static void _split_apply_boxes(dt_iop_module_t *self, const gboolean exit_ui)
       const dt_iop_crop_params_t uncrop = { 0.0f, 0.0f, 1.0f, 1.0f, 0, 0 };
       _upsert_image_history_op(overview_id, "crop", 3, &uncrop, (int)sizeof(uncrop), 0);
     }
+    if(has_base_neg && curr_id == overview_id)
+      _upsert_image_history_op(overview_id, "negadoctor", neg_ver, neg_base_blob, neg_size, 1);
 
     DT_DEBUG_SQLITE3_PREPARE_V2
       (db,
@@ -4752,6 +5056,7 @@ static void _split_apply_boxes(dt_iop_module_t *self, const gboolean exit_ui)
   self->dev->history_end = 0;
   dt_pthread_mutex_unlock(&self->dev->history_mutex);
 
+  if(darktable.undo) dt_undo_disable_next(darktable.undo);
   dt_dev_read_history_ext(self->dev, curr_id, FALSE);
   dt_dev_pop_history_items(self->dev, self->dev->history_end);
   dt_dev_write_history(self->dev);
@@ -4779,7 +5084,31 @@ static void _split_apply_boxes(dt_iop_module_t *self, const gboolean exit_ui)
 
   if(exit_ui && curr_id == overview_id && fn > 0 && dt_is_valid_imgid(frame_ids[0]))
   {
+    if(undo_snap)
+    {
+      _dt_split_shared_flag_t *popped = _split_shared_flag_new();
+      _dt_split_undo_snap_t *post_snap = _split_undo_snap_clone(undo_snap);
+      undo_snap->popped_flag = _split_shared_flag_ref(popped);
+      _split_record_undo_item(undo_snap);
+      if(post_snap)
+      {
+        post_snap->popped_flag = _split_shared_flag_ref(popped);
+        _dt_split_post_switch_undo_t *ctx = g_malloc0(sizeof(_dt_split_post_switch_undo_t));
+        ctx->target_id = frame_ids[0];
+        ctx->undo_snap = post_snap;
+        ctx->popped_flag = popped;
+        g_idle_add(_split_record_undo_after_switch_idle, ctx);
+      }
+      else
+      {
+        _split_shared_flag_unref(popped);
+      }
+    }
     DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_VIEWMANAGER_THUMBTABLE_ACTIVATE, frame_ids[0]);
+  }
+  else
+  {
+    _split_record_undo_item(undo_snap);
   }
   if(exit_ui)
     dt_toast_log(_("split into %d frames (sequence grouped in filmstrip & lighttable)"), fn);
@@ -4818,7 +5147,11 @@ static void _crop_notebook_switched(GtkNotebook *nb, GtkWidget *page, guint page
     {
       DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_DEVELOP_PREVIEW_PIPE_FINISHED, _event_preview_updated_callback);
       if(!was_split)
+      {
+        if(self->dev->preview_pipe)
+          dt_dev_pixelpipe_cache_flush(self->dev->preview_pipe);
         dt_dev_invalidate_all(self->dev);
+      }
     }
     if(!g->split_format_user_set && self->dev
        && g->split_detected_imgid != self->dev->image_storage.id)
@@ -5206,7 +5539,7 @@ void gui_init(dt_iop_module_t *self)
     ? dt_conf_get_bool("plugins/darkroom/crop/split_auto_offset") : TRUE;
 
   GtkWidget *auto_row = dt_gui_hbox();
-  gtk_box_set_spacing(GTK_BOX(auto_row), DT_PIXEL_APPLY_DPI(6));
+  gtk_box_set_spacing(GTK_BOX(auto_row), DT_PIXEL_APPLY_DPI(4));
   GtkWidget *auto_lbl = gtk_label_new(_("auto fine-tune:"));
   gtk_label_set_xalign(GTK_LABEL(auto_lbl), 0.0f);
   gtk_box_pack_start(GTK_BOX(auto_row), auto_lbl, FALSE, FALSE, 0);

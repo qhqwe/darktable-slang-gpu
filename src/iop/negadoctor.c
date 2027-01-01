@@ -992,8 +992,8 @@ static void _negadoctor_capture_strip_preview(dt_iop_module_t *const self,
   dt_iop_negadoctor_gui_data_t *const g = self ? self->gui_data : NULL;
   if(!g || !self->dev || !self->dev->gui_attached
      || !piece || piece->pipe != self->dev->preview_pipe
-     || !self->dev->gui_module || !dt_iop_module_is(self->dev->gui_module, "crop")
-     || !in || roi_in->width < 16 || roi_in->height < 16)
+     || !in || roi_in->x != 0 || roi_in->y != 0
+     || roi_in->width < 16 || roi_in->height < 16)
     return;
 
   const size_t nfloats = (size_t)roi_in->width * roi_in->height * 4;
@@ -1052,6 +1052,24 @@ int process_cl(dt_iop_module_t *const self, dt_dev_pixelpipe_iop_t *const piece,
   const int width = roi_in->width;
   const int height = roi_in->height;
   const float zero_f = 0.0f;
+
+  if(self->gui_data && self->dev && self->dev->gui_attached
+     && piece->pipe == self->dev->preview_pipe
+     && roi_in->x == 0 && roi_in->y == 0
+     && width >= 16 && height >= 16)
+  {
+    const size_t nfloats = (size_t)width * height * 4;
+    float *tmp = (float *)dt_alloc_align_float(nfloats);
+    if(tmp)
+    {
+      if(dt_opencl_copy_image_to_host(devid, tmp, dev_in, width, height, sizeof(float) * 4) == CL_SUCCESS)
+      {
+        _negadoctor_capture_strip_preview(self, piece, tmp, roi_in);
+        _negadoctor_sample_robust_picker(self, piece, tmp, roi_in);
+      }
+      dt_free_align(tmp);
+    }
+  }
 
   return dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_negadoctor, width, height,
     CLARG(dev_in), CLARG(dev_out), CLARG(width), CLARG(height),
@@ -2066,7 +2084,9 @@ static gboolean _negadoctor_auto_box_proxy(const dt_image_t *img,
     return FALSE;
   }
 
-  dt_iop_negadoctor_params_t *const p = (dt_iop_negadoctor_params_t *)inout_neg_params;
+  const dt_iop_negadoctor_params_t orig_params = *(const dt_iop_negadoctor_params_t *)inout_neg_params;
+  dt_iop_negadoctor_params_t work = orig_params;
+  dt_iop_negadoctor_params_t *const p = &work;
 
   /* Inset 8% safe margin on all 4 sides to exclude black film borders, sprockets & edge text */
   const float bw = fmaxf(0.02f, x1_norm - x0_norm);
@@ -2240,25 +2260,36 @@ static gboolean _negadoctor_auto_box_proxy(const dt_image_t *img,
 
   if(p->film_stock != DT_FILMSTOCK_COLOR)
   {
-    if(!do_dmax) return FALSE;
-    p->D_max = CLAMP(v_maxf(d_peak), 0.15f, 6.0f);
+    if(!do_dmax || !(v_maxf(d_peak) > 0.03f))
+      return FALSE;
+    dt_iop_negadoctor_params_t *const out_p = (dt_iop_negadoctor_params_t *)inout_neg_params;
+    *out_p = orig_params;
+    out_p->D_max = CLAMP(v_maxf(d_peak), 0.15f, 6.0f);
     return TRUE;
   }
+
+  const gboolean valid_d_peak = (v_maxf(d_peak) > 0.03f);
+  const gboolean valid_hi_d   = have_hi_d && (v_maxf(corr_d_hi) > 0.03f);
+  const gboolean valid_lo_d   = have_lo_d && (v_maxf(corr_d_lo) > 0.015f);
+  if((!do_dmax || !valid_d_peak)
+     && (!do_wb_high || !valid_hi_d)
+     && (!do_offset || !valid_lo_d))
+    return FALSE;
 
   const float base_dmax = p->D_max;
   float base_wb_low[4], base_wb_high[4];
   memcpy(base_wb_low, p->wb_low, sizeof(base_wb_low));
   memcpy(base_wb_high, p->wb_high, sizeof(base_wb_high));
-  if(do_offset && have_lo_d)
+  if(do_offset && valid_lo_d)
     for(int c = 0; c < 4; c++) p->wb_low[c] = 1.0f;
-  if(do_wb_high && have_hi_d)
+  if(do_wb_high && valid_hi_d)
     for(int c = 0; c < 4; c++) p->wb_high[c] = 1.0f;
 
   const float eff_off = _negadoctor_eff_offset(p->offset);
   for(int pass = 0; pass < 2; pass++)
   {
     /* 1. D_max */
-    if(do_dmax)
+    if(do_dmax && valid_d_peak)
     {
       dt_aligned_pixel_t dm_rgb = { d_peak[0], d_peak[1], d_peak[2], 0.0f };
       if(p->engine != DT_NEGADOCTOR_ENGINE_CLASSIC)
@@ -2278,7 +2309,7 @@ static gboolean _negadoctor_auto_box_proxy(const dt_image_t *img,
     }
 
     /* 2. Shadow color offset (wb_low) */
-    if(do_offset && have_lo_d)
+    if(do_offset && valid_lo_d)
     {
       if(p->engine != DT_NEGADOCTOR_ENGINE_CLASSIC)
       {
@@ -2314,7 +2345,7 @@ static gboolean _negadoctor_auto_box_proxy(const dt_image_t *img,
     }
 
     /* 3. Highlights white balance (wb_high) */
-    if(do_wb_high && have_hi_d)
+    if(do_wb_high && valid_hi_d)
     {
       if(p->engine != DT_NEGADOCTOR_ENGINE_CLASSIC)
       {
@@ -2363,7 +2394,7 @@ static gboolean _negadoctor_auto_box_proxy(const dt_image_t *img,
   }
 
   /* Final D_max headroom pass synchronized with solved wb_low & wb_high */
-  if(do_dmax)
+  if(do_dmax && valid_d_peak)
   {
     dt_aligned_pixel_t dm_final = { d_peak[0], d_peak[1], d_peak[2], 0.0f };
     if(p->engine != DT_NEGADOCTOR_ENGINE_CLASSIC)
@@ -2377,6 +2408,15 @@ static gboolean _negadoctor_auto_box_proxy(const dt_image_t *img,
     }
     p->D_max = CLAMP(v_maxf(dm_final), 0.15f, 6.0f);
   }
+
+  dt_iop_negadoctor_params_t *const out_p = (dt_iop_negadoctor_params_t *)inout_neg_params;
+  *out_p = orig_params;
+  if(do_dmax && valid_d_peak)
+    out_p->D_max = work.D_max;
+  if(do_wb_high && valid_hi_d)
+    memcpy(out_p->wb_high, work.wb_high, sizeof(out_p->wb_high));
+  if(do_offset && valid_lo_d)
+    memcpy(out_p->wb_low, work.wb_low, sizeof(out_p->wb_low));
   return TRUE;
 }
 

@@ -44855,6 +44855,12 @@ msgstr "整条底片序列（共 %d 格）"
 msgid "restored split sequence (%d frames)"
 msgstr "已恢复分割序列（共 %d 格）"
 
+msgid "restored image before split"
+msgstr "已恢复至分割前状态"
+
+msgid "end of the undo/redo list reached"
+msgstr "已到达撤销/重做列表末尾"
+
 msgid "dust spot healing"
 msgstr "灰尘修复"
 
