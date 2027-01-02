@@ -764,6 +764,7 @@ typedef struct _source_t
   int du, dv;
   const _coverage_t *coverage;
   const uint8_t *backdrop;
+  float hi;
 } _source_t;
 
 // 0 <= v < 65520 as an IEEE half float, rounded to nearest even
@@ -940,7 +941,7 @@ static gboolean _compose(const _source_t *sources,
         if(a == 0) continue;
         float *const px = n + (size_t)4 * x;
         float color[3];
-        _sample(src, x, y, lo, hi, color);
+        _sample(src, x, y, lo, src->hi, color);
         if(a == 255)
         {
           for(int k = 0; k < 3; k++) px[k] = color[k];
@@ -1035,12 +1036,15 @@ static gboolean _compose_widget(const _widget_t *l,
     const dt_presenter_image_t *image = &g_array_index(l->images, dt_presenter_image_t, k);
     const _record_t *record = image->data;
     const dt_frame_geometry_t *frame = dt_frame_geometry(image->frame);
+    const float frame_hr = dt_frame_encoding(image->frame)->headroom;
+    const float src_hi = (frame_hr >= 1.0f) ? fminf(r->encoding.clip[1], frame_hr) : r->encoding.clip[1];
     _source_t *s = &sources[count];
     *s = (_source_t){ .pixels = image->pixels, .width = frame->width,
                       .height = frame->height,
                       .nearest = image->filter == CAIRO_FILTER_FAST
                                  || image->filter == CAIRO_FILTER_NEAREST,
-                      .coverage = record->coverage, .backdrop = record->backdrop };
+                      .coverage = record->coverage, .backdrop = record->backdrop,
+                      .hi = src_hi };
     cairo_matrix_multiply(&s->inverse, &image->matrix, &device);
     // a singular placement covers nothing
     if(cairo_matrix_invert(&s->inverse) != CAIRO_STATUS_SUCCESS) continue;

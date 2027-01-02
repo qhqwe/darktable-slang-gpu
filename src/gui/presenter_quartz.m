@@ -41,6 +41,7 @@
 
 #include "gui/presenter_layers.h"
 #include "common/darktable.h"
+#include "control/conf.h"
 
 #include <gdk/gdkquartz.h>
 #if __has_include(<gdk/quartz/gdkquartz-cocoa-access.h>)
@@ -80,6 +81,8 @@ typedef struct _widget_t
   dt_presenter_layers_t layers;
 } _widget_t;
 
+typedef struct _transport_t _transport_t;
+
 typedef struct _platform_t
 {
   dt_presenter_platform_t platform;
@@ -87,8 +90,10 @@ typedef struct _platform_t
   GtkWidget *toplevel;
   NSWindow *nswindow;
   NSView *parent;
+  _transport_t *transport;
   id observers[4];
   uint32_t generation;
+  gboolean hdr_enabled;
   // the image layer has shown EDR content: macOS reports the screen's
   // current headroom from then on, 1.0 before
   gboolean engaged;
@@ -96,7 +101,7 @@ typedef struct _platform_t
   gboolean asleep;
 } _platform_t;
 
-typedef struct _transport_t
+struct _transport_t
 {
   dt_presenter_transport_t transport;
   _platform_t *p;
@@ -107,12 +112,19 @@ typedef struct _transport_t
   // the headroom target the image is encoded for
   float headroom;
   GList *widgets;
-} _transport_t;
+};
 
 /* headroom */
 
 static void _report(_platform_t *p)
 {
+  if(!p->hdr_enabled)
+  {
+    const dt_presenter_headroom_t report =
+      { .value = 1.0f, .ceiling = 1.0f, .generation = p->generation };
+    dt_presenter_window_report_headroom(p->window, &report);
+    return;
+  }
   NSScreen *screen = p->nswindow.screen ? p->nswindow.screen : NSScreen.mainScreen;
   if(!screen) return;
   const float reference = screen.maximumReferenceExtendedDynamicRangeColorComponentValue;
@@ -184,7 +196,7 @@ static void _layer_init(_transport_t *t,
   if(image)
   {
     layer->layer.pixelFormat = MTLPixelFormatRGBA16Float;
-    layer->layer.wantsExtendedDynamicRangeContent = YES;
+    layer->layer.wantsExtendedDynamicRangeContent = t->p->hdr_enabled ? YES : NO;
   }
   else
     layer->layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
@@ -336,7 +348,7 @@ static gboolean _reserve(dt_presenter_transport_t *self,
 
   // EDR: 1.0 is SDR white and values above it use the screen's headroom,
   // which macOS clips to. the target is what the pipes render up to
-  const float headroom = t->headroom;
+  const float headroom = t->p->hdr_enabled ? t->headroom : 1.0f;
   *reservation = (dt_presenter_reservation_t){
     .foreground = foreground,
     .foreground_stride = w->foreground.stride,
@@ -441,6 +453,7 @@ static void _free(dt_presenter_transport_t *self)
   // nothing until a new transport shows EDR content again. no report from
   // here, which runs while the window may be going away
   t->p->engaged = FALSE;
+  if(t->p && t->p->transport == t) t->p->transport = NULL;
   g_free(t);
 }
 
@@ -510,6 +523,7 @@ static dt_presenter_transport_t *_transport_new(dt_presenter_platform_t *self,
 
   _transport_t *t = g_malloc0(sizeof(_transport_t));
   t->p = p;
+  p->transport = t;
   t->device = device;
   t->queue = queue;
   t->headroom = dt_presenter_window_target(p->window);
@@ -535,9 +549,30 @@ static gboolean _native(dt_presenter_platform_t *self)
   return TRUE;
 }
 
+static void _quartz_preferences_changed(gpointer instance,
+                                        _platform_t *p)
+{
+  const gboolean hdr = darktable.conf ? dt_conf_get_bool("display/enable_hdr") : FALSE;
+  if(hdr == p->hdr_enabled) return;
+  p->hdr_enabled = hdr;
+  p->engaged = FALSE;
+  if(p->transport)
+  {
+    for(GList *l = p->transport->widgets; l; l = g_list_next(l))
+    {
+      _widget_t *w = l->data;
+      if(w && w->image.layer)
+        w->image.layer.wantsExtendedDynamicRangeContent = hdr ? YES : NO;
+    }
+  }
+  _new_generation(p);
+  dt_presenter_window_redraw(p->window);
+}
+
 static void _platform_free(dt_presenter_platform_t *self)
 {
   _platform_t *p = (_platform_t *)self;
+  DT_CONTROL_SIGNAL_DISCONNECT(_quartz_preferences_changed, p);
   for(int k = 0; k < G_N_ELEMENTS(p->observers); k++)
     if(p->observers[k])
     {
@@ -571,6 +606,9 @@ dt_presenter_platform_t *dt_presenter_quartz_new(GtkWidget *toplevel,
   p->toplevel = toplevel;
   p->nswindow = [nswindow retain];
   p->parent = [parent retain];
+  p->hdr_enabled = darktable.conf ? dt_conf_get_bool("display/enable_hdr") : FALSE;
+
+  DT_CONTROL_SIGNAL_CONNECT(DT_SIGNAL_PREFERENCES_CHANGE, _quartz_preferences_changed, p);
 
   NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
   // the screen's headroom moves with the brightness and while an EDR ramp

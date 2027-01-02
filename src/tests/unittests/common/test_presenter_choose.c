@@ -272,6 +272,8 @@ void __wrap_dt_colorspaces_set_window_output(const dt_colorspaces_color_profile_
 
 gboolean __wrap_dt_conf_get_bool(const char *name)
 {
+  if(!strcmp(name, "display/enable_hdr"))
+    return TRUE;
   assert_string_equal(name, "ui_last/display_force_cairo");
   return _force_cairo;
 }

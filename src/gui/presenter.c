@@ -162,8 +162,15 @@ static void _toplevel_unrealize(GtkWidget *toplevel,
 
 static inline gboolean _display_hdr_disabled(void)
 {
+#ifdef __APPLE__
+  // On macOS, presenter_quartz always provides native wide-gamut ColorSync
+  // presentation (16-bit Display P3 / Rec.2020) and handles display/enable_hdr
+  // internally by gating EDR headroom (1.0 SDR vs dynamic XDR).
+  return dt_conf_get_bool("ui_last/display_force_cairo");
+#else
   return dt_conf_get_bool("ui_last/display_force_cairo")
       || !dt_conf_get_bool("display/enable_hdr");
+#endif
 }
 
 // the one place that decides the window's backend and platform: at the

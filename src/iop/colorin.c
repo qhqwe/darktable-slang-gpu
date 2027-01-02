@@ -922,7 +922,8 @@ int process_gpu(dt_iop_module_t *self,
   (void)self;
   dt_iop_colorin_data_t *d = piece->data;
   /* Accelerate custom 3D LUT ICC profiles (e.g., reversal film scanner ICCs) via 65^3 GPU tetrahedral LUT */
-  if(dt_is_valid_colormatrix(d->cmatrix[0][0]) || d->type == DT_COLORSPACE_LAB || !d->xform_cam_out)
+  if(!piece->process_cl_ready || dt_is_valid_colormatrix(d->cmatrix[0][0])
+     || d->type == DT_COLORSPACE_LAB || !d->xform_cam_out)
     return DT_GPU_ERR_UNAVAILABLE; /* matrix profiles fall through or use matrix kernel */
 
   if(!d->clut) d->clut = _bake_clut(d->xform_cam_out);
@@ -1849,14 +1850,64 @@ void commit_params(dt_iop_module_t *self,
   {
     // embedded color profile
     const dt_image_t *cimg = dt_image_cache_get(pipe->image.id, 'r');
-    if(cimg == NULL || cimg->profile == NULL)
-      type = DT_COLORSPACE_EMBEDDED_MATRIX;
-    else
+    if(cimg && cimg->profile && cimg->profile_size > 0)
     {
       d->input = dt_colorspaces_get_rgb_profile_from_mem(cimg->profile, cimg->profile_size);
       d->clear_input = TRUE;
     }
     dt_image_cache_read_release(cimg);
+
+    if(!d->input && pipe->image.profile && pipe->image.profile_size > 0)
+    {
+      d->input = dt_colorspaces_get_rgb_profile_from_mem(pipe->image.profile, pipe->image.profile_size);
+      d->clear_input = TRUE;
+    }
+
+    if(!d->input && dt_is_valid_imgid(pipe->image.id))
+    {
+      char fname[PATH_MAX] = { 0 };
+      gboolean from_cache = TRUE;
+      dt_image_full_path(pipe->image.id, fname, sizeof(fname), &from_cache);
+      const char *ext = fname[0] ? strrchr(fname, '.') : NULL;
+      uint8_t *disk_prof = NULL;
+      int disk_size = 0;
+      if(ext && !g_ascii_strcasecmp(ext, ".png"))
+      {
+        dt_colorspaces_cicp_t cicp;
+        disk_size = dt_imageio_png_read_profile(fname, &disk_prof, &cicp);
+      }
+      else if(ext && (!g_ascii_strcasecmp(ext, ".jpg") || !g_ascii_strcasecmp(ext, ".jpeg")))
+      {
+        dt_imageio_jpeg_t jpg;
+        if(!dt_imageio_jpeg_read_header(fname, &jpg))
+          disk_size = dt_imageio_jpeg_read_profile(&jpg, &disk_prof);
+      }
+      else if(ext && (!g_ascii_strcasecmp(ext, ".tif") || !g_ascii_strcasecmp(ext, ".tiff")
+                      || !g_ascii_strcasecmp(ext, ".dng")))
+      {
+        disk_size = dt_imageio_tiff_read_profile(fname, &disk_prof);
+      }
+      if(disk_prof && disk_size > 0)
+      {
+        d->input = dt_colorspaces_get_rgb_profile_from_mem(disk_prof, (uint32_t)disk_size);
+        d->clear_input = TRUE;
+        dt_image_t *wimg = dt_image_cache_get(pipe->image.id, 'w');
+        if(wimg)
+        {
+          if(!wimg->profile)
+          {
+            wimg->profile = disk_prof;
+            wimg->profile_size = (uint32_t)disk_size;
+            disk_prof = NULL;
+          }
+          dt_image_cache_write_release(wimg, DT_IMAGE_CACHE_RELAXED);
+        }
+      }
+      g_free(disk_prof);
+    }
+
+    if(!d->input)
+      type = DT_COLORSPACE_EMBEDDED_MATRIX;
   }
   if(type == DT_COLORSPACE_FORWARD_MATRIX)
   {

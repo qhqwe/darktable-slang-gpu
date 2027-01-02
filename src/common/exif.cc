@@ -3877,7 +3877,18 @@ int dt_exif_read_blob(uint8_t **buf,
         "Exif.Image.BestQualityScale",
         "Exif.Image.DefaultUserCrop",
         "Exif.Image.AntiAliasStrength",
-        "Exif.Image.MakerNoteSafety"
+        "Exif.Image.MakerNoteSafety",
+        // Strip stale colorimetric/transfer tags inherited from source scans/cameras
+        // so Lightroom, Photoshop, ACR, and ColorSync honor the exported ICC profile.
+        "Exif.Iop.InteroperabilityIndex",
+        "Exif.Iop.InteroperabilityVersion",
+        "Exif.Image.ColorSpace",
+        "Exif.Image.TransferFunction",
+        "Exif.Image.WhitePoint",
+        "Exif.Image.PrimaryChromaticities",
+        "Exif.Image.ReferenceBlackWhite",
+        "Exif.Photo.Gamma",
+        "Exif.Nikon3.ColorSpace"
       };
       _remove_exif_keys(exifData, raw_only_keys, G_N_ELEMENTS(raw_only_keys));
     }
@@ -6819,10 +6830,17 @@ gboolean dt_exif_xmp_attach_export(const dt_imgid_t imgid,
       // have come in from XMP files created by digikam or similar.
       static const char *keys[] = {
         "Xmp.tiff.Orientation",
+        "Xmp.tiff.TransferFunction",
+        "Xmp.tiff.WhitePoint",
+        "Xmp.tiff.PrimaryChromaticities",
+        "Xmp.tiff.ReferenceBlackWhite",
         "Xmp.photoshop.ICCProfile",
         "Xmp.photoshop.ColorMode",
         "Xmp.exif.ColorSpace",
+        "Xmp.exif.Gamma",
+        "Xmp.exif.InteroperabilityIndex",
         "Xmp.exifEX.ColorSpace",
+        "Xmp.exifEX.Gamma",
         "Xmp.exifEX.InteroperabilityIndex"
       };
       static const guint n_keys = G_N_ELEMENTS(keys);

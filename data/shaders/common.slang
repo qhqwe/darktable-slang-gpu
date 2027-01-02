@@ -125,18 +125,20 @@ inline float4 dt_lut3d_tetrahedral(float4 rgb, StructuredBuffer<float> clut, int
   }
 }
 
-/* 1D linear LUT lookup with unbounded power extrapolation above 1.0 (matches darktable curves & ICC TRC) */
+/* 1D linear LUT lookup with unbounded power extrapolation above 1.0 (matches dt_iop_eval_exp) */
 inline float lookup_1d_unbounded(StructuredBuffer<float> table, int base_offset, int table_size,
                                  float x, float3 unbounded_coeffs)
 {
   if(x < 0.0f) return table[base_offset];
-  if(x >= 1.0f)
+  const bool has_exp = (unbounded_coeffs.x > 0.0f && unbounded_coeffs.y > 0.0f);
+  const float xm = has_exp ? (1.0f / unbounded_coeffs.x) : 1.0f;
+  if(x >= xm)
   {
-    /* Extrapolate smoothly: c0 + c1 * (x)^c2 when enabled (c1 != 0) */
-    if(unbounded_coeffs.y != 0.0f)
-      return unbounded_coeffs.x + unbounded_coeffs.y * safe_pow(x, unbounded_coeffs.z);
+    if(has_exp)
+      return unbounded_coeffs.y * safe_pow(x * unbounded_coeffs.x, unbounded_coeffs.z);
     return table[base_offset + table_size - 1];
   }
+  if(x >= 1.0f) return table[base_offset + table_size - 1];
   float f = x * float(table_size - 1);
   int idx = clamp(int(f), 0, table_size - 2);
   float frac = f - float(idx);

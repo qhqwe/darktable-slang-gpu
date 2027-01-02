@@ -406,7 +406,7 @@ int process_gpu(dt_iop_module_t *self,
 {
   (void)self;
   dt_iop_colorout_data_t *d = piece->data;
-  if(d->type == DT_COLORSPACE_LAB || dt_is_valid_colormatrix(d->cmatrix[0][0]) || !d->xform || d->hdr_transfer)
+  if(!piece->process_cl_ready || d->type == DT_COLORSPACE_LAB || dt_is_valid_colormatrix(d->cmatrix[0][0]) || !d->xform || d->hdr_transfer)
     return DT_GPU_ERR_UNAVAILABLE;
 
   if(!d->clut) d->clut = _bake_clut(d->xform);

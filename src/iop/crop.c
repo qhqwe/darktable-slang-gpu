@@ -1472,6 +1472,7 @@ typedef struct _dt_split_shared_flag_t
 {
   gint refcount;
   gint popped;
+  gint cleared_by_switch;
 } _dt_split_shared_flag_t;
 
 static _dt_split_shared_flag_t *_split_shared_flag_new(void)
@@ -1502,9 +1503,10 @@ typedef struct _dt_split_undo_snap_t
   int n_frames;
   _dt_split_undo_frame_t *frames;
   gboolean waiting_switch;
+  gboolean is_pre_switch;
   dt_imgid_t target_id;
   dt_imgid_t deferred_del_id;
-  int wait_ticks;
+  double deadline;
   _dt_split_shared_flag_t *popped_flag;
 } _dt_split_undo_snap_t;
 
@@ -1514,6 +1516,8 @@ static void _split_reset_undo_free(gpointer user_data)
   if(!snap) return;
   if(snap->popped_flag)
   {
+    if(snap->is_pre_switch && !g_atomic_int_get(&snap->popped_flag->popped))
+      g_atomic_int_set(&snap->popped_flag->cleared_by_switch, 1);
     _split_shared_flag_unref(snap->popped_flag);
     snap->popped_flag = NULL;
   }
@@ -1572,9 +1576,10 @@ static _dt_split_undo_snap_t *_split_undo_snap_clone(const _dt_split_undo_snap_t
   dst->curr_was_idx = src->curr_was_idx;
   dst->n_frames = src->n_frames;
   dst->waiting_switch = FALSE;
+  dst->is_pre_switch = FALSE;
   dst->target_id = NO_IMGID;
   dst->deferred_del_id = NO_IMGID;
-  dst->wait_ticks = 0;
+  dst->deadline = 0.0;
   dst->popped_flag = NULL;
   dst->frames = g_malloc0((size_t)src->n_frames * sizeof(_dt_split_undo_frame_t));
   for(int i = 0; i < src->n_frames; i++)
@@ -1911,11 +1916,11 @@ static gboolean _split_reset_undo_restore_idle(gpointer user_data)
 
   if(snap->waiting_switch)
   {
-    snap->wait_ticks++;
     if(in_darkroom && dt_is_valid_imgid(snap->deferred_del_id)
-       && darktable.develop->image_storage.id == snap->deferred_del_id)
+       && (darktable.develop->image_storage.id == snap->deferred_del_id
+           || darktable.develop->requested_id != darktable.develop->image_storage.id))
     {
-      if(snap->wait_ticks < 120)
+      if(dt_get_wtime() < snap->deadline)
         return G_SOURCE_CONTINUE;
       _split_reset_undo_free(snap);
       return G_SOURCE_REMOVE;
@@ -2041,7 +2046,7 @@ static gboolean _split_reset_undo_restore_idle(gpointer user_data)
   if(in_darkroom && dt_is_valid_imgid(snap->target_id) && active_dr_id != snap->target_id)
   {
     snap->waiting_switch = TRUE;
-    snap->wait_ticks = 0;
+    snap->deadline = dt_get_wtime() + 30.0;
     DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_VIEWMANAGER_THUMBTABLE_ACTIVATE, snap->target_id);
     return G_SOURCE_CONTINUE;
   }
@@ -2095,7 +2100,10 @@ static void _split_reset_undo_pop(gpointer user_data,
     g_atomic_int_set(&snap->popped_flag->popped, 1);
   _dt_split_undo_snap_t *clone = _split_undo_snap_clone(snap);
   if(clone)
-    g_idle_add(_split_reset_undo_restore_idle, clone);
+  {
+    clone->deadline = dt_get_wtime() + 30.0;
+    g_timeout_add(10, _split_reset_undo_restore_idle, clone);
+  }
 }
 
 static void _split_record_undo_item(_dt_split_undo_snap_t *snap)
@@ -2116,7 +2124,7 @@ typedef struct _dt_split_post_switch_undo_t
   dt_imgid_t target_id;
   _dt_split_undo_snap_t *undo_snap;
   _dt_split_shared_flag_t *popped_flag;
-  int ticks;
+  double deadline;
 } _dt_split_post_switch_undo_t;
 
 static gboolean _split_record_undo_after_switch_idle(gpointer user_data)
@@ -2130,12 +2138,27 @@ static gboolean _split_record_undo_after_switch_idle(gpointer user_data)
     g_free(ctx);
     return G_SOURCE_REMOVE;
   }
-  ctx->ticks++;
-  if(darktable.develop && darktable.develop->image_storage.id != ctx->target_id)
+  const dt_view_t *cv = darktable.view_manager ? dt_view_manager_get_current_view(darktable.view_manager) : NULL;
+  const gboolean in_darkroom = (cv && (cv->view(cv) & DT_VIEW_DARKROOM) && darktable.develop);
+  if(in_darkroom && darktable.develop)
   {
-    if(ctx->ticks < 120)
-      return G_SOURCE_CONTINUE;
-    if(ctx->popped_flag) _split_shared_flag_unref(ctx->popped_flag);
+    const gboolean switched = (darktable.develop->image_storage.id == ctx->target_id)
+                              && (darktable.develop->requested_id == ctx->target_id);
+    const gboolean cleared = !ctx->popped_flag || g_atomic_int_get(&ctx->popped_flag->cleared_by_switch);
+    if(!switched || !cleared)
+    {
+      if(dt_get_wtime() < ctx->deadline)
+        return G_SOURCE_CONTINUE;
+      if(ctx->popped_flag) _split_shared_flag_unref(ctx->popped_flag);
+      _split_reset_undo_free(ctx->undo_snap);
+      g_free(ctx);
+      return G_SOURCE_REMOVE;
+    }
+  }
+  else if(ctx->popped_flag && !g_atomic_int_get(&ctx->popped_flag->cleared_by_switch))
+  {
+    /* User left Darkroom before dt_undo_clear ran: pre-switch undo_snap is still live */
+    _split_shared_flag_unref(ctx->popped_flag);
     _split_reset_undo_free(ctx->undo_snap);
     g_free(ctx);
     return G_SOURCE_REMOVE;
@@ -2153,7 +2176,7 @@ typedef struct _dt_crop_deferred_reset_t
   dt_imgid_t del_id;
   _dt_split_undo_snap_t *undo_snap;
   gboolean activated;
-  int ticks;
+  double deadline;
 } _dt_crop_deferred_reset_t;
 
 static gboolean _crop_deferred_reset_idle(gpointer user_data)
@@ -2165,15 +2188,15 @@ static gboolean _crop_deferred_reset_idle(gpointer user_data)
     g_free(ctx);
     return G_SOURCE_REMOVE;
   }
-  ctx->ticks++;
-  if(darktable.develop->image_storage.id == ctx->del_id)
+  if(darktable.develop->image_storage.id == ctx->del_id
+     || darktable.develop->requested_id != darktable.develop->image_storage.id)
   {
     if(!ctx->activated)
     {
       ctx->activated = TRUE;
       DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_VIEWMANAGER_THUMBTABLE_ACTIVATE, ctx->keep_id);
     }
-    if(ctx->ticks < 120)
+    if(dt_get_wtime() < ctx->deadline)
       return G_SOURCE_CONTINUE;
     if(ctx->undo_snap) _split_reset_undo_free(ctx->undo_snap);
     g_free(ctx);
@@ -2274,7 +2297,8 @@ void gui_reset(dt_iop_module_t *self)
           ctx->keep_id = base_id;
           ctx->del_id = curr_id;
           ctx->undo_snap = undo_snap;
-          g_idle_add(_crop_deferred_reset_idle, ctx);
+          ctx->deadline = dt_get_wtime() + 30.0;
+          g_timeout_add(20, _crop_deferred_reset_idle, ctx);
         }
         else
         {
@@ -5072,9 +5096,14 @@ static void _split_apply_boxes(dt_iop_module_t *self, const gboolean exit_ui)
   }
   g->split_suppress_commit = FALSE;
 
-  dt_dev_zoom_move(&self->dev->full, DT_ZOOM_FIT, 0.0f, 0, -1.0f, -1.0f, TRUE);
-  dt_dev_pixelpipe_rebuild(self->dev);
-  dt_dev_invalidate_all(self->dev);
+  const gboolean will_switch_to_first_frame =
+    (exit_ui && curr_id == overview_id && fn > 0 && dt_is_valid_imgid(frame_ids[0]) && frame_ids[0] != curr_id);
+  if(!will_switch_to_first_frame)
+  {
+    dt_dev_zoom_move(&self->dev->full, DT_ZOOM_FIT, 0.0f, 0, -1.0f, -1.0f, TRUE);
+    dt_dev_pixelpipe_rebuild(self->dev);
+    dt_dev_invalidate_all(self->dev);
+  }
 
   DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_METADATA_CHANGED, DT_METADATA_SIGNAL_NEW_VALUE);
   dt_collection_update_query(darktable.collection, DT_COLLECTION_CHANGE_RELOAD, DT_COLLECTION_PROP_UNDEF, NULL);
@@ -5082,13 +5111,14 @@ static void _split_apply_boxes(dt_iop_module_t *self, const gboolean exit_ui)
   dt_control_queue_redraw();
   g->split_applying = FALSE;
 
-  if(exit_ui && curr_id == overview_id && fn > 0 && dt_is_valid_imgid(frame_ids[0]))
+  if(will_switch_to_first_frame)
   {
     if(undo_snap)
     {
       _dt_split_shared_flag_t *popped = _split_shared_flag_new();
       _dt_split_undo_snap_t *post_snap = _split_undo_snap_clone(undo_snap);
       undo_snap->popped_flag = _split_shared_flag_ref(popped);
+      undo_snap->is_pre_switch = TRUE;
       _split_record_undo_item(undo_snap);
       if(post_snap)
       {
@@ -5097,7 +5127,8 @@ static void _split_apply_boxes(dt_iop_module_t *self, const gboolean exit_ui)
         ctx->target_id = frame_ids[0];
         ctx->undo_snap = post_snap;
         ctx->popped_flag = popped;
-        g_idle_add(_split_record_undo_after_switch_idle, ctx);
+        ctx->deadline = dt_get_wtime() + 30.0;
+        g_timeout_add(20, _split_record_undo_after_switch_idle, ctx);
       }
       else
       {

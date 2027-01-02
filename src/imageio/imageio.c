@@ -2556,6 +2556,9 @@ gboolean dt_imageio_export_with_flags(const dt_imgid_t imgid,
   // Read directly from the synchronized pixelpipe (colorout::commit_params),
   // NOT dev.iop's colorout->params which remains at default_params (sRGB)
   // when history_end == -1 because dt_dev_load_image() doesn't pop history.
+  // Prefer pipe.colorout_encoding (the actual profile colorout encoded to,
+  // including custom LUT/v4 profiles) over pipe.output_profile_info (which
+  // falls back to sRGB for non-matrix profiles).
   dt_colorspaces_color_profile_type_t eff_icc_type = icc_type;
   const char *eff_icc_filename = icc_filename ? icc_filename : "";
   gboolean sRGB = TRUE;
@@ -2564,16 +2567,16 @@ gboolean dt_imageio_export_with_flags(const dt_imgid_t imgid,
   {
     eff_icc_type = DT_COLORSPACE_SRGB;
     eff_icc_filename = "";
-    if(pipe.output_profile_info
-       && pipe.output_profile_info->type != DT_COLORSPACE_NONE)
-    {
-      eff_icc_type = pipe.output_profile_info->type;
-      eff_icc_filename = pipe.output_profile_info->filename;
-    }
-    else if(pipe.colorout_encoding.type != DT_COLORSPACE_NONE)
+    if(pipe.colorout_encoding.type != DT_COLORSPACE_NONE)
     {
       eff_icc_type = pipe.colorout_encoding.type;
       eff_icc_filename = pipe.colorout_encoding.filename;
+    }
+    else if(pipe.output_profile_info
+            && pipe.output_profile_info->type != DT_COLORSPACE_NONE)
+    {
+      eff_icc_type = pipe.output_profile_info->type;
+      eff_icc_filename = pipe.output_profile_info->filename;
     }
     sRGB = (eff_icc_type == DT_COLORSPACE_SRGB);
   }
